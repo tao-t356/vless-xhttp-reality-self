@@ -1,5 +1,14 @@
 # Changelog
 
+## 0.7.0 - 2026-04-26
+
+- 新增 **VLESS + Hysteria2 合并订阅**
+- 新增菜单：查看合并订阅（VLESS + HY2）
+- 新增合并订阅文件：
+  - `all-subscription-raw.txt`
+  - `all-subscription-base64.txt`
+- VLESS / Hysteria2 变更后自动刷新合并订阅
+
 ## 0.6.0 - 2026-04-26
 
 - 集成 Hysteria2（UDP 443）

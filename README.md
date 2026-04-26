@@ -29,6 +29,7 @@
 - Hysteria2 复用同一域名和证书
 - 自动输出 Xray 客户端示例与分享信息
 - 自动输出订阅原文 / Base64 订阅
+- 支持输出 **VLESS + Hysteria2 合并订阅**
 - 自动生成节点二维码 PNG，并支持终端显示二维码
 - 同域名重装优先复用现有证书，避免重复申请触发限流
 - 提供重启服务与查看日志菜单
@@ -55,17 +56,18 @@ flowchart TD
 2) 重签 / 续签证书
 3) 查看节点信息
 4) 查看二维码 / 订阅（SSH）
-5) 查看服务状态
-6) 重启服务
-7) 查看日志
-8) 重置 UUID / path / shortId / key
-9) 恢复最近备份
-10) 卸载
-11) 安装 / 重装 Hysteria2
-12) 查看 Hysteria2 节点
-13) 查看 Hysteria2 二维码 / 订阅（SSH）
-14) 重置 Hysteria2 密码
-15) 卸载 Hysteria2
+5) 查看合并订阅（VLESS + HY2）
+6) 查看服务状态
+7) 重启服务
+8) 查看日志
+9) 重置 UUID / path / shortId / key
+10) 恢复最近备份
+11) 卸载
+12) 安装 / 重装 Hysteria2
+13) 查看 Hysteria2 节点
+14) 查看 Hysteria2 二维码 / 订阅（SSH）
+15) 重置 Hysteria2 密码
+16) 卸载 Hysteria2
 0) 退出
 ```
 
@@ -108,6 +110,8 @@ bash <(curl -fsSL https://raw.githubusercontent.com/tao-t356/vless-xhttp-reality
 /root/vless-xhttp-reality-self-subscription-raw.txt
 /root/vless-xhttp-reality-self-subscription-base64.txt
 /root/vless-xhttp-reality-self-node-qr.png
+/root/vless-xhttp-reality-self-all-subscription-raw.txt
+/root/vless-xhttp-reality-self-all-subscription-base64.txt
 /etc/hysteria/config.yaml
 /root/vless-xhttp-reality-self-hy2-client.yaml
 /root/vless-xhttp-reality-self-hy2-share.txt
@@ -133,6 +137,7 @@ bash <(curl -fsSL https://raw.githubusercontent.com/tao-t356/vless-xhttp-reality
   - 原始 URI 列表
   - Base64 文本订阅
   - 节点二维码
+  - VLESS + Hysteria2 合并订阅
 
 ## 仓库结构
 

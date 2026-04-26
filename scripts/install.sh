@@ -2,7 +2,7 @@
 set -Eeuo pipefail
 
 APP_NAME="vless-xhttp-reality-self"
-APP_VERSION="0.6.0"
+APP_VERSION="0.7.0"
 
 STATE_DIR="/etc/${APP_NAME}"
 STATE_FILE="${STATE_DIR}/install.env"
@@ -20,6 +20,8 @@ SHARE_TXT="/root/${APP_NAME}-share.txt"
 SUB_RAW_TXT="/root/${APP_NAME}-subscription-raw.txt"
 SUB_B64_TXT="/root/${APP_NAME}-subscription-base64.txt"
 NODE_QR_PNG="/root/${APP_NAME}-node-qr.png"
+COMBO_SUB_RAW_TXT="/root/${APP_NAME}-all-subscription-raw.txt"
+COMBO_SUB_B64_TXT="/root/${APP_NAME}-all-subscription-base64.txt"
 
 HYSTERIA_CFG="/etc/hysteria/config.yaml"
 HY2_CLIENT_YAML="/root/${APP_NAME}-hy2-client.yaml"
@@ -315,7 +317,7 @@ backup_existing_files() {
     copied=1
   fi
 
-  for hy2_file in "$HY2_CLIENT_YAML" "$HY2_SHARE_TXT" "$HY2_SUB_RAW_TXT" "$HY2_SUB_B64_TXT" "$HY2_QR_PNG"; do
+  for hy2_file in "$HY2_CLIENT_YAML" "$HY2_SHARE_TXT" "$HY2_SUB_RAW_TXT" "$HY2_SUB_B64_TXT" "$HY2_QR_PNG" "$COMBO_SUB_RAW_TXT" "$COMBO_SUB_B64_TXT"; do
     if [[ -f "$hy2_file" ]]; then
       mkdir -p "$LAST_BACKUP_DIR$(dirname "$hy2_file")"
       cp -a "$hy2_file" "$LAST_BACKUP_DIR$hy2_file"
@@ -343,7 +345,8 @@ restore_backup_dir() {
   stop_all_related
 
   rm -f "$NGINX_CFG" "$NGINX_REALIP_CFG" "$CLIENT_JSON" "$SHARE_TXT" "$SUB_RAW_TXT" "$SUB_B64_TXT" "$NODE_QR_PNG" \
-    "$HY2_CLIENT_YAML" "$HY2_SHARE_TXT" "$HY2_SUB_RAW_TXT" "$HY2_SUB_B64_TXT" "$HY2_QR_PNG"
+    "$HY2_CLIENT_YAML" "$HY2_SHARE_TXT" "$HY2_SUB_RAW_TXT" "$HY2_SUB_B64_TXT" "$HY2_QR_PNG" \
+    "$COMBO_SUB_RAW_TXT" "$COMBO_SUB_B64_TXT"
   rm -rf "$WEB_ROOT" "$SSL_DIR"
 
   if [[ -d "$backup_dir/etc/nginx" ]]; then
@@ -384,7 +387,7 @@ restore_backup_dir() {
     rm -rf /etc/hysteria
   fi
 
-  for hy2_file in "$HY2_CLIENT_YAML" "$HY2_SHARE_TXT" "$HY2_SUB_RAW_TXT" "$HY2_SUB_B64_TXT" "$HY2_QR_PNG"; do
+  for hy2_file in "$HY2_CLIENT_YAML" "$HY2_SHARE_TXT" "$HY2_SUB_RAW_TXT" "$HY2_SUB_B64_TXT" "$HY2_QR_PNG" "$COMBO_SUB_RAW_TXT" "$COMBO_SUB_B64_TXT"; do
     if [[ -f "$backup_dir$hy2_file" ]]; then
       mkdir -p "$(dirname "$hy2_file")"
       cp -a "$backup_dir$hy2_file" "$hy2_file"
@@ -934,6 +937,7 @@ show_node_info() {
   cat "$SHARE_TXT"
   echo
   cyan "二维码/订阅：请在菜单选择 4 查看（支持 SSH 终端直接显示二维码）"
+  cyan "合并订阅：请在菜单选择 5 查看（含 VLESS + HY2）"
   cyan "浏览器访问： https://${DOMAIN}/"
   cyan "========================================"
 }
@@ -1036,6 +1040,25 @@ EOF
   fi
 }
 
+build_combined_subscription_files() {
+  : > "$COMBO_SUB_RAW_TXT"
+
+  if [[ -f "$SUB_RAW_TXT" ]]; then
+    sed '/^[[:space:]]*$/d' "$SUB_RAW_TXT" >> "$COMBO_SUB_RAW_TXT"
+  fi
+
+  if [[ "${HY2_ENABLED:-0}" == "1" && -f "$HY2_SUB_RAW_TXT" ]]; then
+    sed '/^[[:space:]]*$/d' "$HY2_SUB_RAW_TXT" >> "$COMBO_SUB_RAW_TXT"
+  fi
+
+  if [[ ! -s "$COMBO_SUB_RAW_TXT" ]]; then
+    rm -f "$COMBO_SUB_RAW_TXT" "$COMBO_SUB_B64_TXT"
+    return 1
+  fi
+
+  base64 -w 0 < "$COMBO_SUB_RAW_TXT" > "$COMBO_SUB_B64_TXT"
+}
+
 install_hysteria2() {
   require_root
 
@@ -1069,6 +1092,7 @@ install_hysteria2() {
   HY2_ENABLED="1"
   save_state
   build_hysteria2_share_files
+  build_combined_subscription_files || true
   disarm_auto_rollback
 
   green "Hysteria2 安装完成"
@@ -1090,6 +1114,7 @@ show_hysteria2_node_info() {
   cat "$HY2_SHARE_TXT"
   echo
   cyan "二维码/订阅：请在菜单选择 13 查看（支持 SSH 终端直接显示二维码）"
+  cyan "合并订阅：请在菜单选择 5 查看（含 VLESS + HY2）"
   cyan "==============================================="
 }
 
@@ -1124,6 +1149,38 @@ show_hysteria2_qr_and_subscription() {
   cyan "==============================================="
 }
 
+show_combined_subscription() {
+  if ! load_state; then
+    red "未检测到安装记录"
+    return
+  fi
+
+  if [[ ! -f "$CLIENT_JSON" || ! -f "$SHARE_TXT" || ! -f "$SUB_RAW_TXT" || ! -f "$SUB_B64_TXT" ]]; then
+    build_client_files
+  fi
+
+  if [[ "${HY2_ENABLED:-0}" == "1" && ( ! -f "$HY2_SHARE_TXT" || ! -f "$HY2_SUB_RAW_TXT" || ! -f "$HY2_SUB_B64_TXT" ) ]]; then
+    build_hysteria2_share_files
+  fi
+
+  if ! build_combined_subscription_files; then
+    red "未生成可用的合并订阅"
+    return
+  fi
+
+  cyan "============ 合并订阅（VLESS + HY2） ============"
+  echo "订阅原文文件: $COMBO_SUB_RAW_TXT"
+  echo "订阅 Base64 文件: $COMBO_SUB_B64_TXT"
+  echo
+  echo "----- 合并订阅原文 -----"
+  cat "$COMBO_SUB_RAW_TXT"
+  echo
+  echo "----- 合并订阅 Base64 -----"
+  cat "$COMBO_SUB_B64_TXT"
+  echo
+  cyan "==============================================="
+}
+
 reset_hysteria2_password() {
   require_root
 
@@ -1142,6 +1199,7 @@ reset_hysteria2_password() {
   write_hysteria2_config
   save_state
   build_hysteria2_share_files
+  build_combined_subscription_files || true
   disarm_auto_rollback
 
   green "Hysteria2 密码已重置"
@@ -1168,6 +1226,7 @@ uninstall_hysteria2() {
   HY2_ENABLED="0"
   HY2_PASSWORD=""
   save_state
+  build_combined_subscription_files || true
 
   green "Hysteria2 已卸载（配置级）"
 }
@@ -1294,6 +1353,7 @@ full_install() {
   fi
   save_state
   build_client_files
+  build_combined_subscription_files || true
   disarm_auto_rollback
 
   green "安装完成"
@@ -1325,6 +1385,7 @@ reset_node_identity() {
   write_xray_config
   save_state
   build_client_files
+  build_combined_subscription_files || true
   disarm_auto_rollback
 
   green "身份参数已重置"
@@ -1396,7 +1457,8 @@ uninstall_all() {
   systemctl disable --now "$HY2_SERVICE" >/dev/null 2>&1 || true
 
   rm -f "$XRAY_CFG" "$NGINX_CFG" "$NGINX_REALIP_CFG" "$CLIENT_JSON" "$SHARE_TXT" "$SUB_RAW_TXT" "$SUB_B64_TXT" "$NODE_QR_PNG" \
-    "$HY2_CLIENT_YAML" "$HY2_SHARE_TXT" "$HY2_SUB_RAW_TXT" "$HY2_SUB_B64_TXT" "$HY2_QR_PNG"
+    "$HY2_CLIENT_YAML" "$HY2_SHARE_TXT" "$HY2_SUB_RAW_TXT" "$HY2_SUB_B64_TXT" "$HY2_QR_PNG" \
+    "$COMBO_SUB_RAW_TXT" "$COMBO_SUB_B64_TXT"
   rm -rf /etc/hysteria
   rm -rf "$WEB_ROOT" "$SSL_DIR" "$STATE_DIR"
 
@@ -1415,17 +1477,18 @@ This script opens an interactive menu for:
   2) Renew certificate
   3) Show node info
   4) Show QR code / subscription (SSH)
-  5) Show service status
-  6) Restart services
-  7) Show logs
-  8) Reset UUID / path / shortId / REALITY key
-  9) Restore latest backup
- 10) Uninstall
- 11) Install / reinstall Hysteria2
- 12) Show Hysteria2 node info
- 13) Show Hysteria2 QR / subscription (SSH)
- 14) Reset Hysteria2 password
- 15) Uninstall Hysteria2
+  5) Show combined subscription (VLESS + HY2)
+  6) Show service status
+  7) Restart services
+  8) Show logs
+  9) Reset UUID / path / shortId / REALITY key
+ 10) Restore latest backup
+ 11) Uninstall
+ 12) Install / reinstall Hysteria2
+ 13) Show Hysteria2 node info
+ 14) Show Hysteria2 QR / subscription (SSH)
+ 15) Reset Hysteria2 password
+ 16) Uninstall Hysteria2
 EOF
 }
 
@@ -1441,37 +1504,39 @@ menu() {
 2) 重签 / 续签证书
 3) 查看节点信息
 4) 查看二维码 / 订阅（SSH）
-5) 查看服务状态
-6) 重启服务
-7) 查看日志
-8) 重置 UUID / path / shortId / key
-9) 恢复最近备份
-10) 卸载
-11) 安装 / 重装 Hysteria2
-12) 查看 Hysteria2 节点
-13) 查看 Hysteria2 二维码 / 订阅（SSH）
-14) 重置 Hysteria2 密码
-15) 卸载 Hysteria2
+5) 查看合并订阅（VLESS + HY2）
+6) 查看服务状态
+7) 重启服务
+8) 查看日志
+9) 重置 UUID / path / shortId / key
+10) 恢复最近备份
+11) 卸载
+12) 安装 / 重装 Hysteria2
+13) 查看 Hysteria2 节点
+14) 查看 Hysteria2 二维码 / 订阅（SSH）
+15) 重置 Hysteria2 密码
+16) 卸载 Hysteria2
 0) 退出
 =============================================
 EOF
-    read -r -p "请选择 [0-15]: " choice
+    read -r -p "请选择 [0-16]: " choice
     case "$choice" in
       1) full_install; pause ;;
       2) renew_cert; pause ;;
       3) show_node_info; pause ;;
       4) show_qr_and_subscription; pause ;;
-      5) show_status; pause ;;
-      6) restart_services; pause ;;
-      7) show_logs; pause ;;
-      8) reset_node_identity; pause ;;
-      9) restore_latest_backup; pause ;;
-      10) uninstall_all; pause ;;
-      11) install_hysteria2; pause ;;
-      12) show_hysteria2_node_info; pause ;;
-      13) show_hysteria2_qr_and_subscription; pause ;;
-      14) reset_hysteria2_password; pause ;;
-      15) uninstall_hysteria2; pause ;;
+      5) show_combined_subscription; pause ;;
+      6) show_status; pause ;;
+      7) restart_services; pause ;;
+      8) show_logs; pause ;;
+      9) reset_node_identity; pause ;;
+      10) restore_latest_backup; pause ;;
+      11) uninstall_all; pause ;;
+      12) install_hysteria2; pause ;;
+      13) show_hysteria2_node_info; pause ;;
+      14) show_hysteria2_qr_and_subscription; pause ;;
+      15) reset_hysteria2_password; pause ;;
+      16) uninstall_hysteria2; pause ;;
       0) exit 0 ;;
       *) yellow "无效选项"; pause ;;
     esac
