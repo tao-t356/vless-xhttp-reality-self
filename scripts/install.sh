@@ -2,7 +2,7 @@
 set -Eeuo pipefail
 
 APP_NAME="vless-xhttp-reality-self"
-VERSION="0.5.0"
+APP_VERSION="0.5.1"
 
 STATE_DIR="/etc/${APP_NAME}"
 STATE_FILE="${STATE_DIR}/install.env"
@@ -632,11 +632,12 @@ generate_keys_and_ids() {
 
   local keys
   keys="$(xray x25519)"
-  PRIVATE_KEY="$(awk '/Private/{print $3}' <<<"$keys")"
-  PUBLIC_KEY="$(awk '/Public/{print $3}' <<<"$keys")"
+  PRIVATE_KEY="$(sed -nE 's/^(PrivateKey|Private key):[[:space:]]*//p' <<<"$keys" | head -n 1)"
+  PUBLIC_KEY="$(sed -nE 's/^(Password \(PublicKey\)|PublicKey|Public key):[[:space:]]*//p' <<<"$keys" | head -n 1)"
 
   if [[ -z "$PRIVATE_KEY" || -z "$PUBLIC_KEY" ]]; then
     red "xray x25519 生成失败"
+    echo "$keys"
     exit 1
   fi
 }
@@ -861,7 +862,7 @@ show_status() {
   xray_status="$(systemctl is-active xray 2>/dev/null || true)"
   nginx_status="$(systemctl is-active nginx 2>/dev/null || true)"
 
-  echo "version      : ${VERSION}"
+  echo "version      : ${APP_VERSION}"
   echo "install_mode : ${INSTALL_MODE:-unknown}"
   echo "target_port  : ${TARGET_PORT:-unknown}"
   echo "xray         : ${xray_status:-unknown}"
@@ -1089,7 +1090,7 @@ menu() {
     cat <<EOF
 =============================================
    VLESS + XHTTP + REALITY 偷自己域名 菜单版
-        （v${VERSION} / 当前不含 ENC）
+        （v${APP_VERSION} / 当前不含 ENC）
 =============================================
 1) 全新安装 / 重装
 2) 重签 / 续签证书
@@ -1128,7 +1129,7 @@ main() {
       show_help
       ;;
     -v|--version|version)
-      echo "${APP_NAME} ${VERSION}"
+      echo "${APP_NAME} ${APP_VERSION}"
       ;;
     menu)
       require_root
