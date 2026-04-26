@@ -2,7 +2,7 @@
 set -Eeuo pipefail
 
 APP_NAME="vless-xhttp-reality-self"
-APP_VERSION="0.8.2"
+APP_VERSION="0.8.3"
 
 STATE_DIR="/etc/${APP_NAME}"
 STATE_FILE="${STATE_DIR}/install.env"
@@ -985,17 +985,10 @@ show_node_info() {
     fi
   fi
 
-  if [[ -f "$COMBO_SUB_RAW_TXT" ]]; then
-    echo "[合并订阅原文]"
-    cat "$COMBO_SUB_RAW_TXT"
-    echo
-  fi
-
   if ! has_vless_install && ! has_hy2_install; then
     yellow "未检测到可展示的协议配置"
   fi
 
-  cyan "浏览器访问： https://${DOMAIN}/"
   cyan "========================================"
 }
 
