@@ -2,7 +2,7 @@
 set -Eeuo pipefail
 
 APP_NAME="vless-xhttp-reality-self"
-APP_VERSION="0.5.3"
+APP_VERSION="0.5.4"
 
 STATE_DIR="/etc/${APP_NAME}"
 STATE_FILE="${STATE_DIR}/install.env"
@@ -652,8 +652,11 @@ for line in text.splitlines(True):
 if changed:
     path.write_text("".join(out), encoding="utf-8")
 PY
-    changed=1
   done < <(list_active_nginx_files)
+
+  if nginx_active_config_has_target_port; then
+    changed=1
+  fi
 
   if [[ $changed -ne 1 ]]; then
     if nginx_active_config_has_target_port; then
