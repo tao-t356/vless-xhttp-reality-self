@@ -2,7 +2,7 @@
 set -Eeuo pipefail
 
 APP_NAME="vless-xhttp-reality-self"
-APP_VERSION="0.7.0"
+APP_VERSION="0.8.0"
 
 STATE_DIR="/etc/${APP_NAME}"
 STATE_FILE="${STATE_DIR}/install.env"
@@ -117,6 +117,14 @@ load_state() {
   [[ -f "$STATE_FILE" ]] || return 1
   # shellcheck disable=SC1090
   source "$STATE_FILE"
+}
+
+has_vless_install() {
+  [[ -n "${UUID:-}" && -n "${PUBLIC_KEY:-}" && -f "$XRAY_CFG" ]]
+}
+
+has_hy2_install() {
+  [[ "${HY2_ENABLED:-0}" == "1" && -n "${HY2_PASSWORD:-}" && -f "$HYSTERIA_CFG" ]]
 }
 
 save_state() {
@@ -929,15 +937,33 @@ show_node_info() {
     return
   fi
 
-  if [[ ! -f "$CLIENT_JSON" || ! -f "$SHARE_TXT" ]]; then
+  if has_vless_install && [[ ! -f "$CLIENT_JSON" || ! -f "$SHARE_TXT" ]]; then
     build_client_files
   fi
 
+  if has_hy2_install && [[ ! -f "$HY2_SHARE_TXT" || ! -f "$HY2_CLIENT_YAML" ]]; then
+    build_hysteria2_share_files
+  fi
+
   cyan "================ 节点信息 ================"
-  cat "$SHARE_TXT"
-  echo
-  cyan "二维码/订阅：请在菜单选择 4 查看（支持 SSH 终端直接显示二维码）"
-  cyan "合并订阅：请在菜单选择 5 查看（含 VLESS + HY2）"
+
+  if has_vless_install; then
+    echo "[VLESS]"
+    cat "$SHARE_TXT"
+    echo
+  fi
+
+  if has_hy2_install; then
+    echo "[Hysteria2]"
+    cat "$HY2_SHARE_TXT"
+    echo
+  fi
+
+  if ! has_vless_install && ! has_hy2_install; then
+    yellow "未检测到可展示的协议配置"
+  fi
+
+  cyan "二维码/订阅：请在菜单选择 4 查看（含 VLESS / HY2 / 合并订阅）"
   cyan "浏览器访问： https://${DOMAIN}/"
   cyan "========================================"
 }
@@ -948,26 +974,59 @@ show_qr_and_subscription() {
     return
   fi
 
-  if [[ ! -f "$CLIENT_JSON" || ! -f "$SHARE_TXT" || ! -f "$SUB_RAW_TXT" || ! -f "$SUB_B64_TXT" ]]; then
+  if has_vless_install && [[ ! -f "$CLIENT_JSON" || ! -f "$SHARE_TXT" || ! -f "$SUB_RAW_TXT" || ! -f "$SUB_B64_TXT" ]]; then
     build_client_files
   fi
 
-  cyan "================ 二维码 / 订阅 ================"
-  echo "订阅原文文件: $SUB_RAW_TXT"
-  echo "订阅 Base64 文件: $SUB_B64_TXT"
-  echo "节点二维码 PNG: $NODE_QR_PNG"
-  echo
-  echo "----- 订阅 Base64 -----"
-  cat "$SUB_B64_TXT"
-  echo
-  echo
+  if has_hy2_install && [[ ! -f "$HY2_SHARE_TXT" || ! -f "$HY2_SUB_RAW_TXT" || ! -f "$HY2_SUB_B64_TXT" ]]; then
+    build_hysteria2_share_files
+  fi
 
-  if command -v qrencode >/dev/null 2>&1; then
-    echo "----- 节点二维码（VLESS URI）-----"
-    qrencode -t ANSIUTF8 < "$SUB_RAW_TXT" || true
+  build_combined_subscription_files || true
+
+  cyan "================ 二维码 / 订阅 ================"
+
+  if has_vless_install; then
+    echo "[VLESS]"
+    echo "订阅原文文件: $SUB_RAW_TXT"
+    echo "订阅 Base64 文件: $SUB_B64_TXT"
+    echo "节点二维码 PNG: $NODE_QR_PNG"
+    echo "----- VLESS 订阅 Base64 -----"
+    cat "$SUB_B64_TXT"
     echo
-  else
-    yellow "未安装 qrencode，无法在终端显示二维码"
+    if command -v qrencode >/dev/null 2>&1; then
+      echo "----- VLESS 节点二维码 -----"
+      qrencode -t ANSIUTF8 < "$SUB_RAW_TXT" || true
+      echo
+    fi
+  fi
+
+  if has_hy2_install; then
+    echo "[Hysteria2]"
+    echo "订阅原文文件: $HY2_SUB_RAW_TXT"
+    echo "订阅 Base64 文件: $HY2_SUB_B64_TXT"
+    echo "节点二维码 PNG: $HY2_QR_PNG"
+    echo "----- Hysteria2 订阅 Base64 -----"
+    cat "$HY2_SUB_B64_TXT"
+    echo
+    if command -v qrencode >/dev/null 2>&1; then
+      echo "----- Hysteria2 节点二维码 -----"
+      qrencode -t ANSIUTF8 < "$HY2_SUB_RAW_TXT" || true
+      echo
+    fi
+  fi
+
+  if [[ -f "$COMBO_SUB_RAW_TXT" && -f "$COMBO_SUB_B64_TXT" ]]; then
+    echo "[合并订阅]"
+    echo "订阅原文文件: $COMBO_SUB_RAW_TXT"
+    echo "订阅 Base64 文件: $COMBO_SUB_B64_TXT"
+    echo "----- 合并订阅 Base64 -----"
+    cat "$COMBO_SUB_B64_TXT"
+    echo
+  fi
+
+  if ! has_vless_install && ! has_hy2_install; then
+    yellow "未检测到可展示的协议配置"
   fi
 
   cyan "=============================================="
@@ -1059,22 +1118,31 @@ build_combined_subscription_files() {
   base64 -w 0 < "$COMBO_SUB_RAW_TXT" > "$COMBO_SUB_B64_TXT"
 }
 
-install_hysteria2() {
-  require_root
-
-  if ! load_state; then
-    red "请先完成菜单 1 的主安装，以便复用域名和证书。"
-    return
-  fi
-
+install_hysteria2_core() {
   if ! cert_matches_domain || ! cert_is_currently_valid; then
     red "当前域名证书不可用，请先执行菜单 2 修复证书。"
-    return
+    return 1
   fi
 
   if port_in_use_udp 443 && ! udp_port_used_by_hysteria 443; then
     red "UDP 443 已被其他服务占用，无法安装 Hysteria2。"
     show_udp_port_usage 443
+    return 1
+  fi
+
+  install_hysteria2_binary
+  generate_hy2_password
+  write_hysteria2_config
+  HY2_ENABLED="1"
+  build_hysteria2_share_files
+  return 0
+}
+
+install_hysteria2() {
+  require_root
+
+  if ! load_state; then
+    red "请先完成菜单 1 的主安装，以便复用域名和证书。"
     return
   fi
 
@@ -1086,12 +1154,8 @@ install_hysteria2() {
   backup_existing_files
   arm_auto_rollback
   install_packages
-  install_hysteria2_binary
-  generate_hy2_password
-  write_hysteria2_config
-  HY2_ENABLED="1"
+  install_hysteria2_core
   save_state
-  build_hysteria2_share_files
   build_combined_subscription_files || true
   disarm_auto_rollback
 
@@ -1113,8 +1177,7 @@ show_hysteria2_node_info() {
   cyan "============== Hysteria2 节点信息 =============="
   cat "$HY2_SHARE_TXT"
   echo
-  cyan "二维码/订阅：请在菜单选择 13 查看（支持 SSH 终端直接显示二维码）"
-  cyan "合并订阅：请在菜单选择 5 查看（含 VLESS + HY2）"
+  cyan "二维码/订阅：请在菜单选择 4 查看（含 VLESS / HY2 / 合并订阅）"
   cyan "==============================================="
 }
 
@@ -1231,6 +1294,79 @@ uninstall_hysteria2() {
   green "Hysteria2 已卸载（配置级）"
 }
 
+reset_menu() {
+  local choice
+
+  if ! load_state; then
+    red "未检测到安装记录"
+    return
+  fi
+
+  echo "请选择要重置的协议参数："
+  if has_vless_install; then
+    echo "1) 重置 VLESS 参数"
+  fi
+  if has_hy2_install; then
+    echo "2) 重置 Hysteria2 密码"
+  fi
+  if has_vless_install && has_hy2_install; then
+    echo "3) 全部重置"
+  fi
+  echo "0) 返回"
+  read -r -p "请选择: " choice
+
+  case "$choice" in
+    1)
+      if has_vless_install; then
+        reset_node_identity
+      fi
+      ;;
+    2)
+      if has_hy2_install; then
+        reset_hysteria2_password
+      fi
+      ;;
+    3)
+      if has_vless_install; then
+        reset_node_identity
+      fi
+      if has_hy2_install; then
+        reset_hysteria2_password
+      fi
+      ;;
+    *)
+      ;;
+  esac
+}
+
+uninstall_menu() {
+  local choice
+
+  if ! load_state; then
+    red "未检测到安装记录"
+    return
+  fi
+
+  echo "请选择卸载方式："
+  echo "1) 卸载全部"
+  if has_hy2_install; then
+    echo "2) 仅卸载 Hysteria2"
+  fi
+  echo "0) 返回"
+  read -r -p "请选择: " choice
+
+  case "$choice" in
+    1) uninstall_all ;;
+    2)
+      if has_hy2_install; then
+        uninstall_hysteria2
+      fi
+      ;;
+    *)
+      ;;
+  esac
+}
+
 show_status() {
   local xray_status nginx_status hy2_status
 
@@ -1302,6 +1438,36 @@ show_logs() {
   fi
 }
 
+prompt_install_profile() {
+  local choice
+  INSTALL_WANT_VLESS="0"
+  INSTALL_WANT_HY2="0"
+
+  cat <<'EOF'
+请选择本次安装内容：
+1) 仅安装 / 重装 VLESS-XHTTP-REALITY
+2) 仅安装 / 重装 Hysteria2
+3) 同时安装 / 重装 VLESS + Hysteria2
+0) 返回
+EOF
+  read -r -p "请选择 [0-3]: " choice
+
+  case "$choice" in
+    1)
+      INSTALL_WANT_VLESS="1"
+      ;;
+    2)
+      INSTALL_WANT_HY2="1"
+      ;;
+    3)
+      INSTALL_WANT_VLESS="1"
+      INSTALL_WANT_HY2="1"
+      ;;
+    *)
+      ;;
+  esac
+}
+
 full_install() {
   require_root
 
@@ -1315,44 +1481,66 @@ full_install() {
     return
   fi
 
-  systemctl stop xray 2>/dev/null || true
-  determine_install_mode
-
-  yellow "警告：此操作会覆盖 ${XRAY_CFG}"
-  yellow "Nginx 模式：${INSTALL_MODE}"
-  if [[ "$INSTALL_MODE" == "migrate" ]]; then
-    yellow "将尝试把现有 Nginx 的 443 站点迁移到 127.0.0.1:${TARGET_PORT}"
-  else
-    yellow "将写入伪装站配置 ${NGINX_CFG}"
+  prompt_install_profile
+  if [[ "$INSTALL_WANT_VLESS" != "1" && "$INSTALL_WANT_HY2" != "1" ]]; then
+    return
   fi
+
+  if [[ "$INSTALL_WANT_VLESS" == "1" ]]; then
+    systemctl stop xray 2>/dev/null || true
+    determine_install_mode
+    yellow "警告：此操作会覆盖 ${XRAY_CFG}"
+    yellow "Nginx 模式：${INSTALL_MODE}"
+    if [[ "$INSTALL_MODE" == "migrate" ]]; then
+      yellow "将尝试把现有 Nginx 的 443 站点迁移到 127.0.0.1:${TARGET_PORT}"
+    else
+      yellow "将写入伪装站配置 ${NGINX_CFG}"
+    fi
+  fi
+
+  if [[ "$INSTALL_WANT_HY2" == "1" ]]; then
+    yellow "将安装 / 重装 Hysteria2（UDP 443）"
+    yellow "会复用当前域名证书；未选中的协议不会自动卸载"
+  fi
+
   read -r -p "确认继续？[y/N]: " ans
   [[ "$ans" =~ ^[Yy]$ ]] || return
 
   backup_existing_files
   arm_auto_rollback
   install_packages
-  stop_all_related
-  check_ports_before_install
-  install_xray
   install_acme
-  generate_keys_and_ids
   issue_cert
-  cleanup_generated_nginx_files
 
-  if [[ "$INSTALL_MODE" == "migrate" ]]; then
-    migrate_existing_nginx_to_target_port
-  else
-    write_fake_site
-    write_nginx_fake_conf
+  if [[ "$INSTALL_WANT_VLESS" == "1" ]]; then
+    systemctl stop xray 2>/dev/null || true
+    stop_common_services
+    check_ports_before_install
+    install_xray
+    generate_keys_and_ids
+    cleanup_generated_nginx_files
+
+    if [[ "$INSTALL_MODE" == "migrate" ]]; then
+      migrate_existing_nginx_to_target_port
+    else
+      write_fake_site
+      write_nginx_fake_conf
+    fi
+
+    write_xray_config
   fi
 
-  write_xray_config
-  if [[ "${HY2_ENABLED:-0}" == "1" ]]; then
-    write_hysteria2_config
+  if [[ "$INSTALL_WANT_HY2" == "1" ]]; then
+    install_hysteria2_core
+  fi
+
+  save_state
+  if has_vless_install; then
+    build_client_files
+  fi
+  if has_hy2_install; then
     build_hysteria2_share_files
   fi
-  save_state
-  build_client_files
   build_combined_subscription_files || true
   disarm_auto_rollback
 
@@ -1473,22 +1661,16 @@ Usage:
   ./scripts/install.sh --version
 
 This script opens an interactive menu for:
-  1) Full install / reinstall
+  1) Install / reinstall (choose VLESS / HY2 / BOTH)
   2) Renew certificate
   3) Show node info
   4) Show QR code / subscription (SSH)
-  5) Show combined subscription (VLESS + HY2)
-  6) Show service status
-  7) Restart services
-  8) Show logs
-  9) Reset UUID / path / shortId / REALITY key
- 10) Restore latest backup
- 11) Uninstall
- 12) Install / reinstall Hysteria2
- 13) Show Hysteria2 node info
- 14) Show Hysteria2 QR / subscription (SSH)
- 15) Reset Hysteria2 password
- 16) Uninstall Hysteria2
+  5) Show service status
+  6) Restart services
+  7) Show logs
+  8) Reset parameters
+  9) Restore latest backup
+ 10) Uninstall
 EOF
 }
 
@@ -1504,39 +1686,27 @@ menu() {
 2) 重签 / 续签证书
 3) 查看节点信息
 4) 查看二维码 / 订阅（SSH）
-5) 查看合并订阅（VLESS + HY2）
-6) 查看服务状态
-7) 重启服务
-8) 查看日志
-9) 重置 UUID / path / shortId / key
-10) 恢复最近备份
-11) 卸载
-12) 安装 / 重装 Hysteria2
-13) 查看 Hysteria2 节点
-14) 查看 Hysteria2 二维码 / 订阅（SSH）
-15) 重置 Hysteria2 密码
-16) 卸载 Hysteria2
+5) 查看服务状态
+6) 重启服务
+7) 查看日志
+8) 重置参数
+9) 恢复最近备份
+10) 卸载
 0) 退出
 =============================================
 EOF
-    read -r -p "请选择 [0-16]: " choice
+    read -r -p "请选择 [0-10]: " choice
     case "$choice" in
       1) full_install; pause ;;
       2) renew_cert; pause ;;
       3) show_node_info; pause ;;
       4) show_qr_and_subscription; pause ;;
-      5) show_combined_subscription; pause ;;
-      6) show_status; pause ;;
-      7) restart_services; pause ;;
-      8) show_logs; pause ;;
-      9) reset_node_identity; pause ;;
-      10) restore_latest_backup; pause ;;
-      11) uninstall_all; pause ;;
-      12) install_hysteria2; pause ;;
-      13) show_hysteria2_node_info; pause ;;
-      14) show_hysteria2_qr_and_subscription; pause ;;
-      15) reset_hysteria2_password; pause ;;
-      16) uninstall_hysteria2; pause ;;
+      5) show_status; pause ;;
+      6) restart_services; pause ;;
+      7) show_logs; pause ;;
+      8) reset_menu; pause ;;
+      9) restore_latest_backup; pause ;;
+      10) uninstall_menu; pause ;;
       0) exit 0 ;;
       *) yellow "无效选项"; pause ;;
     esac
