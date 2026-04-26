@@ -2,7 +2,7 @@
 set -Eeuo pipefail
 
 APP_NAME="vless-xhttp-reality-self"
-APP_VERSION="0.5.4"
+APP_VERSION="0.6.0"
 
 STATE_DIR="/etc/${APP_NAME}"
 STATE_FILE="${STATE_DIR}/install.env"
@@ -20,6 +20,15 @@ SHARE_TXT="/root/${APP_NAME}-share.txt"
 SUB_RAW_TXT="/root/${APP_NAME}-subscription-raw.txt"
 SUB_B64_TXT="/root/${APP_NAME}-subscription-base64.txt"
 NODE_QR_PNG="/root/${APP_NAME}-node-qr.png"
+
+HYSTERIA_CFG="/etc/hysteria/config.yaml"
+HY2_CLIENT_YAML="/root/${APP_NAME}-hy2-client.yaml"
+HY2_SHARE_TXT="/root/${APP_NAME}-hy2-share.txt"
+HY2_SUB_RAW_TXT="/root/${APP_NAME}-hy2-subscription-raw.txt"
+HY2_SUB_B64_TXT="/root/${APP_NAME}-hy2-subscription-base64.txt"
+HY2_QR_PNG="/root/${APP_NAME}-hy2-node-qr.png"
+HY2_SERVICE="hysteria-server.service"
+
 BACKUP_ROOT="/root/${APP_NAME}-backup"
 
 DEFAULT_TARGET_PORT="8443"
@@ -36,6 +45,8 @@ PRIVATE_KEY=""
 PUBLIC_KEY=""
 INSTALL_MODE="fake"
 LAST_BACKUP_DIR=""
+HY2_ENABLED="0"
+HY2_PASSWORD=""
 AUTO_ROLLBACK_ARMED="0"
 ROLLBACK_IN_PROGRESS="0"
 
@@ -119,6 +130,8 @@ save_state() {
     printf 'TARGET_PORT=%q\n' "$TARGET_PORT"
     printf 'INSTALL_MODE=%q\n' "$INSTALL_MODE"
     printf 'LAST_BACKUP_DIR=%q\n' "$LAST_BACKUP_DIR"
+    printf 'HY2_ENABLED=%q\n' "$HY2_ENABLED"
+    printf 'HY2_PASSWORD=%q\n' "$HY2_PASSWORD"
   } > "$STATE_FILE"
   chmod 600 "$STATE_FILE"
 }
@@ -142,6 +155,7 @@ stop_common_services() {
 
 stop_all_related() {
   systemctl stop xray 2>/dev/null || true
+  systemctl stop "$HY2_SERVICE" 2>/dev/null || true
   stop_common_services
 }
 
@@ -150,9 +164,19 @@ port_in_use() {
   ss -ltn | awk '{print $4}' | grep -Eq "(:|\\])${port}$"
 }
 
+port_in_use_udp() {
+  local port="$1"
+  ss -lun | awk '{print $5}' | grep -Eq "(:|\\])${port}$"
+}
+
 show_port_usage() {
   local port="$1"
   ss -ltnp | grep -E "(:|\\])${port}\\b" || true
+}
+
+show_udp_port_usage() {
+  local port="$1"
+  ss -lunp | grep -E "(:|\\])${port}\\b" || true
 }
 
 port_used_by_nginx() {
@@ -163,6 +187,11 @@ port_used_by_nginx() {
 port_used_by_common_web_service() {
   local port="$1"
   show_port_usage "$port" | grep -Eqi 'nginx|apache2|httpd|caddy'
+}
+
+udp_port_used_by_hysteria() {
+  local port="$1"
+  show_udp_port_usage "$port" | grep -Eqi 'hysteria'
 }
 
 list_active_nginx_files() {
@@ -280,6 +309,20 @@ backup_existing_files() {
     copied=1
   fi
 
+  if [[ -d /etc/hysteria ]]; then
+    mkdir -p "$LAST_BACKUP_DIR/etc"
+    cp -a /etc/hysteria "$LAST_BACKUP_DIR/etc/"
+    copied=1
+  fi
+
+  for hy2_file in "$HY2_CLIENT_YAML" "$HY2_SHARE_TXT" "$HY2_SUB_RAW_TXT" "$HY2_SUB_B64_TXT" "$HY2_QR_PNG"; do
+    if [[ -f "$hy2_file" ]]; then
+      mkdir -p "$LAST_BACKUP_DIR$(dirname "$hy2_file")"
+      cp -a "$hy2_file" "$LAST_BACKUP_DIR$hy2_file"
+      copied=1
+    fi
+  done
+
   if [[ $copied -eq 1 ]]; then
     green "已备份现有配置到: $LAST_BACKUP_DIR"
   else
@@ -299,7 +342,8 @@ restore_backup_dir() {
 
   stop_all_related
 
-  rm -f "$NGINX_CFG" "$NGINX_REALIP_CFG" "$CLIENT_JSON" "$SHARE_TXT" "$SUB_RAW_TXT" "$SUB_B64_TXT" "$NODE_QR_PNG"
+  rm -f "$NGINX_CFG" "$NGINX_REALIP_CFG" "$CLIENT_JSON" "$SHARE_TXT" "$SUB_RAW_TXT" "$SUB_B64_TXT" "$NODE_QR_PNG" \
+    "$HY2_CLIENT_YAML" "$HY2_SHARE_TXT" "$HY2_SUB_RAW_TXT" "$HY2_SUB_B64_TXT" "$HY2_QR_PNG"
   rm -rf "$WEB_ROOT" "$SSL_DIR"
 
   if [[ -d "$backup_dir/etc/nginx" ]]; then
@@ -332,6 +376,23 @@ restore_backup_dir() {
     rm -rf "$STATE_DIR"
   fi
 
+  if [[ -d "$backup_dir/etc/hysteria" ]]; then
+    rm -rf /etc/hysteria
+    mkdir -p /etc
+    cp -a "$backup_dir/etc/hysteria" /etc/
+  else
+    rm -rf /etc/hysteria
+  fi
+
+  for hy2_file in "$HY2_CLIENT_YAML" "$HY2_SHARE_TXT" "$HY2_SUB_RAW_TXT" "$HY2_SUB_B64_TXT" "$HY2_QR_PNG"; do
+    if [[ -f "$backup_dir$hy2_file" ]]; then
+      mkdir -p "$(dirname "$hy2_file")"
+      cp -a "$backup_dir$hy2_file" "$hy2_file"
+    else
+      rm -f "$hy2_file"
+    fi
+  done
+
   if [[ -d /etc/nginx && -x "$(command -v nginx 2>/dev/null)" ]]; then
     nginx -t
     systemctl enable nginx >/dev/null 2>&1 || true
@@ -342,6 +403,13 @@ restore_backup_dir() {
     xray run -test -c "$XRAY_CFG"
     systemctl enable xray >/dev/null 2>&1 || true
     systemctl restart xray
+  fi
+
+  if [[ -f "$HYSTERIA_CFG" && -x "$(command -v hysteria 2>/dev/null)" ]]; then
+    systemctl enable "$HY2_SERVICE" >/dev/null 2>&1 || true
+    systemctl restart "$HY2_SERVICE"
+  else
+    systemctl disable --now "$HY2_SERVICE" >/dev/null 2>&1 || true
   fi
 
   green "已恢复备份: $backup_dir"
@@ -901,19 +969,224 @@ show_qr_and_subscription() {
   cyan "=============================================="
 }
 
+install_hysteria2_binary() {
+  if command -v hysteria >/dev/null 2>&1 && systemctl list-unit-files 2>/dev/null | grep -q "^${HY2_SERVICE}"; then
+    return 0
+  fi
+
+  HYSTERIA_USER=root bash <(curl -fsSL https://get.hy2.sh/)
+}
+
+generate_hy2_password() {
+  HY2_PASSWORD="$(openssl rand -base64 24 | tr -d '\r\n=' | cut -c1-24)"
+}
+
+write_hysteria2_config() {
+  mkdir -p /etc/hysteria
+
+  cat > "$HYSTERIA_CFG" <<EOF
+listen: :443
+
+tls:
+  cert: ${SSL_DIR}/fullchain.cer
+  key: ${SSL_DIR}/private.key
+  sniGuard: strict
+
+auth:
+  type: password
+  password: ${HY2_PASSWORD}
+
+speedTest: true
+EOF
+
+  systemctl enable --now "$HY2_SERVICE"
+  systemctl restart "$HY2_SERVICE"
+}
+
+build_hysteria2_share_files() {
+  local e_auth e_label uri
+  e_auth="$(urlenc "$HY2_PASSWORD")"
+  e_label="$(urlenc "${DOMAIN}-hy2")"
+  uri="hysteria2://${e_auth}@${DOMAIN}:443/?sni=${DOMAIN}#${e_label}"
+
+  cat > "$HY2_CLIENT_YAML" <<EOF
+server: ${DOMAIN}:443
+auth: ${HY2_PASSWORD}
+tls:
+  sni: ${DOMAIN}
+  insecure: false
+EOF
+
+  cat > "$HY2_SHARE_TXT" <<EOF
+domain: $DOMAIN
+auth: $HY2_PASSWORD
+
+=== Hysteria2 URI ===
+$uri
+
+=== Client YAML ===
+$HY2_CLIENT_YAML
+EOF
+
+  printf '%s\n' "$uri" > "$HY2_SUB_RAW_TXT"
+  printf '%s\n' "$uri" | base64 -w 0 > "$HY2_SUB_B64_TXT"
+
+  if command -v qrencode >/dev/null 2>&1; then
+    printf '%s' "$uri" | qrencode -o "$HY2_QR_PNG" -t PNG -s 8 -m 2 >/dev/null 2>&1 || true
+  fi
+}
+
+install_hysteria2() {
+  require_root
+
+  if ! load_state; then
+    red "请先完成菜单 1 的主安装，以便复用域名和证书。"
+    return
+  fi
+
+  if ! cert_matches_domain || ! cert_is_currently_valid; then
+    red "当前域名证书不可用，请先执行菜单 2 修复证书。"
+    return
+  fi
+
+  if port_in_use_udp 443 && ! udp_port_used_by_hysteria 443; then
+    red "UDP 443 已被其他服务占用，无法安装 Hysteria2。"
+    show_udp_port_usage 443
+    return
+  fi
+
+  yellow "将为当前域名 ${DOMAIN} 安装/重装 Hysteria2（UDP 443）"
+  yellow "会复用现有证书：${SSL_DIR}/fullchain.cer"
+  read -r -p "确认继续？[y/N]: " ans
+  [[ "$ans" =~ ^[Yy]$ ]] || return
+
+  backup_existing_files
+  arm_auto_rollback
+  install_packages
+  install_hysteria2_binary
+  generate_hy2_password
+  write_hysteria2_config
+  HY2_ENABLED="1"
+  save_state
+  build_hysteria2_share_files
+  disarm_auto_rollback
+
+  green "Hysteria2 安装完成"
+  echo
+  show_hysteria2_node_info
+}
+
+show_hysteria2_node_info() {
+  if ! load_state || [[ "${HY2_ENABLED:-0}" != "1" ]]; then
+    red "未检测到 Hysteria2 安装记录"
+    return
+  fi
+
+  if [[ ! -f "$HY2_SHARE_TXT" || ! -f "$HY2_CLIENT_YAML" ]]; then
+    build_hysteria2_share_files
+  fi
+
+  cyan "============== Hysteria2 节点信息 =============="
+  cat "$HY2_SHARE_TXT"
+  echo
+  cyan "二维码/订阅：请在菜单选择 13 查看（支持 SSH 终端直接显示二维码）"
+  cyan "==============================================="
+}
+
+show_hysteria2_qr_and_subscription() {
+  if ! load_state || [[ "${HY2_ENABLED:-0}" != "1" ]]; then
+    red "未检测到 Hysteria2 安装记录"
+    return
+  fi
+
+  if [[ ! -f "$HY2_SHARE_TXT" || ! -f "$HY2_SUB_RAW_TXT" || ! -f "$HY2_SUB_B64_TXT" ]]; then
+    build_hysteria2_share_files
+  fi
+
+  cyan "=========== Hysteria2 二维码 / 订阅 ==========="
+  echo "订阅原文文件: $HY2_SUB_RAW_TXT"
+  echo "订阅 Base64 文件: $HY2_SUB_B64_TXT"
+  echo "节点二维码 PNG: $HY2_QR_PNG"
+  echo
+  echo "----- Hysteria2 订阅 Base64 -----"
+  cat "$HY2_SUB_B64_TXT"
+  echo
+  echo
+
+  if command -v qrencode >/dev/null 2>&1; then
+    echo "----- Hysteria2 节点二维码 -----"
+    qrencode -t ANSIUTF8 < "$HY2_SUB_RAW_TXT" || true
+    echo
+  else
+    yellow "未安装 qrencode，无法在终端显示二维码"
+  fi
+
+  cyan "==============================================="
+}
+
+reset_hysteria2_password() {
+  require_root
+
+  if ! load_state || [[ "${HY2_ENABLED:-0}" != "1" ]]; then
+    red "未检测到 Hysteria2 安装记录"
+    return
+  fi
+
+  yellow "此操作将重置 Hysteria2 密码。"
+  read -r -p "确认继续？[y/N]: " ans
+  [[ "$ans" =~ ^[Yy]$ ]] || return
+
+  backup_existing_files
+  arm_auto_rollback
+  generate_hy2_password
+  write_hysteria2_config
+  save_state
+  build_hysteria2_share_files
+  disarm_auto_rollback
+
+  green "Hysteria2 密码已重置"
+  echo
+  show_hysteria2_node_info
+}
+
+uninstall_hysteria2() {
+  require_root
+
+  if ! load_state || [[ "${HY2_ENABLED:-0}" != "1" ]]; then
+    red "未检测到 Hysteria2 安装记录"
+    return
+  fi
+
+  yellow "将停止并清理 Hysteria2 配置与分享文件"
+  yellow "不会自动卸载 Hysteria 二进制"
+  read -r -p "确认卸载 Hysteria2？[y/N]: " ans
+  [[ "$ans" =~ ^[Yy]$ ]] || return
+
+  systemctl disable --now "$HY2_SERVICE" >/dev/null 2>&1 || true
+  rm -rf /etc/hysteria
+  rm -f "$HY2_CLIENT_YAML" "$HY2_SHARE_TXT" "$HY2_SUB_RAW_TXT" "$HY2_SUB_B64_TXT" "$HY2_QR_PNG"
+  HY2_ENABLED="0"
+  HY2_PASSWORD=""
+  save_state
+
+  green "Hysteria2 已卸载（配置级）"
+}
+
 show_status() {
-  local xray_status nginx_status
+  local xray_status nginx_status hy2_status
 
   load_state || true
 
   xray_status="$(systemctl is-active xray 2>/dev/null || true)"
   nginx_status="$(systemctl is-active nginx 2>/dev/null || true)"
+  hy2_status="$(systemctl is-active "$HY2_SERVICE" 2>/dev/null || true)"
 
   echo "version      : ${APP_VERSION}"
   echo "install_mode : ${INSTALL_MODE:-unknown}"
   echo "target_port  : ${TARGET_PORT:-unknown}"
   echo "xray         : ${xray_status:-unknown}"
   echo "nginx        : ${nginx_status:-unknown}"
+  echo "hysteria2    : ${hy2_status:-unknown}"
   echo
 
   if command -v xray >/dev/null 2>&1; then
@@ -924,6 +1197,7 @@ show_status() {
 
   echo "监听端口："
   ss -ltnp | grep -E "(:|\\])(80|443|${TARGET_PORT:-$DEFAULT_TARGET_PORT})\\b" || true
+  ss -lunp | grep -E "(:|\\])443\\b" || true
   echo
 
   if [[ -d "$BACKUP_ROOT" ]]; then
@@ -940,6 +1214,9 @@ restart_services() {
 
   systemctl restart nginx
   systemctl restart xray
+  if [[ "${HY2_ENABLED:-0}" == "1" ]]; then
+    systemctl restart "$HY2_SERVICE"
+  fi
   green "服务已重启"
 }
 
@@ -957,6 +1234,12 @@ show_logs() {
     tail -n 50 /var/log/nginx/error.log || true
   else
     echo "未找到 /var/log/nginx/error.log"
+  fi
+
+  if [[ "${HY2_ENABLED:-0}" == "1" ]]; then
+    echo
+    echo "========== Hysteria2 日志（最近 50 行） =========="
+    journalctl -u "$HY2_SERVICE" -n 50 --no-pager 2>/dev/null || true
   fi
 }
 
@@ -1005,6 +1288,10 @@ full_install() {
   fi
 
   write_xray_config
+  if [[ "${HY2_ENABLED:-0}" == "1" ]]; then
+    write_hysteria2_config
+    build_hysteria2_share_files
+  fi
   save_state
   build_client_files
   disarm_auto_rollback
@@ -1073,6 +1360,9 @@ renew_cert() {
     --reloadcmd "systemctl reload nginx || true"
 
   systemctl restart nginx
+  if [[ "${HY2_ENABLED:-0}" == "1" ]]; then
+    systemctl restart "$HY2_SERVICE"
+  fi
   green "证书已续签 / 重装完成"
 }
 
@@ -1103,8 +1393,11 @@ uninstall_all() {
   fi
 
   stop_all_related
+  systemctl disable --now "$HY2_SERVICE" >/dev/null 2>&1 || true
 
-  rm -f "$XRAY_CFG" "$NGINX_CFG" "$NGINX_REALIP_CFG" "$CLIENT_JSON" "$SHARE_TXT" "$SUB_RAW_TXT" "$SUB_B64_TXT" "$NODE_QR_PNG"
+  rm -f "$XRAY_CFG" "$NGINX_CFG" "$NGINX_REALIP_CFG" "$CLIENT_JSON" "$SHARE_TXT" "$SUB_RAW_TXT" "$SUB_B64_TXT" "$NODE_QR_PNG" \
+    "$HY2_CLIENT_YAML" "$HY2_SHARE_TXT" "$HY2_SUB_RAW_TXT" "$HY2_SUB_B64_TXT" "$HY2_QR_PNG"
+  rm -rf /etc/hysteria
   rm -rf "$WEB_ROOT" "$SSL_DIR" "$STATE_DIR"
 
   green "卸载完成（仅清理本脚本生成内容）"
@@ -1128,6 +1421,11 @@ This script opens an interactive menu for:
   8) Reset UUID / path / shortId / REALITY key
   9) Restore latest backup
  10) Uninstall
+ 11) Install / reinstall Hysteria2
+ 12) Show Hysteria2 node info
+ 13) Show Hysteria2 QR / subscription (SSH)
+ 14) Reset Hysteria2 password
+ 15) Uninstall Hysteria2
 EOF
 }
 
@@ -1136,8 +1434,8 @@ menu() {
     clear
     cat <<EOF
 =============================================
-   VLESS + XHTTP + REALITY 偷自己域名 菜单版
-        （v${APP_VERSION} / 当前不含 ENC）
+   VLESS + XHTTP + REALITY + Hysteria2 菜单版
+     （v${APP_VERSION} / 当前 XHTTP 不含 ENC）
 =============================================
 1) 全新安装 / 重装
 2) 重签 / 续签证书
@@ -1149,10 +1447,15 @@ menu() {
 8) 重置 UUID / path / shortId / key
 9) 恢复最近备份
 10) 卸载
+11) 安装 / 重装 Hysteria2
+12) 查看 Hysteria2 节点
+13) 查看 Hysteria2 二维码 / 订阅（SSH）
+14) 重置 Hysteria2 密码
+15) 卸载 Hysteria2
 0) 退出
 =============================================
 EOF
-    read -r -p "请选择 [0-10]: " choice
+    read -r -p "请选择 [0-15]: " choice
     case "$choice" in
       1) full_install; pause ;;
       2) renew_cert; pause ;;
@@ -1164,6 +1467,11 @@ EOF
       8) reset_node_identity; pause ;;
       9) restore_latest_backup; pause ;;
       10) uninstall_all; pause ;;
+      11) install_hysteria2; pause ;;
+      12) show_hysteria2_node_info; pause ;;
+      13) show_hysteria2_qr_and_subscription; pause ;;
+      14) reset_hysteria2_password; pause ;;
+      15) uninstall_hysteria2; pause ;;
       0) exit 0 ;;
       *) yellow "无效选项"; pause ;;
     esac

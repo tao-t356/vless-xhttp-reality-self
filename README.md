@@ -8,6 +8,7 @@
 - VLESS
 - XHTTP
 - REALITY
+- Hysteria2
 - 偷自己域名（steal oneself）
 - 本地伪装站
 
@@ -24,6 +25,8 @@
 - 自动检测并迁移现有 **Nginx 443 网站** 到 `127.0.0.1:8443`
 - `443` 使用 REALITY
 - 内部通过 `fallback -> @xhttp`
+- 支持额外启用 **Hysteria2 / UDP 443**
+- Hysteria2 复用同一域名和证书
 - 自动输出 Xray 客户端示例与分享信息
 - 自动输出订阅原文 / Base64 订阅
 - 自动生成节点二维码 PNG，并支持终端显示二维码
@@ -42,6 +45,7 @@ flowchart TD
   C --> D["XHTTP inbound"]
   B --> E["target -> 127.0.0.1:8443"]
   E --> F["Nginx fake site"]
+  G["Hysteria2 Client"] --> H["UDP 443 / Hysteria2"]
 ```
 
 ## 功能菜单
@@ -57,6 +61,11 @@ flowchart TD
 8) 重置 UUID / path / shortId / key
 9) 恢复最近备份
 10) 卸载
+11) 安装 / 重装 Hysteria2
+12) 查看 Hysteria2 节点
+13) 查看 Hysteria2 二维码 / 订阅（SSH）
+14) 重置 Hysteria2 密码
+15) 卸载 Hysteria2
 0) 退出
 ```
 
@@ -99,6 +108,12 @@ bash <(curl -fsSL https://raw.githubusercontent.com/tao-t356/vless-xhttp-reality
 /root/vless-xhttp-reality-self-subscription-raw.txt
 /root/vless-xhttp-reality-self-subscription-base64.txt
 /root/vless-xhttp-reality-self-node-qr.png
+/etc/hysteria/config.yaml
+/root/vless-xhttp-reality-self-hy2-client.yaml
+/root/vless-xhttp-reality-self-hy2-share.txt
+/root/vless-xhttp-reality-self-hy2-subscription-raw.txt
+/root/vless-xhttp-reality-self-hy2-subscription-base64.txt
+/root/vless-xhttp-reality-self-hy2-node-qr.png
 ```
 
 ## 已知限制
@@ -113,6 +128,7 @@ bash <(curl -fsSL https://raw.githubusercontent.com/tao-t356/vless-xhttp-reality
 - 自动回滚依赖最近一次成功生成的备份
 - 当前仓库只提供 **Xray 客户端示例**
 - `sing-box` 对 XHTTP 的完整兼容性建议单独验证后再补充
+- Hysteria2 当前使用 **password auth**
 - 当前“订阅”输出为：
   - 原始 URI 列表
   - Base64 文本订阅
@@ -154,6 +170,8 @@ bash <(curl -fsSL https://raw.githubusercontent.com/tao-t356/vless-xhttp-reality
 - [XHTTP 文档](https://xtls.github.io/en/config/transports/xhttp.html)
 - [REALITY 文档](https://xtls.github.io/en/config/transport.html)
 - [steal_oneself 示例](https://github.com/chika0801/Xray-examples/tree/main/VLESS-XHTTP-REALITY/steal_oneself)
+- [Hysteria 2 Full Server Config](https://v2.hysteria.network/docs/advanced/Full-Server-Config/)
+- [Hysteria 2 URI Scheme](https://v2.hysteria.network/docs/developers/URI-Scheme/)
 
 ## License
 
