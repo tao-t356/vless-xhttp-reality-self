@@ -2,7 +2,7 @@
 set -Eeuo pipefail
 
 APP_NAME="vless-xhttp-reality-self"
-APP_VERSION="0.5.2"
+APP_VERSION="0.5.3"
 
 STATE_DIR="/etc/${APP_NAME}"
 STATE_FILE="${STATE_DIR}/install.env"
@@ -414,8 +414,55 @@ install_acme() {
   fi
 }
 
+cert_files_exist() {
+  [[ -s "$SSL_DIR/fullchain.cer" && -s "$SSL_DIR/private.key" ]]
+}
+
+cert_matches_domain() {
+  if ! cert_files_exist; then
+    return 1
+  fi
+
+  openssl x509 -in "$SSL_DIR/fullchain.cer" -noout -ext subjectAltName 2>/dev/null \
+    | grep -Eqi "(^|[,[:space:]])DNS:${DOMAIN//./\\.}([,[:space:]]|$)"
+}
+
+cert_is_currently_valid() {
+  if ! cert_files_exist; then
+    return 1
+  fi
+
+  openssl x509 -checkend 0 -noout -in "$SSL_DIR/fullchain.cer" >/dev/null 2>&1
+}
+
+install_cert_from_acme_cache() {
+  if [[ ! -x "$ACME_SH" ]]; then
+    return 1
+  fi
+
+  "$ACME_SH" --install-cert -d "$DOMAIN" --ecc \
+    --fullchain-file "$SSL_DIR/fullchain.cer" \
+    --key-file "$SSL_DIR/private.key" \
+    --reloadcmd "systemctl reload nginx || true" >/dev/null 2>&1 || return 1
+
+  chmod 600 "$SSL_DIR/private.key" || true
+  cert_matches_domain && cert_is_currently_valid
+}
+
 issue_cert() {
   mkdir -p "$SSL_DIR"
+
+  if cert_matches_domain && cert_is_currently_valid; then
+    green "检测到当前域名已有可用证书，跳过重新申请。"
+    yellow "如需强制更新证书，请使用菜单 2。"
+    chmod 600 "$SSL_DIR/private.key" || true
+    return 0
+  fi
+
+  if install_cert_from_acme_cache; then
+    green "已从 acme.sh 缓存恢复证书，无需重新下单。"
+    return 0
+  fi
 
   stop_common_services
 
