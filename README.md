@@ -20,9 +20,11 @@
 - 自动安装 Xray / Nginx / acme.sh
 - 自动申请并安装 Let's Encrypt 证书
 - 自动部署本机伪装站
+- 安装前自动备份旧配置
 - `443` 使用 REALITY
 - 内部通过 `fallback -> @xhttp`
 - 自动输出 Xray 客户端示例与分享信息
+- 提供重启服务与查看日志菜单
 
 ## 架构说明
 
@@ -42,7 +44,9 @@ flowchart TD
 2) 重签 / 续签证书
 3) 查看节点信息
 4) 查看服务状态
-5) 卸载
+5) 重启服务
+6) 查看日志
+7) 卸载
 0) 退出
 ```
 
@@ -90,6 +94,7 @@ bash <(curl -fsSL https://raw.githubusercontent.com/tao-t356/vless-xhttp-reality
 - 默认会覆盖：
   - `/usr/local/etc/xray/config.json`
   - `/etc/nginx/conf.d/vless-xhttp-reality-self.conf`
+- 但脚本会先把检测到的旧配置备份到 `/root/vless-xhttp-reality-self-backup/`
 - 当前仓库只提供 **Xray 客户端示例**
 - `sing-box` 对 XHTTP 的完整兼容性建议单独验证后再补充
 
@@ -117,7 +122,7 @@ bash <(curl -fsSL https://raw.githubusercontent.com/tao-t356/vless-xhttp-reality
 后续建议优先完善：
 
 1. 保留已有 Nginx 站点并迁移到 `8443`
-2. 安装前自动备份 / 回滚
+2. 备份后的自动回滚
 3. 增加日志查看与故障排查菜单
 4. 增加重置 `UUID / path / shortId`
 5. 补充 GitHub Release 与版本号流程

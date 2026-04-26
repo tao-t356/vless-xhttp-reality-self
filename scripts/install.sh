@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
-set -euo pipefail
+set -Eeuo pipefail
 
 APP_NAME="vless-xhttp-reality-self"
+VERSION="0.2.0"
 STATE_DIR="/etc/${APP_NAME}"
 STATE_FILE="${STATE_DIR}/install.env"
 XRAY_CFG="/usr/local/etc/xray/config.json"
@@ -12,11 +13,20 @@ CLIENT_JSON="/root/${APP_NAME}-client.json"
 SHARE_TXT="/root/${APP_NAME}-share.txt"
 TARGET_PORT="8001"
 ACME_SH="/root/.acme.sh/acme.sh"
+BACKUP_ROOT="/root/${APP_NAME}-backup"
 
 green()  { echo -e "\033[32m$*\033[0m"; }
 yellow() { echo -e "\033[33m$*\033[0m"; }
 red()    { echo -e "\033[31m$*\033[0m"; }
 cyan()   { echo -e "\033[36m$*\033[0m"; }
+
+on_error() {
+  local exit_code=$?
+  red "脚本执行失败，行号: ${BASH_LINENO[0]:-unknown}，退出码: ${exit_code}"
+  exit "$exit_code"
+}
+
+trap on_error ERR
 
 pause() {
   read -r -p "按回车继续..." _
@@ -27,6 +37,30 @@ require_root() {
     red "请用 root 运行"
     exit 1
   fi
+}
+
+require_supported_os() {
+  if [[ ! -r /etc/os-release ]]; then
+    red "无法识别系统版本"
+    exit 1
+  fi
+
+  # shellcheck disable=SC1091
+  source /etc/os-release
+
+  if ! command -v apt-get >/dev/null 2>&1; then
+    red "当前脚本仅支持 Debian / Ubuntu（apt 系）"
+    exit 1
+  fi
+
+  case "${ID:-}:${ID_LIKE:-}" in
+    debian:*|ubuntu:*|*:debian*)
+      ;;
+    *)
+      yellow "检测到系统: ${PRETTY_NAME:-unknown}"
+      yellow "当前脚本按 Debian / Ubuntu 适配，继续前请自行确认兼容性。"
+      ;;
+  esac
 }
 
 load_state() {
@@ -61,6 +95,51 @@ stop_all_related() {
   stop_common_services
 }
 
+backup_existing_files() {
+  local ts backup_dir copied=0
+  ts="$(date +%Y%m%d-%H%M%S)"
+  backup_dir="${BACKUP_ROOT}/${ts}"
+
+  mkdir -p "$backup_dir"
+
+  if [[ -f "$XRAY_CFG" ]]; then
+    mkdir -p "$backup_dir$(dirname "$XRAY_CFG")"
+    cp -a "$XRAY_CFG" "$backup_dir$XRAY_CFG"
+    copied=1
+  fi
+
+  if [[ -f "$NGINX_CFG" ]]; then
+    mkdir -p "$backup_dir$(dirname "$NGINX_CFG")"
+    cp -a "$NGINX_CFG" "$backup_dir$NGINX_CFG"
+    copied=1
+  fi
+
+  if [[ -d "$WEB_ROOT" ]]; then
+    mkdir -p "$backup_dir$(dirname "$WEB_ROOT")"
+    cp -a "$WEB_ROOT" "$backup_dir$WEB_ROOT"
+    copied=1
+  fi
+
+  if [[ -d "$SSL_DIR" ]]; then
+    mkdir -p "$backup_dir$(dirname "$SSL_DIR")"
+    cp -a "$SSL_DIR" "$backup_dir$SSL_DIR"
+    copied=1
+  fi
+
+  if [[ -f "$STATE_FILE" ]]; then
+    mkdir -p "$backup_dir$(dirname "$STATE_FILE")"
+    cp -a "$STATE_FILE" "$backup_dir$STATE_FILE"
+    copied=1
+  fi
+
+  if [[ $copied -eq 1 ]]; then
+    green "已备份现有配置到: $backup_dir"
+  else
+    rm -rf "$backup_dir"
+    yellow "未检测到需要备份的旧配置"
+  fi
+}
+
 port_in_use() {
   local port="$1"
   ss -ltn | awk '{print $4}' | grep -Eq "(:|\\])${port}$"
@@ -76,6 +155,12 @@ check_ports_before_install() {
   if port_in_use 80; then
     red "80 端口仍被占用，无法签发证书。"
     ss -ltnp | grep -E '(:|\\])80\\b' || true
+    exit 1
+  fi
+
+  if port_in_use "$TARGET_PORT"; then
+    red "${TARGET_PORT} 端口仍被占用，无法部署本地伪装站。"
+    ss -ltnp | grep -E "(:|\\])${TARGET_PORT}\\b" || true
     exit 1
   fi
 }
@@ -261,7 +346,7 @@ write_xray_config() {
         ]
       },
       "streamSettings": {
-        "network": "tcp",
+        "network": "raw",
         "security": "reality",
         "realitySettings": {
           "show": false,
@@ -385,12 +470,53 @@ show_status() {
   xray_status="$(systemctl is-active xray 2>/dev/null || true)"
   nginx_status="$(systemctl is-active nginx 2>/dev/null || true)"
 
+  echo "version: ${VERSION}"
   echo "xray : ${xray_status:-unknown}"
   echo "nginx: ${nginx_status:-unknown}"
   echo
 
+  if command -v xray >/dev/null 2>&1; then
+    echo "xray version:"
+    xray version | head -n 1 || true
+    echo
+  fi
+
   echo "监听端口："
   ss -ltnp | grep -E "(:|\\])(80|443|${TARGET_PORT})\\b" || true
+  echo
+
+  if [[ -d "$BACKUP_ROOT" ]]; then
+    echo "备份目录:"
+    ls -1 "$BACKUP_ROOT" 2>/dev/null || true
+  fi
+}
+
+restart_services() {
+  if ! load_state; then
+    red "未检测到安装记录"
+    return
+  fi
+
+  systemctl restart nginx
+  systemctl restart xray
+  green "服务已重启"
+}
+
+show_logs() {
+  if ! load_state; then
+    red "未检测到安装记录"
+    return
+  fi
+
+  echo "========== xray 日志（最近 50 行） =========="
+  journalctl -u xray -n 50 --no-pager 2>/dev/null || true
+  echo
+  echo "========== nginx 错误日志（最近 50 行） =========="
+  if [[ -f /var/log/nginx/error.log ]]; then
+    tail -n 50 /var/log/nginx/error.log || true
+  else
+    echo "未找到 /var/log/nginx/error.log"
+  fi
 }
 
 full_install() {
@@ -411,6 +537,7 @@ full_install() {
   read -r -p "确认继续？[y/N]: " ans
   [[ "$ans" =~ ^[Yy]$ ]] || return
 
+  backup_existing_files
   stop_all_related
   check_ports_before_install
   install_packages
@@ -492,33 +619,39 @@ This script opens an interactive menu for:
   2) Renew certificate
   3) Show node info
   4) Show service status
-  5) Uninstall
+  5) Restart services
+  6) Show logs
+  7) Uninstall
 EOF
 }
 
 menu() {
   while true; do
     clear
-    cat <<'EOF'
+    cat <<EOF
 =============================================
    VLESS + XHTTP + REALITY 偷自己域名 菜单版
-              （当前版本：不含 ENC）
+              （v${VERSION} / 当前不含 ENC）
 =============================================
 1) 全新安装 / 重装
 2) 重签 / 续签证书
 3) 查看节点信息
 4) 查看服务状态
-5) 卸载
+5) 重启服务
+6) 查看日志
+7) 卸载
 0) 退出
 =============================================
 EOF
-    read -r -p "请选择 [0-5]: " choice
+    read -r -p "请选择 [0-7]: " choice
     case "$choice" in
       1) full_install; pause ;;
       2) renew_cert; pause ;;
       3) show_node_info; pause ;;
       4) show_status; pause ;;
-      5) uninstall_all; pause ;;
+      5) restart_services; pause ;;
+      6) show_logs; pause ;;
+      7) uninstall_all; pause ;;
       0) exit 0 ;;
       *) yellow "无效选项"; pause ;;
     esac
@@ -527,6 +660,7 @@ EOF
 
 main() {
   require_root
+  require_supported_os
 
   case "${1:-menu}" in
     -h|--help|help)
