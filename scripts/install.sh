@@ -2,7 +2,7 @@
 set -Eeuo pipefail
 
 APP_NAME="vless-xhttp-reality-self"
-APP_VERSION="0.8.4"
+APP_VERSION="0.8.5"
 
 STATE_DIR="/etc/${APP_NAME}"
 STATE_FILE="${STATE_DIR}/install.env"
@@ -1638,7 +1638,7 @@ menu() {
     clear
     cat <<EOF
 =============================================
-    VLESS 协议 + Hysteria2 协议 菜单版
+       VLESS + Hysteria2 一键脚本
       （v${APP_VERSION} / 当前 VLESS 不含 ENC）
 =============================================
 1) 全新安装 / 重装
