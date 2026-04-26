@@ -2,7 +2,7 @@
 set -Eeuo pipefail
 
 APP_NAME="vless-xhttp-reality-self"
-APP_VERSION="0.8.0"
+APP_VERSION="0.8.1"
 
 STATE_DIR="/etc/${APP_NAME}"
 STATE_FILE="${STATE_DIR}/install.env"
@@ -217,7 +217,7 @@ nginx_active_config_has_443() {
   local file
   while IFS= read -r file; do
     [[ -f "$file" ]] || continue
-    if grep -Eq '^[[:space:]]*listen[[:space:]].*443([[:space:];]|$)' "$file"; then
+    if grep -Eq '^[[:space:]]*listen[[:space:]].*(^|[^0-9])443([[:space:];]|$)' "$file"; then
       return 0
     fi
   done < <(list_active_nginx_files)
@@ -239,7 +239,7 @@ nginx_active_config_has_target_port() {
   local file
   while IFS= read -r file; do
     [[ -f "$file" ]] || continue
-    if grep -Eq "^[[:space:]]*listen[[:space:]].*127\\.0\\.0\\.1:${TARGET_PORT}([[:space:];]|$)" "$file"; then
+    if grep -Eq "^[[:space:]]*listen[[:space:]].*(127\\.0\\.0\\.1:)?${TARGET_PORT}([[:space:];]|$)" "$file"; then
       return 0
     fi
   done < <(list_active_nginx_files)
@@ -272,7 +272,11 @@ determine_install_mode() {
   fi
 
   if [[ "$INSTALL_MODE" == "migrate" ]]; then
-    green "检测到现有 Nginx HTTPS 站点，将尝试迁移到 127.0.0.1:${TARGET_PORT}"
+    if nginx_active_config_has_target_port && ! nginx_active_config_has_443; then
+      green "检测到 Nginx 已处于 127.0.0.1:${TARGET_PORT} 迁移状态，本次将跳过重复迁移"
+    else
+      green "检测到现有 Nginx HTTPS 站点，将尝试迁移到 127.0.0.1:${TARGET_PORT}"
+    fi
     if ! nginx_active_config_mentions_domain; then
       yellow "未在当前 Nginx 有效配置中明确检测到域名 ${DOMAIN}"
       yellow "仍会继续迁移 443 站点，但请确认该域名确实指向当前站点。"
@@ -656,6 +660,16 @@ migrate_existing_nginx_to_target_port() {
   local changed=0 file
 
   write_nginx_realip_conf
+
+  if nginx_active_config_has_target_port && ! nginx_active_config_has_443; then
+    yellow "检测到 Nginx 已监听在 127.0.0.1:${TARGET_PORT}，跳过重复迁移"
+    cleanup_generated_nginx_files
+    write_nginx_realip_conf
+    nginx -t
+    systemctl enable nginx >/dev/null 2>&1 || true
+    systemctl restart nginx
+    return 0
+  fi
 
   while IFS= read -r file; do
     [[ -f "$file" ]] || continue
