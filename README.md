@@ -26,7 +26,9 @@
 - 内部通过 `fallback -> @xhttp`
 - 自动输出 Xray 客户端示例与分享信息
 - 提供重启服务与查看日志菜单
+- 维护操作失败时自动回滚到最近备份
 - 提供最近一次备份恢复菜单
+- 支持一键重置 `UUID / path / shortId / REALITY key`
 
 ## 架构说明
 
@@ -48,8 +50,9 @@ flowchart TD
 4) 查看服务状态
 5) 重启服务
 6) 查看日志
-7) 恢复最近备份
-8) 卸载
+7) 重置 UUID / path / shortId / key
+8) 恢复最近备份
+9) 卸载
 0) 退出
 ```
 
@@ -100,6 +103,7 @@ bash <(curl -fsSL https://raw.githubusercontent.com/tao-t356/vless-xhttp-reality
   - `/usr/local/etc/xray/config.json`
   - `/etc/nginx/conf.d/vless-xhttp-reality-self.conf`
 - 但脚本会先把检测到的旧配置备份到 `/root/vless-xhttp-reality-self-backup/`
+- 自动回滚依赖最近一次成功生成的备份
 - 当前仓库只提供 **Xray 客户端示例**
 - `sing-box` 对 XHTTP 的完整兼容性建议单独验证后再补充
 
@@ -126,11 +130,11 @@ bash <(curl -fsSL https://raw.githubusercontent.com/tao-t356/vless-xhttp-reality
 
 后续建议优先完善：
 
-1. 保留已有 Nginx 站点并迁移到 `8443`
-2. 失败后的自动回滚
-3. 增加日志查看与故障排查菜单
-4. 增加重置 `UUID / path / shortId`
-5. 补充 GitHub Release 与版本号流程
+1. 失败后的更细粒度自动回滚
+2. 输出二维码 / 订阅信息
+3. 多域名 / 多用户支持
+4. 补充 GitHub Release 与版本号流程
+5. 更多环境兼容性测试
 
 更多计划见：[docs/ROADMAP.md](./docs/ROADMAP.md)
 

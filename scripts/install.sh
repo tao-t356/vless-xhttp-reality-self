@@ -2,7 +2,7 @@
 set -Eeuo pipefail
 
 APP_NAME="vless-xhttp-reality-self"
-VERSION="0.3.0"
+VERSION="0.4.0"
 
 STATE_DIR="/etc/${APP_NAME}"
 STATE_FILE="${STATE_DIR}/install.env"
@@ -33,6 +33,8 @@ PRIVATE_KEY=""
 PUBLIC_KEY=""
 INSTALL_MODE="fake"
 LAST_BACKUP_DIR=""
+AUTO_ROLLBACK_ARMED="0"
+ROLLBACK_IN_PROGRESS="0"
 
 green()  { echo -e "\033[32m$*\033[0m"; }
 yellow() { echo -e "\033[33m$*\033[0m"; }
@@ -41,7 +43,20 @@ cyan()   { echo -e "\033[36m$*\033[0m"; }
 
 on_error() {
   local exit_code=$?
+
+  trap - ERR
   red "脚本执行失败，行号: ${BASH_LINENO[0]:-unknown}，退出码: ${exit_code}"
+
+  if [[ "${AUTO_ROLLBACK_ARMED}" == "1" && "${ROLLBACK_IN_PROGRESS}" != "1" && -n "${LAST_BACKUP_DIR}" && -d "${LAST_BACKUP_DIR}" ]]; then
+    yellow "检测到安装/维护过程中断，尝试自动回滚到: ${LAST_BACKUP_DIR}"
+    ROLLBACK_IN_PROGRESS="1"
+    if restore_backup_dir "$LAST_BACKUP_DIR"; then
+      green "自动回滚完成"
+    else
+      red "自动回滚失败，请手动检查备份: ${LAST_BACKUP_DIR}"
+    fi
+  fi
+
   exit "$exit_code"
 }
 
@@ -103,6 +118,17 @@ save_state() {
     printf 'LAST_BACKUP_DIR=%q\n' "$LAST_BACKUP_DIR"
   } > "$STATE_FILE"
   chmod 600 "$STATE_FILE"
+}
+
+arm_auto_rollback() {
+  if [[ -n "$LAST_BACKUP_DIR" && -d "$LAST_BACKUP_DIR" ]]; then
+    AUTO_ROLLBACK_ARMED="1"
+  fi
+}
+
+disarm_auto_rollback() {
+  AUTO_ROLLBACK_ARMED="0"
+  ROLLBACK_IN_PROGRESS="0"
 }
 
 stop_common_services() {
@@ -303,13 +329,13 @@ restore_backup_dir() {
     rm -rf "$STATE_DIR"
   fi
 
-  if [[ -d /etc/nginx ]]; then
+  if [[ -d /etc/nginx && -x "$(command -v nginx 2>/dev/null)" ]]; then
     nginx -t
     systemctl enable nginx >/dev/null 2>&1 || true
     systemctl restart nginx
   fi
 
-  if [[ -f "$XRAY_CFG" ]]; then
+  if [[ -f "$XRAY_CFG" && -x "$(command -v xray 2>/dev/null)" ]]; then
     xray run -test -c "$XRAY_CFG"
     systemctl enable xray >/dev/null 2>&1 || true
     systemctl restart xray
@@ -868,6 +894,7 @@ full_install() {
   [[ "$ans" =~ ^[Yy]$ ]] || return
 
   backup_existing_files
+  arm_auto_rollback
   install_packages
   stop_all_related
   check_ports_before_install
@@ -887,8 +914,40 @@ full_install() {
   write_xray_config
   save_state
   build_client_files
+  disarm_auto_rollback
 
   green "安装完成"
+  echo
+  show_node_info
+}
+
+reset_node_identity() {
+  require_root
+
+  if ! load_state; then
+    red "未检测到安装记录"
+    return
+  fi
+
+  yellow "此操作将重置以下项目："
+  echo "  - UUID"
+  echo "  - XHTTP path"
+  echo "  - REALITY shortId"
+  echo "  - REALITY key pair"
+  echo
+  yellow "不会重新签发证书，也不会改动现有 Nginx 迁移模式。"
+  read -r -p "确认继续？[y/N]: " ans
+  [[ "$ans" =~ ^[Yy]$ ]] || return
+
+  backup_existing_files
+  arm_auto_rollback
+  generate_keys_and_ids
+  write_xray_config
+  save_state
+  build_client_files
+  disarm_auto_rollback
+
+  green "身份参数已重置"
   echo
   show_node_info
 }
@@ -972,8 +1031,9 @@ This script opens an interactive menu for:
   4) Show service status
   5) Restart services
   6) Show logs
-  7) Restore latest backup
-  8) Uninstall
+  7) Reset UUID / path / shortId / REALITY key
+  8) Restore latest backup
+  9) Uninstall
 EOF
 }
 
@@ -991,12 +1051,13 @@ menu() {
 4) 查看服务状态
 5) 重启服务
 6) 查看日志
-7) 恢复最近备份
-8) 卸载
+7) 重置 UUID / path / shortId / key
+8) 恢复最近备份
+9) 卸载
 0) 退出
 =============================================
 EOF
-    read -r -p "请选择 [0-8]: " choice
+    read -r -p "请选择 [0-9]: " choice
     case "$choice" in
       1) full_install; pause ;;
       2) renew_cert; pause ;;
@@ -1004,8 +1065,9 @@ EOF
       4) show_status; pause ;;
       5) restart_services; pause ;;
       6) show_logs; pause ;;
-      7) restore_latest_backup; pause ;;
-      8) uninstall_all; pause ;;
+      7) reset_node_identity; pause ;;
+      8) restore_latest_backup; pause ;;
+      9) uninstall_all; pause ;;
       0) exit 0 ;;
       *) yellow "无效选项"; pause ;;
     esac
