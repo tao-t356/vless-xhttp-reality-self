@@ -25,6 +25,8 @@
 - `443` 使用 REALITY
 - 内部通过 `fallback -> @xhttp`
 - 自动输出 Xray 客户端示例与分享信息
+- 自动输出订阅原文 / Base64 订阅
+- 自动生成节点二维码 PNG，并支持终端显示二维码
 - 提供重启服务与查看日志菜单
 - 维护操作失败时自动回滚到最近备份
 - 提供最近一次备份恢复菜单
@@ -47,12 +49,13 @@ flowchart TD
 1) 全新安装 / 重装
 2) 重签 / 续签证书
 3) 查看节点信息
-4) 查看服务状态
-5) 重启服务
-6) 查看日志
-7) 重置 UUID / path / shortId / key
-8) 恢复最近备份
-9) 卸载
+4) 查看二维码 / 订阅
+5) 查看服务状态
+6) 重启服务
+7) 查看日志
+8) 重置 UUID / path / shortId / key
+9) 恢复最近备份
+10) 卸载
 0) 退出
 ```
 
@@ -92,6 +95,9 @@ bash <(curl -fsSL https://raw.githubusercontent.com/tao-t356/vless-xhttp-reality
 /etc/vless-xhttp-reality-self/install.env
 /root/vless-xhttp-reality-self-client.json
 /root/vless-xhttp-reality-self-share.txt
+/root/vless-xhttp-reality-self-subscription-raw.txt
+/root/vless-xhttp-reality-self-subscription-base64.txt
+/root/vless-xhttp-reality-self-node-qr.png
 ```
 
 ## 已知限制
@@ -106,6 +112,10 @@ bash <(curl -fsSL https://raw.githubusercontent.com/tao-t356/vless-xhttp-reality
 - 自动回滚依赖最近一次成功生成的备份
 - 当前仓库只提供 **Xray 客户端示例**
 - `sing-box` 对 XHTTP 的完整兼容性建议单独验证后再补充
+- 当前“订阅”输出为：
+  - 原始 URI 列表
+  - Base64 文本订阅
+  - 节点二维码
 
 ## 仓库结构
 
@@ -130,11 +140,11 @@ bash <(curl -fsSL https://raw.githubusercontent.com/tao-t356/vless-xhttp-reality
 
 后续建议优先完善：
 
-1. 失败后的更细粒度自动回滚
-2. 输出二维码 / 订阅信息
-3. 多域名 / 多用户支持
-4. 补充 GitHub Release 与版本号流程
-5. 更多环境兼容性测试
+1. 多域名 / 多用户支持
+2. 补充 GitHub Release 与版本号流程
+3. 更多环境兼容性测试
+4. 更完整的订阅分发方式
+5. 更细粒度自动回滚
 
 更多计划见：[docs/ROADMAP.md](./docs/ROADMAP.md)
 

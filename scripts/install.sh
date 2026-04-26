@@ -2,7 +2,7 @@
 set -Eeuo pipefail
 
 APP_NAME="vless-xhttp-reality-self"
-VERSION="0.4.0"
+VERSION="0.5.0"
 
 STATE_DIR="/etc/${APP_NAME}"
 STATE_FILE="${STATE_DIR}/install.env"
@@ -17,6 +17,9 @@ SSL_DIR="/etc/ssl/${APP_NAME}"
 
 CLIENT_JSON="/root/${APP_NAME}-client.json"
 SHARE_TXT="/root/${APP_NAME}-share.txt"
+SUB_RAW_TXT="/root/${APP_NAME}-subscription-raw.txt"
+SUB_B64_TXT="/root/${APP_NAME}-subscription-base64.txt"
+NODE_QR_PNG="/root/${APP_NAME}-node-qr.png"
 BACKUP_ROOT="/root/${APP_NAME}-backup"
 
 DEFAULT_TARGET_PORT="8443"
@@ -296,7 +299,7 @@ restore_backup_dir() {
 
   stop_all_related
 
-  rm -f "$NGINX_CFG" "$NGINX_REALIP_CFG" "$CLIENT_JSON" "$SHARE_TXT"
+  rm -f "$NGINX_CFG" "$NGINX_REALIP_CFG" "$CLIENT_JSON" "$SHARE_TXT" "$SUB_RAW_TXT" "$SUB_B64_TXT" "$NODE_QR_PNG"
   rm -rf "$WEB_ROOT" "$SSL_DIR"
 
   if [[ -d "$backup_dir/etc/nginx" ]]; then
@@ -396,7 +399,7 @@ check_ports_before_install() {
 install_packages() {
   export DEBIAN_FRONTEND=noninteractive
   apt-get update
-  apt-get install -y curl socat openssl nginx jq ca-certificates python3
+  apt-get install -y curl socat openssl nginx jq ca-certificates python3 qrencode
 }
 
 install_xray() {
@@ -789,6 +792,13 @@ $uri
 === Client JSON ===
 $CLIENT_JSON
 EOF
+
+  printf '%s\n' "$uri" > "$SUB_RAW_TXT"
+  printf '%s\n' "$uri" | base64 -w 0 > "$SUB_B64_TXT"
+
+  if command -v qrencode >/dev/null 2>&1; then
+    printf '%s' "$uri" | qrencode -o "$NODE_QR_PNG" -t PNG -s 8 -m 2 >/dev/null 2>&1 || true
+  fi
 }
 
 show_node_info() {
@@ -804,8 +814,43 @@ show_node_info() {
   cyan "================ 节点信息 ================"
   cat "$SHARE_TXT"
   echo
+  cyan "订阅原文: $SUB_RAW_TXT"
+  cyan "订阅 Base64: $SUB_B64_TXT"
+  cyan "节点二维码 PNG: $NODE_QR_PNG"
+  echo
   cyan "浏览器访问： https://${DOMAIN}/"
   cyan "========================================"
+}
+
+show_qr_and_subscription() {
+  if ! load_state; then
+    red "未检测到安装记录"
+    return
+  fi
+
+  if [[ ! -f "$CLIENT_JSON" || ! -f "$SHARE_TXT" || ! -f "$SUB_RAW_TXT" || ! -f "$SUB_B64_TXT" ]]; then
+    build_client_files
+  fi
+
+  cyan "================ 二维码 / 订阅 ================"
+  echo "订阅原文文件: $SUB_RAW_TXT"
+  echo "订阅 Base64 文件: $SUB_B64_TXT"
+  echo "节点二维码 PNG: $NODE_QR_PNG"
+  echo
+  echo "----- 订阅 Base64 -----"
+  cat "$SUB_B64_TXT"
+  echo
+  echo
+
+  if command -v qrencode >/dev/null 2>&1; then
+    echo "----- 节点二维码（VLESS URI）-----"
+    qrencode -t ANSIUTF8 < "$SUB_RAW_TXT" || true
+    echo
+  else
+    yellow "未安装 qrencode，无法在终端显示二维码"
+  fi
+
+  cyan "=============================================="
 }
 
 show_status() {
@@ -1011,7 +1056,7 @@ uninstall_all() {
 
   stop_all_related
 
-  rm -f "$XRAY_CFG" "$NGINX_CFG" "$NGINX_REALIP_CFG" "$CLIENT_JSON" "$SHARE_TXT"
+  rm -f "$XRAY_CFG" "$NGINX_CFG" "$NGINX_REALIP_CFG" "$CLIENT_JSON" "$SHARE_TXT" "$SUB_RAW_TXT" "$SUB_B64_TXT" "$NODE_QR_PNG"
   rm -rf "$WEB_ROOT" "$SSL_DIR" "$STATE_DIR"
 
   green "卸载完成（仅清理本脚本生成内容）"
@@ -1028,12 +1073,13 @@ This script opens an interactive menu for:
   1) Full install / reinstall
   2) Renew certificate
   3) Show node info
-  4) Show service status
-  5) Restart services
-  6) Show logs
-  7) Reset UUID / path / shortId / REALITY key
-  8) Restore latest backup
-  9) Uninstall
+  4) Show QR code / subscription
+  5) Show service status
+  6) Restart services
+  7) Show logs
+  8) Reset UUID / path / shortId / REALITY key
+  9) Restore latest backup
+ 10) Uninstall
 EOF
 }
 
@@ -1048,26 +1094,28 @@ menu() {
 1) 全新安装 / 重装
 2) 重签 / 续签证书
 3) 查看节点信息
-4) 查看服务状态
-5) 重启服务
-6) 查看日志
-7) 重置 UUID / path / shortId / key
-8) 恢复最近备份
-9) 卸载
+4) 查看二维码 / 订阅
+5) 查看服务状态
+6) 重启服务
+7) 查看日志
+8) 重置 UUID / path / shortId / key
+9) 恢复最近备份
+10) 卸载
 0) 退出
 =============================================
 EOF
-    read -r -p "请选择 [0-9]: " choice
+    read -r -p "请选择 [0-10]: " choice
     case "$choice" in
       1) full_install; pause ;;
       2) renew_cert; pause ;;
       3) show_node_info; pause ;;
-      4) show_status; pause ;;
-      5) restart_services; pause ;;
-      6) show_logs; pause ;;
-      7) reset_node_identity; pause ;;
-      8) restore_latest_backup; pause ;;
-      9) uninstall_all; pause ;;
+      4) show_qr_and_subscription; pause ;;
+      5) show_status; pause ;;
+      6) restart_services; pause ;;
+      7) show_logs; pause ;;
+      8) reset_node_identity; pause ;;
+      9) restore_latest_backup; pause ;;
+      10) uninstall_all; pause ;;
       0) exit 0 ;;
       *) yellow "无效选项"; pause ;;
     esac
