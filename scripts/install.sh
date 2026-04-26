@@ -2,7 +2,7 @@
 set -Eeuo pipefail
 
 APP_NAME="vless-xhttp-reality-self"
-APP_VERSION="0.5.1"
+APP_VERSION="0.5.2"
 
 STATE_DIR="/etc/${APP_NAME}"
 STATE_FILE="${STATE_DIR}/install.env"
@@ -815,10 +815,7 @@ show_node_info() {
   cyan "================ 节点信息 ================"
   cat "$SHARE_TXT"
   echo
-  cyan "订阅原文: $SUB_RAW_TXT"
-  cyan "订阅 Base64: $SUB_B64_TXT"
-  cyan "节点二维码 PNG: $NODE_QR_PNG"
-  echo
+  cyan "二维码/订阅：请在菜单选择 4 查看（支持 SSH 终端直接显示二维码）"
   cyan "浏览器访问： https://${DOMAIN}/"
   cyan "========================================"
 }
@@ -1074,7 +1071,7 @@ This script opens an interactive menu for:
   1) Full install / reinstall
   2) Renew certificate
   3) Show node info
-  4) Show QR code / subscription
+  4) Show QR code / subscription (SSH)
   5) Show service status
   6) Restart services
   7) Show logs
@@ -1095,7 +1092,7 @@ menu() {
 1) 全新安装 / 重装
 2) 重签 / 续签证书
 3) 查看节点信息
-4) 查看二维码 / 订阅
+4) 查看二维码 / 订阅（SSH）
 5) 查看服务状态
 6) 重启服务
 7) 查看日志
