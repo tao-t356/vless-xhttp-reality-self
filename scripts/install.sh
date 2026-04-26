@@ -2,7 +2,7 @@
 set -Eeuo pipefail
 
 APP_NAME="vless-xhttp-reality-self"
-APP_VERSION="0.8.1"
+APP_VERSION="0.8.2"
 
 STATE_DIR="/etc/${APP_NAME}"
 STATE_FILE="${STATE_DIR}/install.env"
@@ -959,83 +959,35 @@ show_node_info() {
     build_hysteria2_share_files
   fi
 
+  build_combined_subscription_files || true
+
   cyan "================ 节点信息 ================"
 
   if has_vless_install; then
-    echo "[VLESS]"
-    cat "$SHARE_TXT"
+    echo "[VLESS URL]"
+    sed -n '/^=== VLESS URI ===$/ {n;p;}' "$SHARE_TXT"
     echo
-  fi
-
-  if has_hy2_install; then
-    echo "[Hysteria2]"
-    cat "$HY2_SHARE_TXT"
-    echo
-  fi
-
-  if ! has_vless_install && ! has_hy2_install; then
-    yellow "未检测到可展示的协议配置"
-  fi
-
-  cyan "二维码/订阅：请在菜单选择 4 查看（含 VLESS / HY2 / 合并订阅）"
-  cyan "浏览器访问： https://${DOMAIN}/"
-  cyan "========================================"
-}
-
-show_qr_and_subscription() {
-  if ! load_state; then
-    red "未检测到安装记录"
-    return
-  fi
-
-  if has_vless_install && [[ ! -f "$CLIENT_JSON" || ! -f "$SHARE_TXT" || ! -f "$SUB_RAW_TXT" || ! -f "$SUB_B64_TXT" ]]; then
-    build_client_files
-  fi
-
-  if has_hy2_install && [[ ! -f "$HY2_SHARE_TXT" || ! -f "$HY2_SUB_RAW_TXT" || ! -f "$HY2_SUB_B64_TXT" ]]; then
-    build_hysteria2_share_files
-  fi
-
-  build_combined_subscription_files || true
-
-  cyan "================ 二维码 / 订阅 ================"
-
-  if has_vless_install; then
-    echo "[VLESS]"
-    echo "订阅原文文件: $SUB_RAW_TXT"
-    echo "订阅 Base64 文件: $SUB_B64_TXT"
-    echo "节点二维码 PNG: $NODE_QR_PNG"
-    echo "----- VLESS 订阅 Base64 -----"
-    cat "$SUB_B64_TXT"
-    echo
-    if command -v qrencode >/dev/null 2>&1; then
-      echo "----- VLESS 节点二维码 -----"
+    if command -v qrencode >/dev/null 2>&1 && [[ -f "$SUB_RAW_TXT" ]]; then
+      echo "----- VLESS 二维码 -----"
       qrencode -t ANSIUTF8 < "$SUB_RAW_TXT" || true
       echo
     fi
   fi
 
   if has_hy2_install; then
-    echo "[Hysteria2]"
-    echo "订阅原文文件: $HY2_SUB_RAW_TXT"
-    echo "订阅 Base64 文件: $HY2_SUB_B64_TXT"
-    echo "节点二维码 PNG: $HY2_QR_PNG"
-    echo "----- Hysteria2 订阅 Base64 -----"
-    cat "$HY2_SUB_B64_TXT"
+    echo "[Hysteria2 URL]"
+    sed -n '/^=== Hysteria2 URI ===$/ {n;p;}' "$HY2_SHARE_TXT"
     echo
-    if command -v qrencode >/dev/null 2>&1; then
-      echo "----- Hysteria2 节点二维码 -----"
+    if command -v qrencode >/dev/null 2>&1 && [[ -f "$HY2_SUB_RAW_TXT" ]]; then
+      echo "----- Hysteria2 二维码 -----"
       qrencode -t ANSIUTF8 < "$HY2_SUB_RAW_TXT" || true
       echo
     fi
   fi
 
-  if [[ -f "$COMBO_SUB_RAW_TXT" && -f "$COMBO_SUB_B64_TXT" ]]; then
-    echo "[合并订阅]"
-    echo "订阅原文文件: $COMBO_SUB_RAW_TXT"
-    echo "订阅 Base64 文件: $COMBO_SUB_B64_TXT"
-    echo "----- 合并订阅 Base64 -----"
-    cat "$COMBO_SUB_B64_TXT"
+  if [[ -f "$COMBO_SUB_RAW_TXT" ]]; then
+    echo "[合并订阅原文]"
+    cat "$COMBO_SUB_RAW_TXT"
     echo
   fi
 
@@ -1043,7 +995,8 @@ show_qr_and_subscription() {
     yellow "未检测到可展示的协议配置"
   fi
 
-  cyan "=============================================="
+  cyan "浏览器访问： https://${DOMAIN}/"
+  cyan "========================================"
 }
 
 install_hysteria2_binary() {
@@ -1677,14 +1630,13 @@ Usage:
 This script opens an interactive menu for:
   1) Install / reinstall (choose VLESS / HY2 / BOTH)
   2) Renew certificate
-  3) Show node info
-  4) Show QR code / subscription (SSH)
-  5) Show service status
-  6) Restart services
-  7) Show logs
-  8) Reset parameters
-  9) Restore latest backup
- 10) Uninstall
+  3) Show node info + URL + QR
+  4) Show service status
+  5) Restart services
+  6) Show logs
+  7) Reset parameters
+  8) Restore latest backup
+  9) Uninstall
 EOF
 }
 
@@ -1698,29 +1650,27 @@ menu() {
 =============================================
 1) 全新安装 / 重装
 2) 重签 / 续签证书
-3) 查看节点信息
-4) 查看二维码 / 订阅（SSH）
-5) 查看服务状态
-6) 重启服务
-7) 查看日志
-8) 重置参数
-9) 恢复最近备份
-10) 卸载
+3) 查看节点信息 / URL / 二维码
+4) 查看服务状态
+5) 重启服务
+6) 查看日志
+7) 重置参数
+8) 恢复最近备份
+9) 卸载
 0) 退出
 =============================================
 EOF
-    read -r -p "请选择 [0-10]: " choice
+    read -r -p "请选择 [0-9]: " choice
     case "$choice" in
       1) full_install; pause ;;
       2) renew_cert; pause ;;
       3) show_node_info; pause ;;
-      4) show_qr_and_subscription; pause ;;
-      5) show_status; pause ;;
-      6) restart_services; pause ;;
-      7) show_logs; pause ;;
-      8) reset_menu; pause ;;
-      9) restore_latest_backup; pause ;;
-      10) uninstall_menu; pause ;;
+      4) show_status; pause ;;
+      5) restart_services; pause ;;
+      6) show_logs; pause ;;
+      7) reset_menu; pause ;;
+      8) restore_latest_backup; pause ;;
+      9) uninstall_menu; pause ;;
       0) exit 0 ;;
       *) yellow "无效选项"; pause ;;
     esac
