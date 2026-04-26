@@ -2,18 +2,37 @@
 set -Eeuo pipefail
 
 APP_NAME="vless-xhttp-reality-self"
-VERSION="0.2.0"
+VERSION="0.3.0"
+
 STATE_DIR="/etc/${APP_NAME}"
 STATE_FILE="${STATE_DIR}/install.env"
+
 XRAY_CFG="/usr/local/etc/xray/config.json"
+
 NGINX_CFG="/etc/nginx/conf.d/${APP_NAME}.conf"
+NGINX_REALIP_CFG="/etc/nginx/conf.d/${APP_NAME}-realip.conf"
+
 WEB_ROOT="/var/www/${APP_NAME}"
 SSL_DIR="/etc/ssl/${APP_NAME}"
+
 CLIENT_JSON="/root/${APP_NAME}-client.json"
 SHARE_TXT="/root/${APP_NAME}-share.txt"
-TARGET_PORT="8001"
-ACME_SH="/root/.acme.sh/acme.sh"
 BACKUP_ROOT="/root/${APP_NAME}-backup"
+
+DEFAULT_TARGET_PORT="8443"
+TARGET_PORT="$DEFAULT_TARGET_PORT"
+
+ACME_SH="/root/.acme.sh/acme.sh"
+
+DOMAIN=""
+EMAIL=""
+UUID=""
+XHTTP_PATH=""
+SHORT_ID=""
+PRIVATE_KEY=""
+PUBLIC_KEY=""
+INSTALL_MODE="fake"
+LAST_BACKUP_DIR=""
 
 green()  { echo -e "\033[32m$*\033[0m"; }
 yellow() { echo -e "\033[33m$*\033[0m"; }
@@ -58,7 +77,7 @@ require_supported_os() {
       ;;
     *)
       yellow "检测到系统: ${PRETTY_NAME:-unknown}"
-      yellow "当前脚本按 Debian / Ubuntu 适配，继续前请自行确认兼容性。"
+      yellow "当前脚本按 Debian / Ubuntu 适配，请自行确认兼容性。"
       ;;
   esac
 }
@@ -80,6 +99,8 @@ save_state() {
     printf 'PRIVATE_KEY=%q\n' "$PRIVATE_KEY"
     printf 'PUBLIC_KEY=%q\n' "$PUBLIC_KEY"
     printf 'TARGET_PORT=%q\n' "$TARGET_PORT"
+    printf 'INSTALL_MODE=%q\n' "$INSTALL_MODE"
+    printf 'LAST_BACKUP_DIR=%q\n' "$LAST_BACKUP_DIR"
   } > "$STATE_FILE"
   chmod 600 "$STATE_FILE"
 }
@@ -95,72 +116,253 @@ stop_all_related() {
   stop_common_services
 }
 
-backup_existing_files() {
-  local ts backup_dir copied=0
-  ts="$(date +%Y%m%d-%H%M%S)"
-  backup_dir="${BACKUP_ROOT}/${ts}"
-
-  mkdir -p "$backup_dir"
-
-  if [[ -f "$XRAY_CFG" ]]; then
-    mkdir -p "$backup_dir$(dirname "$XRAY_CFG")"
-    cp -a "$XRAY_CFG" "$backup_dir$XRAY_CFG"
-    copied=1
-  fi
-
-  if [[ -f "$NGINX_CFG" ]]; then
-    mkdir -p "$backup_dir$(dirname "$NGINX_CFG")"
-    cp -a "$NGINX_CFG" "$backup_dir$NGINX_CFG"
-    copied=1
-  fi
-
-  if [[ -d "$WEB_ROOT" ]]; then
-    mkdir -p "$backup_dir$(dirname "$WEB_ROOT")"
-    cp -a "$WEB_ROOT" "$backup_dir$WEB_ROOT"
-    copied=1
-  fi
-
-  if [[ -d "$SSL_DIR" ]]; then
-    mkdir -p "$backup_dir$(dirname "$SSL_DIR")"
-    cp -a "$SSL_DIR" "$backup_dir$SSL_DIR"
-    copied=1
-  fi
-
-  if [[ -f "$STATE_FILE" ]]; then
-    mkdir -p "$backup_dir$(dirname "$STATE_FILE")"
-    cp -a "$STATE_FILE" "$backup_dir$STATE_FILE"
-    copied=1
-  fi
-
-  if [[ $copied -eq 1 ]]; then
-    green "已备份现有配置到: $backup_dir"
-  else
-    rm -rf "$backup_dir"
-    yellow "未检测到需要备份的旧配置"
-  fi
-}
-
 port_in_use() {
   local port="$1"
   ss -ltn | awk '{print $4}' | grep -Eq "(:|\\])${port}$"
 }
 
+show_port_usage() {
+  local port="$1"
+  ss -ltnp | grep -E "(:|\\])${port}\\b" || true
+}
+
+port_used_by_nginx() {
+  local port="$1"
+  show_port_usage "$port" | grep -qi 'nginx'
+}
+
+port_used_by_common_web_service() {
+  local port="$1"
+  show_port_usage "$port" | grep -Eqi 'nginx|apache2|httpd|caddy'
+}
+
+list_active_nginx_files() {
+  {
+    find /etc/nginx/conf.d -maxdepth 1 -type f -name '*.conf' 2>/dev/null || true
+    find /etc/nginx/sites-enabled -maxdepth 1 \( -type f -o -type l \) 2>/dev/null | while IFS= read -r f; do
+      realpath "$f" 2>/dev/null || true
+    done
+  } | awk 'NF && !seen[$0]++'
+}
+
+nginx_active_config_has_443() {
+  local file
+  while IFS= read -r file; do
+    [[ -f "$file" ]] || continue
+    if grep -Eq '^[[:space:]]*listen[[:space:]].*443([[:space:];]|$)' "$file"; then
+      return 0
+    fi
+  done < <(list_active_nginx_files)
+  return 1
+}
+
+nginx_active_config_mentions_domain() {
+  local file
+  while IFS= read -r file; do
+    [[ -f "$file" ]] || continue
+    if grep -Eq "^[[:space:]]*server_name[[:space:]].*\\b${DOMAIN//./\\.}\\b" "$file"; then
+      return 0
+    fi
+  done < <(list_active_nginx_files)
+  return 1
+}
+
+nginx_active_config_has_target_port() {
+  local file
+  while IFS= read -r file; do
+    [[ -f "$file" ]] || continue
+    if grep -Eq "^[[:space:]]*listen[[:space:]].*127\\.0\\.0\\.1:${TARGET_PORT}([[:space:];]|$)" "$file"; then
+      return 0
+    fi
+  done < <(list_active_nginx_files)
+  return 1
+}
+
+determine_install_mode() {
+  local saved_mode=""
+
+  if load_state; then
+    saved_mode="${INSTALL_MODE:-}"
+  fi
+
+  INSTALL_MODE="fake"
+
+  if [[ "$saved_mode" == "migrate" ]]; then
+    INSTALL_MODE="migrate"
+  fi
+
+  if port_in_use 443; then
+    if port_used_by_nginx 443; then
+      INSTALL_MODE="migrate"
+    else
+      red "检测到 443 被非 nginx 服务占用，当前版本暂不支持自动迁移。"
+      show_port_usage 443
+      exit 1
+    fi
+  elif nginx_active_config_has_443; then
+    INSTALL_MODE="migrate"
+  fi
+
+  if [[ "$INSTALL_MODE" == "migrate" ]]; then
+    green "检测到现有 Nginx HTTPS 站点，将尝试迁移到 127.0.0.1:${TARGET_PORT}"
+    if ! nginx_active_config_mentions_domain; then
+      yellow "未在当前 Nginx 有效配置中明确检测到域名 ${DOMAIN}"
+      yellow "仍会继续迁移 443 站点，但请确认该域名确实指向当前站点。"
+    fi
+  else
+    green "未检测到现有 Nginx 443 站点，将部署本地伪装站。"
+  fi
+}
+
+backup_existing_files() {
+  local ts copied=0
+  ts="$(date +%Y%m%d-%H%M%S)"
+  LAST_BACKUP_DIR="${BACKUP_ROOT}/${ts}"
+
+  mkdir -p "$LAST_BACKUP_DIR"
+
+  if [[ -d /etc/nginx ]]; then
+    mkdir -p "$LAST_BACKUP_DIR/etc"
+    cp -a /etc/nginx "$LAST_BACKUP_DIR/etc/"
+    copied=1
+  fi
+
+  if [[ -f "$XRAY_CFG" ]]; then
+    mkdir -p "$LAST_BACKUP_DIR$(dirname "$XRAY_CFG")"
+    cp -a "$XRAY_CFG" "$LAST_BACKUP_DIR$XRAY_CFG"
+    copied=1
+  fi
+
+  if [[ -d "$WEB_ROOT" ]]; then
+    mkdir -p "$LAST_BACKUP_DIR$(dirname "$WEB_ROOT")"
+    cp -a "$WEB_ROOT" "$LAST_BACKUP_DIR$WEB_ROOT"
+    copied=1
+  fi
+
+  if [[ -d "$SSL_DIR" ]]; then
+    mkdir -p "$LAST_BACKUP_DIR$(dirname "$SSL_DIR")"
+    cp -a "$SSL_DIR" "$LAST_BACKUP_DIR$SSL_DIR"
+    copied=1
+  fi
+
+  if [[ -f "$STATE_FILE" ]]; then
+    mkdir -p "$LAST_BACKUP_DIR$(dirname "$STATE_FILE")"
+    cp -a "$STATE_FILE" "$LAST_BACKUP_DIR$STATE_FILE"
+    copied=1
+  fi
+
+  if [[ $copied -eq 1 ]]; then
+    green "已备份现有配置到: $LAST_BACKUP_DIR"
+  else
+    rm -rf "$LAST_BACKUP_DIR"
+    LAST_BACKUP_DIR=""
+    yellow "未检测到需要备份的旧配置"
+  fi
+}
+
+restore_backup_dir() {
+  local backup_dir="$1"
+
+  if [[ -z "$backup_dir" || ! -d "$backup_dir" ]]; then
+    red "备份目录不存在: ${backup_dir:-<empty>}"
+    return 1
+  fi
+
+  stop_all_related
+
+  rm -f "$NGINX_CFG" "$NGINX_REALIP_CFG" "$CLIENT_JSON" "$SHARE_TXT"
+  rm -rf "$WEB_ROOT" "$SSL_DIR"
+
+  if [[ -d "$backup_dir/etc/nginx" ]]; then
+    rm -rf /etc/nginx
+    mkdir -p /etc
+    cp -a "$backup_dir/etc/nginx" /etc/
+  fi
+
+  if [[ -f "$backup_dir$XRAY_CFG" ]]; then
+    mkdir -p "$(dirname "$XRAY_CFG")"
+    cp -a "$backup_dir$XRAY_CFG" "$XRAY_CFG"
+  else
+    rm -f "$XRAY_CFG"
+  fi
+
+  if [[ -d "$backup_dir$WEB_ROOT" ]]; then
+    mkdir -p "$(dirname "$WEB_ROOT")"
+    cp -a "$backup_dir$WEB_ROOT" "$WEB_ROOT"
+  fi
+
+  if [[ -d "$backup_dir$SSL_DIR" ]]; then
+    mkdir -p "$(dirname "$SSL_DIR")"
+    cp -a "$backup_dir$SSL_DIR" "$SSL_DIR"
+  fi
+
+  if [[ -f "$backup_dir$STATE_FILE" ]]; then
+    mkdir -p "$STATE_DIR"
+    cp -a "$backup_dir$STATE_FILE" "$STATE_FILE"
+  else
+    rm -rf "$STATE_DIR"
+  fi
+
+  if [[ -d /etc/nginx ]]; then
+    nginx -t
+    systemctl enable nginx >/dev/null 2>&1 || true
+    systemctl restart nginx
+  fi
+
+  if [[ -f "$XRAY_CFG" ]]; then
+    xray run -test -c "$XRAY_CFG"
+    systemctl enable xray >/dev/null 2>&1 || true
+    systemctl restart xray
+  fi
+
+  green "已恢复备份: $backup_dir"
+}
+
+restore_latest_backup() {
+  local backup_dir=""
+
+  require_root
+
+  if load_state && [[ -n "${LAST_BACKUP_DIR:-}" && -d "${LAST_BACKUP_DIR:-}" ]]; then
+    backup_dir="$LAST_BACKUP_DIR"
+  elif [[ -d "$BACKUP_ROOT" ]]; then
+    backup_dir="$(find "$BACKUP_ROOT" -mindepth 1 -maxdepth 1 -type d | sort | tail -n 1)"
+  fi
+
+  if [[ -z "$backup_dir" ]]; then
+    red "未找到可恢复的备份"
+    return 1
+  fi
+
+  yellow "将恢复最近备份: $backup_dir"
+  read -r -p "确认恢复？[y/N]: " ans
+  [[ "$ans" =~ ^[Yy]$ ]] || return 0
+
+  restore_backup_dir "$backup_dir"
+}
+
 check_ports_before_install() {
   if port_in_use 443; then
     red "443 端口仍被占用，无法继续。"
-    ss -ltnp | grep -E '(:|\\])443\\b' || true
+    show_port_usage 443
+    exit 1
+  fi
+
+  if port_in_use 80 && ! port_used_by_common_web_service 80; then
+    red "80 端口仍被未知服务占用，无法签发证书。"
+    show_port_usage 80
     exit 1
   fi
 
   if port_in_use 80; then
     red "80 端口仍被占用，无法签发证书。"
-    ss -ltnp | grep -E '(:|\\])80\\b' || true
+    show_port_usage 80
     exit 1
   fi
 
   if port_in_use "$TARGET_PORT"; then
-    red "${TARGET_PORT} 端口仍被占用，无法部署本地伪装站。"
-    ss -ltnp | grep -E "(:|\\])${TARGET_PORT}\\b" || true
+    red "${TARGET_PORT} 端口仍被占用，无法部署本地目标站。"
+    show_port_usage "$TARGET_PORT"
     exit 1
   fi
 }
@@ -168,7 +370,7 @@ check_ports_before_install() {
 install_packages() {
   export DEBIAN_FRONTEND=noninteractive
   apt-get update
-  apt-get install -y curl socat openssl nginx jq ca-certificates
+  apt-get install -y curl socat openssl nginx jq ca-certificates python3
 }
 
 install_xray() {
@@ -187,8 +389,10 @@ issue_cert() {
   mkdir -p "$SSL_DIR"
 
   stop_common_services
+
   if port_in_use 80; then
     red "申请证书前检测到 80 端口被占用"
+    show_port_usage 80
     exit 1
   fi
 
@@ -200,6 +404,10 @@ issue_cert() {
     --reloadcmd "systemctl reload nginx || true"
 
   chmod 600 "$SSL_DIR/private.key" || true
+}
+
+cleanup_generated_nginx_files() {
+  rm -f "$NGINX_CFG" "$NGINX_REALIP_CFG"
 }
 
 write_fake_site() {
@@ -233,7 +441,7 @@ write_fake_site() {
 EOF
 }
 
-write_nginx_conf() {
+write_nginx_fake_conf() {
   mkdir -p /etc/nginx/conf.d
   rm -f /etc/nginx/sites-enabled/default /etc/nginx/conf.d/default.conf 2>/dev/null || true
 
@@ -275,6 +483,113 @@ server {
     }
 }
 EOF
+
+  nginx -t
+  systemctl enable nginx >/dev/null 2>&1 || true
+  systemctl restart nginx
+}
+
+write_nginx_realip_conf() {
+  mkdir -p /etc/nginx/conf.d
+  cat > "$NGINX_REALIP_CFG" <<EOF
+set_real_ip_from 127.0.0.1;
+real_ip_header proxy_protocol;
+EOF
+}
+
+migrate_existing_nginx_to_target_port() {
+  local changed=0 file
+
+  write_nginx_realip_conf
+
+  while IFS= read -r file; do
+    [[ -f "$file" ]] || continue
+
+    if ! grep -Eq '^[[:space:]]*listen[[:space:]].*443([[:space:];]|$)' "$file"; then
+      continue
+    fi
+
+    TARGET_PORT_ENV="$TARGET_PORT" APP_NAME_ENV="$APP_NAME" python3 - "$file" <<'PY'
+import pathlib
+import re
+import sys
+
+path = pathlib.Path(sys.argv[1])
+target_port = sys.argv[2] if len(sys.argv) > 2 else None
+if target_port is None:
+    target_port = pathlib.os.environ["TARGET_PORT_ENV"]
+app_name = pathlib.os.environ["APP_NAME_ENV"]
+
+text = path.read_text(encoding="utf-8")
+out = []
+changed = False
+
+for line in text.splitlines(True):
+    if re.match(r'^\s*#', line):
+        out.append(line)
+        continue
+
+    if re.search(r'^\s*listen\s+\[::\]:443\b', line):
+        indent = re.match(r'^(\s*)', line).group(1)
+        suffix = "\n" if line.endswith("\n") else ""
+        out.append(f"{indent}# migrated by {app_name}: {line.lstrip().rstrip()}{suffix}")
+        changed = True
+        continue
+
+    m = re.match(r'^(\s*)listen\s+([^;]*?)\s*;\s*$', line)
+    if not m:
+        out.append(line)
+        continue
+
+    indent, inner = m.groups()
+    if not re.search(r'(^|[\s:])443($|[\s])', inner):
+        out.append(line)
+        continue
+
+    parts = inner.split()
+    new_parts = []
+    replaced = False
+
+    for part in parts:
+        if not replaced and (part == '443' or part == '*:443' or part.endswith(':443') or part == '[::]:443'):
+            replaced = True
+            continue
+        if part == 'default_server':
+            continue
+        new_parts.append(part)
+
+    if not replaced:
+        out.append(line)
+        continue
+
+    if 'proxy_protocol' not in new_parts:
+        new_parts.append('proxy_protocol')
+
+    new_line = f"{indent}listen 127.0.0.1:{target_port}"
+    if new_parts:
+        new_line += " " + " ".join(new_parts)
+    new_line += ";\n" if line.endswith("\n") else ";"
+
+    out.append(new_line)
+    changed = True
+
+if changed:
+    path.write_text("".join(out), encoding="utf-8")
+PY
+    changed=1
+  done < <(list_active_nginx_files)
+
+  if [[ $changed -ne 1 ]]; then
+    if nginx_active_config_has_target_port; then
+      yellow "检测到 Nginx 已监听在 127.0.0.1:${TARGET_PORT}，跳过重复迁移"
+    else
+      red "未检测到可迁移的 Nginx 443 配置"
+      exit 1
+    fi
+  fi
+
+  cleanup_generated_nginx_files
+  write_nginx_realip_conf
 
   nginx -t
   systemctl enable nginx >/dev/null 2>&1 || true
@@ -439,6 +754,8 @@ uuid: $UUID
 publicKey: $PUBLIC_KEY
 shortId: $SHORT_ID
 path: $XHTTP_PATH
+mode: $INSTALL_MODE
+targetPort: $TARGET_PORT
 
 === VLESS URI ===
 $uri
@@ -461,18 +778,23 @@ show_node_info() {
   cyan "================ 节点信息 ================"
   cat "$SHARE_TXT"
   echo
-  cyan "浏览器访问伪装站： https://${DOMAIN}/"
+  cyan "浏览器访问： https://${DOMAIN}/"
   cyan "========================================"
 }
 
 show_status() {
   local xray_status nginx_status
+
+  load_state || true
+
   xray_status="$(systemctl is-active xray 2>/dev/null || true)"
   nginx_status="$(systemctl is-active nginx 2>/dev/null || true)"
 
-  echo "version: ${VERSION}"
-  echo "xray : ${xray_status:-unknown}"
-  echo "nginx: ${nginx_status:-unknown}"
+  echo "version      : ${VERSION}"
+  echo "install_mode : ${INSTALL_MODE:-unknown}"
+  echo "target_port  : ${TARGET_PORT:-unknown}"
+  echo "xray         : ${xray_status:-unknown}"
+  echo "nginx        : ${nginx_status:-unknown}"
   echo
 
   if command -v xray >/dev/null 2>&1; then
@@ -482,12 +804,12 @@ show_status() {
   fi
 
   echo "监听端口："
-  ss -ltnp | grep -E "(:|\\])(80|443|${TARGET_PORT})\\b" || true
+  ss -ltnp | grep -E "(:|\\])(80|443|${TARGET_PORT:-$DEFAULT_TARGET_PORT})\\b" || true
   echo
 
   if [[ -d "$BACKUP_ROOT" ]]; then
-    echo "备份目录:"
-    ls -1 "$BACKUP_ROOT" 2>/dev/null || true
+    echo "备份目录："
+    find "$BACKUP_ROOT" -mindepth 1 -maxdepth 1 -type d 2>/dev/null | sort || true
   fi
 }
 
@@ -527,26 +849,41 @@ full_install() {
   read -r -p "请输入域名: " DOMAIN
   read -r -p "请输入邮箱: " EMAIL
 
-  if [[ -z "${DOMAIN}" || -z "${EMAIL}" ]]; then
+  if [[ -z "$DOMAIN" || -z "$EMAIL" ]]; then
     red "域名和邮箱不能为空"
     return
   fi
 
+  systemctl stop xray 2>/dev/null || true
+  determine_install_mode
+
   yellow "警告：此操作会覆盖 ${XRAY_CFG}"
-  yellow "同时会写入 ${NGINX_CFG}"
+  yellow "Nginx 模式：${INSTALL_MODE}"
+  if [[ "$INSTALL_MODE" == "migrate" ]]; then
+    yellow "将尝试把现有 Nginx 的 443 站点迁移到 127.0.0.1:${TARGET_PORT}"
+  else
+    yellow "将写入伪装站配置 ${NGINX_CFG}"
+  fi
   read -r -p "确认继续？[y/N]: " ans
   [[ "$ans" =~ ^[Yy]$ ]] || return
 
   backup_existing_files
+  install_packages
   stop_all_related
   check_ports_before_install
-  install_packages
   install_xray
   install_acme
   generate_keys_and_ids
-  write_fake_site
   issue_cert
-  write_nginx_conf
+  cleanup_generated_nginx_files
+
+  if [[ "$INSTALL_MODE" == "migrate" ]]; then
+    migrate_existing_nginx_to_target_port
+  else
+    write_fake_site
+    write_nginx_fake_conf
+  fi
+
   write_xray_config
   save_state
   build_client_files
@@ -573,6 +910,7 @@ renew_cert() {
 
   if port_in_use 80; then
     red "80 端口仍被占用，无法续签"
+    show_port_usage 80
     return
   fi
 
@@ -587,32 +925,45 @@ renew_cert() {
 }
 
 uninstall_all() {
+  local restore_answer="Y"
+
   require_root
 
-  yellow "将删除本脚本生成的 xray/nginx 配置与伪装站文件"
+  yellow "将删除本脚本生成的 xray/nginx 配置与分享文件"
   yellow "不会自动卸载 xray/nginx 软件包"
   read -r -p "确认卸载？[y/N]: " ans
   [[ "$ans" =~ ^[Yy]$ ]] || return
 
-  if load_state; then
-    if [[ -x "$ACME_SH" ]]; then
-      "$ACME_SH" --remove -d "$DOMAIN" --ecc >/dev/null 2>&1 || true
+  load_state || true
+
+  if [[ "${INSTALL_MODE:-}" == "migrate" && -n "${LAST_BACKUP_DIR:-}" && -d "${LAST_BACKUP_DIR:-}" ]]; then
+    read -r -p "检测到迁移前备份，是否同时恢复旧站点配置？[Y/n]: " restore_answer
+    if [[ ! "$restore_answer" =~ ^[Nn]$ ]]; then
+      restore_backup_dir "$LAST_BACKUP_DIR"
+      rm -rf "$STATE_DIR"
+      green "卸载并恢复完成"
+      return
     fi
   fi
 
-  systemctl stop xray 2>/dev/null || true
-  systemctl stop nginx 2>/dev/null || true
+  if [[ -x "$ACME_SH" && -n "${DOMAIN:-}" ]]; then
+    "$ACME_SH" --remove -d "$DOMAIN" --ecc >/dev/null 2>&1 || true
+  fi
 
-  rm -f "$XRAY_CFG" "$NGINX_CFG" "$CLIENT_JSON" "$SHARE_TXT"
+  stop_all_related
+
+  rm -f "$XRAY_CFG" "$NGINX_CFG" "$NGINX_REALIP_CFG" "$CLIENT_JSON" "$SHARE_TXT"
   rm -rf "$WEB_ROOT" "$SSL_DIR" "$STATE_DIR"
 
   green "卸载完成（仅清理本脚本生成内容）"
 }
 
 show_help() {
-  cat <<'EOF'
+  cat <<EOF
 Usage:
   ./scripts/install.sh
+  ./scripts/install.sh --help
+  ./scripts/install.sh --version
 
 This script opens an interactive menu for:
   1) Full install / reinstall
@@ -621,7 +972,8 @@ This script opens an interactive menu for:
   4) Show service status
   5) Restart services
   6) Show logs
-  7) Uninstall
+  7) Restore latest backup
+  8) Uninstall
 EOF
 }
 
@@ -631,7 +983,7 @@ menu() {
     cat <<EOF
 =============================================
    VLESS + XHTTP + REALITY 偷自己域名 菜单版
-              （v${VERSION} / 当前不含 ENC）
+        （v${VERSION} / 当前不含 ENC）
 =============================================
 1) 全新安装 / 重装
 2) 重签 / 续签证书
@@ -639,11 +991,12 @@ menu() {
 4) 查看服务状态
 5) 重启服务
 6) 查看日志
-7) 卸载
+7) 恢复最近备份
+8) 卸载
 0) 退出
 =============================================
 EOF
-    read -r -p "请选择 [0-7]: " choice
+    read -r -p "请选择 [0-8]: " choice
     case "$choice" in
       1) full_install; pause ;;
       2) renew_cert; pause ;;
@@ -651,7 +1004,8 @@ EOF
       4) show_status; pause ;;
       5) restart_services; pause ;;
       6) show_logs; pause ;;
-      7) uninstall_all; pause ;;
+      7) restore_latest_backup; pause ;;
+      8) uninstall_all; pause ;;
       0) exit 0 ;;
       *) yellow "无效选项"; pause ;;
     esac
@@ -659,14 +1013,16 @@ EOF
 }
 
 main() {
-  require_root
-  require_supported_os
-
   case "${1:-menu}" in
     -h|--help|help)
       show_help
       ;;
+    -v|--version|version)
+      echo "${APP_NAME} ${VERSION}"
+      ;;
     menu)
+      require_root
+      require_supported_os
       menu
       ;;
     *)

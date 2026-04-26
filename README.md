@@ -21,10 +21,12 @@
 - 自动申请并安装 Let's Encrypt 证书
 - 自动部署本机伪装站
 - 安装前自动备份旧配置
+- 自动检测并迁移现有 **Nginx 443 网站** 到 `127.0.0.1:8443`
 - `443` 使用 REALITY
 - 内部通过 `fallback -> @xhttp`
 - 自动输出 Xray 客户端示例与分享信息
 - 提供重启服务与查看日志菜单
+- 提供最近一次备份恢复菜单
 
 ## 架构说明
 
@@ -33,7 +35,7 @@ flowchart TD
   A["Client"] --> B["443 / VLESS + REALITY"]
   B --> C["fallback -> @xhttp"]
   C --> D["XHTTP inbound"]
-  B --> E["target -> 127.0.0.1:8001"]
+  B --> E["target -> 127.0.0.1:8443"]
   E --> F["Nginx fake site"]
 ```
 
@@ -46,7 +48,8 @@ flowchart TD
 4) 查看服务状态
 5) 重启服务
 6) 查看日志
-7) 卸载
+7) 恢复最近备份
+8) 卸载
 0) 退出
 ```
 
@@ -73,6 +76,7 @@ bash <(curl -fsSL https://raw.githubusercontent.com/tao-t356/vless-xhttp-reality
 - 权限：`root`
 - 域名已解析到当前服务器
 - `80` 端口可用于签发证书
+- 如果已有网站，当前版本优先支持 **Nginx**
 - 当前更推荐在新机或测试机使用
 
 ## 脚本会写入的主要路径
@@ -90,7 +94,8 @@ bash <(curl -fsSL https://raw.githubusercontent.com/tao-t356/vless-xhttp-reality
 ## 已知限制
 
 - 当前版本 **不含 ENC**
-- 当前版本 **不处理保留已有 443 网站并自动迁移**
+- 现阶段“保留已有网站自动迁移”仅对 **Nginx** 做了适配
+- Apache / Caddy / 其他面板的自动迁移暂未实现
 - 默认会覆盖：
   - `/usr/local/etc/xray/config.json`
   - `/etc/nginx/conf.d/vless-xhttp-reality-self.conf`
@@ -122,7 +127,7 @@ bash <(curl -fsSL https://raw.githubusercontent.com/tao-t356/vless-xhttp-reality
 后续建议优先完善：
 
 1. 保留已有 Nginx 站点并迁移到 `8443`
-2. 备份后的自动回滚
+2. 失败后的自动回滚
 3. 增加日志查看与故障排查菜单
 4. 增加重置 `UUID / path / shortId`
 5. 补充 GitHub Release 与版本号流程
