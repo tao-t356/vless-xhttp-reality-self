@@ -2,7 +2,7 @@
 set -Eeuo pipefail
 
 APP_NAME="vless-xhttp-reality-self"
-APP_VERSION="0.12.2"
+APP_VERSION="0.12.3"
 
 STATE_DIR="/etc/${APP_NAME}"
 STATE_FILE="${STATE_DIR}/install.env"
@@ -953,7 +953,11 @@ calc_cert_public_key_pin_sha256() {
 }
 
 resolve_hy2_server_addr() {
-  HY2_SERVER_ADDR="$DOMAIN"
+  local addr=""
+  addr="$(curl -4fsSL --max-time 3 https://api.ipify.org 2>/dev/null || true)"
+  [[ -z "$addr" ]] && addr="$(curl -4fsSL --max-time 3 https://ipv4.ip.sb 2>/dev/null || true)"
+  [[ -z "$addr" ]] && addr="$DOMAIN"
+  HY2_SERVER_ADDR="$addr"
   HY2_TLS_SNI="$DOMAIN"
 }
 
@@ -1154,13 +1158,12 @@ EOF
 }
 
 build_hysteria2_share_files() {
-  local e_alpn e_auth e_label e_obfs_pass uri pin_sha256 pubkey_pin_sha256
+  local e_auth e_label e_obfs_pass uri pin_sha256 pubkey_pin_sha256
   pin_sha256="$(calc_cert_pin_sha256)"
   pubkey_pin_sha256="$(calc_cert_public_key_pin_sha256)"
   e_auth="$(urlenc "$HY2_PASSWORD")"
   e_label="$(urlenc "${DOMAIN}-hy2")"
-  e_alpn="$(urlenc "$HY2_URI_ALPN_COMPAT")"
-  uri="hysteria2://${e_auth}@${HY2_SERVER_ADDR}:${HY2_PORT},${HY2_PORT_RANGE}/?sni=${HY2_TLS_SNI}&alpn=${e_alpn}&insecure=0&allowInsecure=0"
+  uri="hysteria2://${e_auth}@${HY2_SERVER_ADDR}:${HY2_PORT},${HY2_PORT_RANGE}/?insecure=1&sni=${HY2_TLS_SNI}"
   if [[ "${HY2_OBFS_ENABLED:-0}" == "1" ]]; then
     e_obfs_pass="$(urlenc "$HY2_OBFS_PASSWORD")"
     uri="${uri}&obfs=salamander&obfs-password=${e_obfs_pass}"
@@ -1172,7 +1175,7 @@ server: ${HY2_SERVER_ADDR}:${HY2_PORT},${HY2_PORT_RANGE}
 auth: ${HY2_PASSWORD}
 tls:
   sni: ${HY2_TLS_SNI}
-  insecure: false
+  insecure: true
 quic:
   initStreamReceiveWindow: 16777216
   maxStreamReceiveWindow: 16777216
@@ -1203,8 +1206,8 @@ server: ${HY2_SERVER_ADDR}:${HY2_PORT},${HY2_PORT_RANGE}
 auth: ${HY2_PASSWORD}
 tls:
   sni: ${HY2_TLS_SNI}
-  insecure: false
-  pinSHA256: ${pin_sha256}
+  insecure: true
+  # pinSHA256: ${pin_sha256}
 quic:
   initStreamReceiveWindow: 16777216
   maxStreamReceiveWindow: 16777216
@@ -1244,12 +1247,9 @@ EOF
       "tls": {
         "enabled": true,
         "server_name": "${HY2_TLS_SNI}",
-        "insecure": false,
+        "insecure": true,
         "alpn": [
           "h3"
-        ],
-        "certificate_public_key_sha256": [
-          "${pubkey_pin_sha256}"
         ]
       }$( if [[ "${HY2_OBFS_ENABLED:-0}" == "1" ]]; then cat <<JSON
 ,
@@ -1274,9 +1274,8 @@ auth: $HY2_PASSWORD
 obfs: $( [[ "${HY2_OBFS_ENABLED:-0}" == "1" ]] && echo "salamander" || echo "off" )
 obfsPassword: $( [[ "${HY2_OBFS_ENABLED:-0}" == "1" ]] && echo "$HY2_OBFS_PASSWORD" || echo "-" )
 masqueradeUrl: ${HY2_MASQUERADE_URL}
-tlsInsecure: false
-pinSHA256: ${pin_sha256}
-alpn(compat): ${HY2_URI_ALPN_COMPAT}
+tlsInsecure: true
+pinSHA256(optional): ${pin_sha256}
 
 === Hysteria2 URI ===
 $uri

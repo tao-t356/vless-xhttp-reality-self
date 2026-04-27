@@ -40,7 +40,7 @@
 - Hysteria2 默认走“客户端兼容优先”导出：
   - 有效域名证书
   - `sni=你的域名`
-  - `insecure=false`
+  - `URI / YAML 默认使用 insecure=true`
   - 随机高位 UDP 端口范围（真端口跳跃）
   - 适合严格证书校验
 - Hysteria2 服务端默认补充：

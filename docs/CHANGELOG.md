@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.12.3 - 2026-04-27
+
+- HY2 端口跳跃 URI 进一步向 Misaka 导出格式靠拢
+- 端口跳跃 URI 改为：
+  - `IP:主端口,跳跃范围`
+  - `?insecure=1&sni=...`
+- HY2 客户端 YAML 也同步改为 `insecure: true`
+
 ## 0.12.2 - 2026-04-27
 
 - 修复 HY2 端口跳跃的 iptables 范围语法
