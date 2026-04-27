@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.8.7 - 2026-04-27
+
+- Hysteria2 新增可选 `obfs(salamander)`
+- 安装 Hysteria2 时可选择是否启用 obfs
+- Hysteria2 分享信息增加 `obfsPassword`
+- 重置 Hysteria2 密码时，如启用了 obfs，会同步重置 obfs 密码
+
 ## 0.8.6 - 2026-04-26
 
 - 移除菜单标题下方的版本副标题

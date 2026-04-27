@@ -27,6 +27,7 @@
 - 内部通过 `fallback -> @xhttp`
 - 支持额外启用 **Hysteria2 / UDP 443**
 - Hysteria2 复用同一域名和证书
+- Hysteria2 支持可选 **obfs(salamander)**
 - 安装时可选择：
   - 仅安装 VLESS
   - 仅安装 Hysteria2
@@ -132,6 +133,7 @@ bash <(curl -fsSL https://raw.githubusercontent.com/tao-t356/vless-xhttp-reality
 - 当前仓库只提供 **Xray 客户端示例**
 - `sing-box` 对 XHTTP 的完整兼容性建议单独验证后再补充
 - Hysteria2 当前使用 **password auth**
+- Hysteria2 现支持可选 `obfs: salamander`
 - 当前节点信息输出偏向 SSH 终端展示
 
 ## 仓库结构

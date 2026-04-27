@@ -2,7 +2,7 @@
 set -Eeuo pipefail
 
 APP_NAME="vless-xhttp-reality-self"
-APP_VERSION="0.8.6"
+APP_VERSION="0.8.7"
 
 STATE_DIR="/etc/${APP_NAME}"
 STATE_FILE="${STATE_DIR}/install.env"
@@ -49,6 +49,8 @@ INSTALL_MODE="fake"
 LAST_BACKUP_DIR=""
 HY2_ENABLED="0"
 HY2_PASSWORD=""
+HY2_OBFS_ENABLED="0"
+HY2_OBFS_PASSWORD=""
 AUTO_ROLLBACK_ARMED="0"
 ROLLBACK_IN_PROGRESS="0"
 
@@ -138,11 +140,13 @@ save_state() {
     printf 'PRIVATE_KEY=%q\n' "$PRIVATE_KEY"
     printf 'PUBLIC_KEY=%q\n' "$PUBLIC_KEY"
     printf 'TARGET_PORT=%q\n' "$TARGET_PORT"
-    printf 'INSTALL_MODE=%q\n' "$INSTALL_MODE"
-    printf 'LAST_BACKUP_DIR=%q\n' "$LAST_BACKUP_DIR"
-    printf 'HY2_ENABLED=%q\n' "$HY2_ENABLED"
-    printf 'HY2_PASSWORD=%q\n' "$HY2_PASSWORD"
-  } > "$STATE_FILE"
+      printf 'INSTALL_MODE=%q\n' "$INSTALL_MODE"
+      printf 'LAST_BACKUP_DIR=%q\n' "$LAST_BACKUP_DIR"
+      printf 'HY2_ENABLED=%q\n' "$HY2_ENABLED"
+      printf 'HY2_PASSWORD=%q\n' "$HY2_PASSWORD"
+      printf 'HY2_OBFS_ENABLED=%q\n' "$HY2_OBFS_ENABLED"
+      printf 'HY2_OBFS_PASSWORD=%q\n' "$HY2_OBFS_PASSWORD"
+    } > "$STATE_FILE"
   chmod 600 "$STATE_FILE"
 }
 
@@ -1000,8 +1004,22 @@ install_hysteria2_binary() {
   HYSTERIA_USER=root bash <(curl -fsSL https://get.hy2.sh/)
 }
 
+prompt_hy2_obfs() {
+  local ans
+  HY2_OBFS_ENABLED="1"
+  read -r -p "Hysteria2 是否启用 obfs(salamander)？[Y/n]: " ans
+  if [[ "$ans" =~ ^[Nn]$ ]]; then
+    HY2_OBFS_ENABLED="0"
+  fi
+}
+
 generate_hy2_password() {
   HY2_PASSWORD="$(openssl rand -base64 24 | tr -d '\r\n=' | cut -c1-24)"
+  if [[ "${HY2_OBFS_ENABLED:-0}" == "1" ]]; then
+    HY2_OBFS_PASSWORD="$(openssl rand -base64 24 | tr -d '\r\n=' | cut -c1-24)"
+  else
+    HY2_OBFS_PASSWORD=""
+  fi
 }
 
 write_hysteria2_config() {
@@ -1022,15 +1040,30 @@ auth:
 speedTest: true
 EOF
 
+  if [[ "${HY2_OBFS_ENABLED:-0}" == "1" ]]; then
+    cat >> "$HYSTERIA_CFG" <<EOF
+
+obfs:
+  type: salamander
+  salamander:
+    password: ${HY2_OBFS_PASSWORD}
+EOF
+  fi
+
   systemctl enable --now "$HY2_SERVICE"
   systemctl restart "$HY2_SERVICE"
 }
 
 build_hysteria2_share_files() {
-  local e_auth e_label uri
+  local e_auth e_label e_obfs_pass uri
   e_auth="$(urlenc "$HY2_PASSWORD")"
   e_label="$(urlenc "${DOMAIN}-hy2")"
-  uri="hysteria2://${e_auth}@${DOMAIN}:443/?sni=${DOMAIN}#${e_label}"
+  uri="hysteria2://${e_auth}@${DOMAIN}:443/?sni=${DOMAIN}"
+  if [[ "${HY2_OBFS_ENABLED:-0}" == "1" ]]; then
+    e_obfs_pass="$(urlenc "$HY2_OBFS_PASSWORD")"
+    uri="${uri}&obfs=salamander&obfs-password=${e_obfs_pass}"
+  fi
+  uri="${uri}#${e_label}"
 
   cat > "$HY2_CLIENT_YAML" <<EOF
 server: ${DOMAIN}:443
@@ -1040,9 +1073,20 @@ tls:
   insecure: false
 EOF
 
+  if [[ "${HY2_OBFS_ENABLED:-0}" == "1" ]]; then
+    cat >> "$HY2_CLIENT_YAML" <<EOF
+obfs:
+  type: salamander
+  salamander:
+    password: ${HY2_OBFS_PASSWORD}
+EOF
+  fi
+
   cat > "$HY2_SHARE_TXT" <<EOF
 domain: $DOMAIN
 auth: $HY2_PASSWORD
+obfs: $( [[ "${HY2_OBFS_ENABLED:-0}" == "1" ]] && echo "salamander" || echo "off" )
+obfsPassword: $( [[ "${HY2_OBFS_ENABLED:-0}" == "1" ]] && echo "$HY2_OBFS_PASSWORD" || echo "-" )
 
 === Hysteria2 URI ===
 $uri
@@ -1114,6 +1158,7 @@ install_hysteria2() {
   backup_existing_files
   arm_auto_rollback
   install_packages
+  prompt_hy2_obfs
   install_hysteria2_core
   save_state
   build_combined_subscription_files || true
@@ -1213,6 +1258,9 @@ reset_hysteria2_password() {
   fi
 
   yellow "此操作将重置 Hysteria2 密码。"
+  if [[ "${HY2_OBFS_ENABLED:-0}" == "1" ]]; then
+    yellow "当前已启用 obfs(salamander)，本次也会同步重置 obfs 密码。"
+  fi
   read -r -p "确认继续？[y/N]: " ans
   [[ "$ans" =~ ^[Yy]$ ]] || return
 
@@ -1471,6 +1519,10 @@ full_install() {
   install_packages
   install_acme
   issue_cert
+
+  if [[ "$INSTALL_WANT_HY2" == "1" ]]; then
+    prompt_hy2_obfs
+  fi
 
   if [[ "$INSTALL_WANT_VLESS" == "1" ]]; then
     systemctl stop xray 2>/dev/null || true
