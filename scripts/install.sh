@@ -2,7 +2,7 @@
 set -Eeuo pipefail
 
 APP_NAME="vless-xhttp-reality-self"
-APP_VERSION="0.10.1"
+APP_VERSION="0.10.2"
 
 STATE_DIR="/etc/${APP_NAME}"
 STATE_FILE="${STATE_DIR}/install.env"
@@ -54,6 +54,7 @@ PUBLIC_KEY=""
 INSTALL_MODE="fake"
 LAST_BACKUP_DIR=""
 HY2_ENABLED="0"
+HY2_PORT=""
 HY2_PASSWORD=""
 HY2_OBFS_ENABLED="0"
 HY2_OBFS_PASSWORD=""
@@ -151,6 +152,7 @@ save_state() {
       printf 'INSTALL_MODE=%q\n' "$INSTALL_MODE"
       printf 'LAST_BACKUP_DIR=%q\n' "$LAST_BACKUP_DIR"
       printf 'HY2_ENABLED=%q\n' "$HY2_ENABLED"
+      printf 'HY2_PORT=%q\n' "$HY2_PORT"
       printf 'HY2_PASSWORD=%q\n' "$HY2_PASSWORD"
       printf 'HY2_OBFS_ENABLED=%q\n' "$HY2_OBFS_ENABLED"
       printf 'HY2_OBFS_PASSWORD=%q\n' "$HY2_OBFS_PASSWORD"
@@ -216,6 +218,17 @@ port_used_by_common_web_service() {
 udp_port_used_by_hysteria() {
   local port="$1"
   show_udp_port_usage "$port" | grep -Eqi 'hysteria'
+}
+
+pick_hy2_port() {
+  local candidate
+  while :; do
+    candidate="$(shuf -i 2000-65535 -n 1)"
+    if ! port_in_use_udp "$candidate"; then
+      HY2_PORT="$candidate"
+      return 0
+    fi
+  done
 }
 
 list_active_nginx_files() {
@@ -1077,7 +1090,7 @@ write_hysteria2_config() {
   mkdir -p /etc/hysteria
 
   cat > "$HYSTERIA_CFG" <<EOF
-listen: :443
+listen: :${HY2_PORT}
 
 tls:
   cert: ${HY2_CERT_FILE}
@@ -1119,7 +1132,7 @@ build_hysteria2_share_files() {
   pin_sha256="$(openssl x509 -in "$HY2_CERT_FILE" -noout -fingerprint -sha256 2>/dev/null | sed 's/^.*=//')"
   e_auth="$(urlenc "$HY2_PASSWORD")"
   e_label="$(urlenc "${DOMAIN}-hy2")"
-  uri="hysteria2://${e_auth}@${HY2_SERVER_ADDR}:443/?insecure=1&sni=${HY2_TLS_SNI}"
+  uri="hysteria2://${e_auth}@${HY2_SERVER_ADDR}:${HY2_PORT}/?insecure=1&sni=${HY2_TLS_SNI}"
   if [[ "${HY2_OBFS_ENABLED:-0}" == "1" ]]; then
     e_obfs_pass="$(urlenc "$HY2_OBFS_PASSWORD")"
     uri="${uri}&obfs=salamander&obfs-password=${e_obfs_pass}"
@@ -1127,7 +1140,7 @@ build_hysteria2_share_files() {
   uri="${uri}#${e_label}"
 
   cat > "$HY2_CLIENT_YAML" <<EOF
-server: ${HY2_SERVER_ADDR}:443
+server: ${HY2_SERVER_ADDR}:${HY2_PORT}
 auth: ${HY2_PASSWORD}
 tls:
   sni: ${HY2_TLS_SNI}
@@ -1158,7 +1171,7 @@ transport:
 EOF
 
   cat > "$HY2_CLIENT_OFFICIAL_YAML" <<EOF
-server: ${HY2_SERVER_ADDR}:443
+server: ${HY2_SERVER_ADDR}:${HY2_PORT}
 auth: ${HY2_PASSWORD}
 tls:
   sni: ${HY2_TLS_SNI}
@@ -1193,7 +1206,7 @@ EOF
       "type": "hysteria2",
       "tag": "hy2-out",
       "server": "${HY2_SERVER_ADDR}",
-      "server_port": 443,
+      "server_port": ${HY2_PORT},
       "password": "${HY2_PASSWORD}",
       "up_mbps": 100,
       "down_mbps": 1000,
@@ -1220,6 +1233,7 @@ EOF
   cat > "$HY2_SHARE_TXT" <<EOF
 domain: $DOMAIN
 serverAddress: ${HY2_SERVER_ADDR}
+serverPort: ${HY2_PORT}
 sni: ${HY2_TLS_SNI}
 auth: $HY2_PASSWORD
 obfs: $( [[ "${HY2_OBFS_ENABLED:-0}" == "1" ]] && echo "salamander" || echo "off" )
@@ -1269,14 +1283,9 @@ build_combined_subscription_files() {
 }
 
 install_hysteria2_core() {
-  if port_in_use_udp 443 && ! udp_port_used_by_hysteria 443; then
-    red "UDP 443 已被其他服务占用，无法安装 Hysteria2。"
-    show_udp_port_usage 443
-    return 1
-  fi
-
   install_hysteria2_binary
   resolve_hy2_server_addr
+  pick_hy2_port
   generate_hy2_self_signed_cert
   generate_hy2_password
   write_hysteria2_config
@@ -1293,7 +1302,7 @@ install_hysteria2() {
     return
   fi
 
-  yellow "将为当前域名 ${DOMAIN} 安装/重装 Hysteria2（UDP 443）"
+  yellow "将为当前域名 ${DOMAIN} 安装/重装 Hysteria2（随机高位 UDP 端口）"
   yellow "将按兼容优先方式生成 Hysteria2 自签证书与分享信息"
   read -r -p "确认继续？[y/N]: " ans
   [[ "$ans" =~ ^[Yy]$ ]] || return
@@ -1438,6 +1447,7 @@ uninstall_hysteria2() {
   rm -rf /etc/hysteria
   rm -f "$HY2_CLIENT_YAML" "$HY2_CLIENT_OFFICIAL_YAML" "$HY2_CLIENT_SINGBOX_JSON" "$HY2_SHARE_TXT" "$HY2_SUB_RAW_TXT" "$HY2_SUB_B64_TXT" "$HY2_QR_PNG"
   HY2_ENABLED="0"
+  HY2_PORT=""
   HY2_PASSWORD=""
   save_state
   build_combined_subscription_files || true
@@ -1530,6 +1540,7 @@ show_status() {
   echo "version      : ${APP_VERSION}"
   echo "install_mode : ${INSTALL_MODE:-unknown}"
   echo "target_port  : ${TARGET_PORT:-unknown}"
+  echo "hy2_port     : ${HY2_PORT:-unknown}"
   echo "xray         : ${xray_status:-unknown}"
   echo "nginx        : ${nginx_status:-unknown}"
   echo "hysteria2    : ${hy2_status:-unknown}"
@@ -1543,7 +1554,7 @@ show_status() {
 
   echo "监听端口："
   ss -ltnp | grep -E "(:|\\])(80|443|${TARGET_PORT:-$DEFAULT_TARGET_PORT})\\b" || true
-  ss -lunp | grep -E "(:|\\])443\\b" || true
+  ss -lunp | grep -E "(:|\\])(${HY2_PORT:-443})\\b" || true
   echo
 
   if [[ -d "$BACKUP_ROOT" ]]; then
@@ -1650,7 +1661,7 @@ full_install() {
   fi
 
   if [[ "$INSTALL_WANT_HY2" == "1" ]]; then
-    yellow "将安装 / 重装 Hysteria2（UDP 443）"
+    yellow "将安装 / 重装 Hysteria2（随机高位 UDP 端口）"
     yellow "将按 Misaka 风格使用独立自签证书与 IP 分享"
   fi
 

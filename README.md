@@ -41,6 +41,7 @@
   - 自签证书
   - `sni=www.bing.com`
   - `insecure=true`
+  - 随机高位 UDP 端口
   - 极简 URI
   - 更接近 Misaka 风格
 - Hysteria2 服务端默认补充：
