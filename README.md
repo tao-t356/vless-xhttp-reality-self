@@ -43,6 +43,7 @@
   - `URI / YAML 默认使用 insecure=true`
   - 随机高位 UDP 端口范围（真端口跳跃）
   - 适合严格证书校验
+  - 额外输出 `No Hop / v2rayN Import` 兼容链接
 - Hysteria2 服务端默认补充：
   - `masquerade`
   - `quic` 窗口参数

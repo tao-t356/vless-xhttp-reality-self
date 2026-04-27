@@ -2,7 +2,7 @@
 set -Eeuo pipefail
 
 APP_NAME="vless-xhttp-reality-self"
-APP_VERSION="0.12.3"
+APP_VERSION="0.12.4"
 
 STATE_DIR="/etc/${APP_NAME}"
 STATE_FILE="${STATE_DIR}/install.env"
@@ -29,6 +29,7 @@ HY2_CLIENT_OFFICIAL_YAML="/root/${APP_NAME}-hy2-official-client.yaml"
 HY2_CLIENT_SINGBOX_JSON="/root/${APP_NAME}-hy2-singbox-client.json"
 HY2_SHARE_TXT="/root/${APP_NAME}-hy2-share.txt"
 HY2_SUB_RAW_TXT="/root/${APP_NAME}-hy2-subscription-raw.txt"
+HY2_SUB_NOHOP_RAW_TXT="/root/${APP_NAME}-hy2-subscription-nohop-raw.txt"
 HY2_SUB_B64_TXT="/root/${APP_NAME}-hy2-subscription-base64.txt"
 HY2_QR_PNG="/root/${APP_NAME}-hy2-node-qr.png"
 HY2_SERVICE="hysteria-server.service"
@@ -397,7 +398,7 @@ backup_existing_files() {
     copied=1
   fi
 
-  for hy2_file in "$HY2_CLIENT_YAML" "$HY2_CLIENT_OFFICIAL_YAML" "$HY2_CLIENT_SINGBOX_JSON" "$HY2_SHARE_TXT" "$HY2_SUB_RAW_TXT" "$HY2_SUB_B64_TXT" "$HY2_QR_PNG" "$COMBO_SUB_RAW_TXT" "$COMBO_SUB_B64_TXT"; do
+  for hy2_file in "$HY2_CLIENT_YAML" "$HY2_CLIENT_OFFICIAL_YAML" "$HY2_CLIENT_SINGBOX_JSON" "$HY2_SHARE_TXT" "$HY2_SUB_RAW_TXT" "$HY2_SUB_NOHOP_RAW_TXT" "$HY2_SUB_B64_TXT" "$HY2_QR_PNG" "$COMBO_SUB_RAW_TXT" "$COMBO_SUB_B64_TXT"; do
     if [[ -f "$hy2_file" ]]; then
       mkdir -p "$LAST_BACKUP_DIR$(dirname "$hy2_file")"
       cp -a "$hy2_file" "$LAST_BACKUP_DIR$hy2_file"
@@ -425,7 +426,7 @@ restore_backup_dir() {
   stop_all_related
 
   rm -f "$NGINX_CFG" "$NGINX_REALIP_CFG" "$CLIENT_JSON" "$SHARE_TXT" "$SUB_RAW_TXT" "$SUB_B64_TXT" "$NODE_QR_PNG" \
-    "$HY2_CLIENT_YAML" "$HY2_CLIENT_OFFICIAL_YAML" "$HY2_CLIENT_SINGBOX_JSON" "$HY2_SHARE_TXT" "$HY2_SUB_RAW_TXT" "$HY2_SUB_B64_TXT" "$HY2_QR_PNG" \
+    "$HY2_CLIENT_YAML" "$HY2_CLIENT_OFFICIAL_YAML" "$HY2_CLIENT_SINGBOX_JSON" "$HY2_SHARE_TXT" "$HY2_SUB_RAW_TXT" "$HY2_SUB_NOHOP_RAW_TXT" "$HY2_SUB_B64_TXT" "$HY2_QR_PNG" \
     "$COMBO_SUB_RAW_TXT" "$COMBO_SUB_B64_TXT"
   rm -rf "$WEB_ROOT" "$SSL_DIR"
 
@@ -467,7 +468,7 @@ restore_backup_dir() {
     rm -rf /etc/hysteria
   fi
 
-  for hy2_file in "$HY2_CLIENT_YAML" "$HY2_CLIENT_OFFICIAL_YAML" "$HY2_CLIENT_SINGBOX_JSON" "$HY2_SHARE_TXT" "$HY2_SUB_RAW_TXT" "$HY2_SUB_B64_TXT" "$HY2_QR_PNG" "$COMBO_SUB_RAW_TXT" "$COMBO_SUB_B64_TXT"; do
+  for hy2_file in "$HY2_CLIENT_YAML" "$HY2_CLIENT_OFFICIAL_YAML" "$HY2_CLIENT_SINGBOX_JSON" "$HY2_SHARE_TXT" "$HY2_SUB_RAW_TXT" "$HY2_SUB_NOHOP_RAW_TXT" "$HY2_SUB_B64_TXT" "$HY2_QR_PNG" "$COMBO_SUB_RAW_TXT" "$COMBO_SUB_B64_TXT"; do
     if [[ -f "$backup_dir$hy2_file" ]]; then
       mkdir -p "$(dirname "$hy2_file")"
       cp -a "$backup_dir$hy2_file" "$hy2_file"
@@ -1158,17 +1159,20 @@ EOF
 }
 
 build_hysteria2_share_files() {
-  local e_auth e_label e_obfs_pass uri pin_sha256 pubkey_pin_sha256
+  local e_auth e_label e_obfs_pass nohop_uri uri pin_sha256 pubkey_pin_sha256
   pin_sha256="$(calc_cert_pin_sha256)"
   pubkey_pin_sha256="$(calc_cert_public_key_pin_sha256)"
   e_auth="$(urlenc "$HY2_PASSWORD")"
   e_label="$(urlenc "${DOMAIN}-hy2")"
   uri="hysteria2://${e_auth}@${HY2_SERVER_ADDR}:${HY2_PORT},${HY2_PORT_RANGE}/?insecure=1&sni=${HY2_TLS_SNI}"
+  nohop_uri="hysteria2://${e_auth}@${HY2_SERVER_ADDR}:${HY2_PORT}/?insecure=1&sni=${HY2_TLS_SNI}"
   if [[ "${HY2_OBFS_ENABLED:-0}" == "1" ]]; then
     e_obfs_pass="$(urlenc "$HY2_OBFS_PASSWORD")"
     uri="${uri}&obfs=salamander&obfs-password=${e_obfs_pass}"
+    nohop_uri="${nohop_uri}&obfs=salamander&obfs-password=${e_obfs_pass}"
   fi
   uri="${uri}#${e_label}"
+  nohop_uri="${nohop_uri}#${e_label}"
 
   cat > "$HY2_CLIENT_YAML" <<EOF
 server: ${HY2_SERVER_ADDR}:${HY2_PORT},${HY2_PORT_RANGE}
@@ -1280,6 +1284,9 @@ pinSHA256(optional): ${pin_sha256}
 === Hysteria2 URI ===
 $uri
 
+=== Hysteria2 URI (No Hop / v2rayN Import) ===
+$nohop_uri
+
 === Client YAML ===
 $HY2_CLIENT_YAML
 
@@ -1291,6 +1298,7 @@ $HY2_CLIENT_SINGBOX_JSON
 EOF
 
   printf '%s\n' "$uri" > "$HY2_SUB_RAW_TXT"
+  printf '%s\n' "$nohop_uri" > "$HY2_SUB_NOHOP_RAW_TXT"
   printf '%s\n' "$uri" | base64 -w 0 > "$HY2_SUB_B64_TXT"
 
   if command -v qrencode >/dev/null 2>&1; then
@@ -1490,7 +1498,7 @@ uninstall_hysteria2() {
   systemctl disable --now "$HY2_SERVICE" >/dev/null 2>&1 || true
   clear_hy2_port_hopping_rules
   rm -rf /etc/hysteria
-  rm -f "$HY2_CLIENT_YAML" "$HY2_CLIENT_OFFICIAL_YAML" "$HY2_CLIENT_SINGBOX_JSON" "$HY2_SHARE_TXT" "$HY2_SUB_RAW_TXT" "$HY2_SUB_B64_TXT" "$HY2_QR_PNG"
+  rm -f "$HY2_CLIENT_YAML" "$HY2_CLIENT_OFFICIAL_YAML" "$HY2_CLIENT_SINGBOX_JSON" "$HY2_SHARE_TXT" "$HY2_SUB_RAW_TXT" "$HY2_SUB_NOHOP_RAW_TXT" "$HY2_SUB_B64_TXT" "$HY2_QR_PNG"
   HY2_ENABLED="0"
   HY2_PORT=""
   HY2_PORT_RANGE=""

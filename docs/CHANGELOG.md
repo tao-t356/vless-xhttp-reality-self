@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.12.4 - 2026-04-27
+
+- 新增 `No Hop / v2rayN Import` HY2 链接
+- 端口跳跃模式下同时输出：
+  - 真端口跳跃 URI
+  - 单端口兼容导入 URI
+- 更贴近 Misaka 提供 `url.txt` 和 `url-nohop.txt` 的思路
+
 ## 0.12.3 - 2026-04-27
 
 - HY2 端口跳跃 URI 进一步向 Misaka 导出格式靠拢
