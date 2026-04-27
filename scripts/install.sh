@@ -2,7 +2,7 @@
 set -Eeuo pipefail
 
 APP_NAME="vless-xhttp-reality-self"
-APP_VERSION="0.12.0"
+APP_VERSION="0.12.1"
 
 STATE_DIR="/etc/${APP_NAME}"
 STATE_FILE="${STATE_DIR}/install.env"
@@ -1299,7 +1299,7 @@ install_hysteria2_core() {
 
   install_hysteria2_binary
   resolve_hy2_server_addr
-  pick_hy2_port
+  pick_hy2_port_range
   generate_hy2_password
   write_hysteria2_config
   HY2_ENABLED="1"
