@@ -2,7 +2,7 @@
 set -Eeuo pipefail
 
 APP_NAME="vless-xhttp-reality-self"
-APP_VERSION="0.11.1"
+APP_VERSION="0.12.0"
 
 STATE_DIR="/etc/${APP_NAME}"
 STATE_FILE="${STATE_DIR}/install.env"
@@ -36,6 +36,7 @@ HY2_URI_ALPN_COMPAT="h3,h2,http/1.1"
 HY2_TLS_SNI=""
 HY2_CERT_FILE="/etc/hysteria/cert.crt"
 HY2_KEY_FILE="/etc/hysteria/private.key"
+HY2_PORT_RANGE=""
 
 BACKUP_ROOT="/root/${APP_NAME}-backup"
 
@@ -153,6 +154,7 @@ save_state() {
       printf 'LAST_BACKUP_DIR=%q\n' "$LAST_BACKUP_DIR"
       printf 'HY2_ENABLED=%q\n' "$HY2_ENABLED"
       printf 'HY2_PORT=%q\n' "$HY2_PORT"
+      printf 'HY2_PORT_RANGE=%q\n' "$HY2_PORT_RANGE"
       printf 'HY2_PASSWORD=%q\n' "$HY2_PASSWORD"
       printf 'HY2_OBFS_ENABLED=%q\n' "$HY2_OBFS_ENABLED"
       printf 'HY2_OBFS_PASSWORD=%q\n' "$HY2_OBFS_PASSWORD"
@@ -226,6 +228,19 @@ pick_hy2_port() {
     candidate="$(shuf -i 2000-65535 -n 1)"
     if ! port_in_use_udp "$candidate"; then
       HY2_PORT="$candidate"
+      return 0
+    fi
+  done
+}
+
+pick_hy2_port_range() {
+  local start end
+  while :; do
+    start="$(shuf -i 20000-59000 -n 1)"
+    end="$((start + 999))"
+    if ! port_in_use_udp "$start"; then
+      HY2_PORT="$start"
+      HY2_PORT_RANGE="${start}-${end}"
       return 0
     fi
   done
@@ -509,7 +524,7 @@ check_ports_before_install() {
 install_packages() {
   export DEBIAN_FRONTEND=noninteractive
   apt-get update
-  apt-get install -y curl socat openssl nginx jq ca-certificates python3 qrencode
+  apt-get install -y curl socat openssl nginx jq ca-certificates python3 qrencode iptables nftables
 }
 
 install_xray() {
@@ -1074,7 +1089,7 @@ write_hysteria2_config() {
   mkdir -p /etc/hysteria
 
   cat > "$HYSTERIA_CFG" <<EOF
-listen: :${HY2_PORT}
+listen: :${HY2_PORT_RANGE}
 
 tls:
   cert: ${SSL_DIR}/fullchain.cer
@@ -1119,7 +1134,7 @@ build_hysteria2_share_files() {
   e_auth="$(urlenc "$HY2_PASSWORD")"
   e_label="$(urlenc "${DOMAIN}-hy2")"
   e_alpn="$(urlenc "$HY2_URI_ALPN_COMPAT")"
-  uri="hysteria2://${e_auth}@${HY2_SERVER_ADDR}:${HY2_PORT}?sni=${HY2_TLS_SNI}&alpn=${e_alpn}&insecure=0&allowInsecure=0"
+  uri="hysteria2://${e_auth}@${HY2_SERVER_ADDR}:${HY2_PORT_RANGE}?sni=${HY2_TLS_SNI}&alpn=${e_alpn}&insecure=0&allowInsecure=0"
   if [[ "${HY2_OBFS_ENABLED:-0}" == "1" ]]; then
     e_obfs_pass="$(urlenc "$HY2_OBFS_PASSWORD")"
     uri="${uri}&obfs=salamander&obfs-password=${e_obfs_pass}"
@@ -1127,7 +1142,7 @@ build_hysteria2_share_files() {
   uri="${uri}#${e_label}"
 
   cat > "$HY2_CLIENT_YAML" <<EOF
-server: ${HY2_SERVER_ADDR}:${HY2_PORT}
+server: ${HY2_SERVER_ADDR}:${HY2_PORT_RANGE}
 auth: ${HY2_PASSWORD}
 tls:
   sni: ${HY2_TLS_SNI}
@@ -1158,7 +1173,7 @@ transport:
 EOF
 
   cat > "$HY2_CLIENT_OFFICIAL_YAML" <<EOF
-server: ${HY2_SERVER_ADDR}:${HY2_PORT}
+server: ${HY2_SERVER_ADDR}:${HY2_PORT_RANGE}
 auth: ${HY2_PASSWORD}
 tls:
   sni: ${HY2_TLS_SNI}
@@ -1193,7 +1208,9 @@ EOF
       "type": "hysteria2",
       "tag": "hy2-out",
       "server": "${HY2_SERVER_ADDR}",
-      "server_port": ${HY2_PORT},
+      "server_ports": [
+        "${HY2_PORT_RANGE}"
+      ],
       "password": "${HY2_PASSWORD}",
       "up_mbps": 100,
       "down_mbps": 1000,
@@ -1224,6 +1241,7 @@ EOF
 domain: $DOMAIN
 serverAddress: ${HY2_SERVER_ADDR}
 serverPort: ${HY2_PORT}
+serverPorts: ${HY2_PORT_RANGE}
 sni: ${HY2_TLS_SNI}
 auth: $HY2_PASSWORD
 obfs: $( [[ "${HY2_OBFS_ENABLED:-0}" == "1" ]] && echo "salamander" || echo "off" )

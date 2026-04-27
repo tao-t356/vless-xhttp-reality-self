@@ -41,7 +41,7 @@
   - 有效域名证书
   - `sni=你的域名`
   - `insecure=false`
-  - 随机高位 UDP 端口
+  - 随机高位 UDP 端口范围（真端口跳跃）
   - 适合严格证书校验
 - Hysteria2 服务端默认补充：
   - `masquerade`
