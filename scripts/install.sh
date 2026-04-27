@@ -2,7 +2,7 @@
 set -Eeuo pipefail
 
 APP_NAME="vless-xhttp-reality-self"
-APP_VERSION="0.11.0"
+APP_VERSION="0.11.1"
 
 STATE_DIR="/etc/${APP_NAME}"
 STATE_FILE="${STATE_DIR}/install.env"
@@ -1044,13 +1044,8 @@ install_hysteria2_binary() {
 }
 
 prompt_hy2_obfs() {
-  local ans
   HY2_OBFS_ENABLED="0"
-  yellow "桌面客户端兼容优先时，建议关闭 obfs。"
-  read -r -p "Hysteria2 是否启用 obfs(salamander)？[y/N]: " ans
-  if [[ "$ans" =~ ^[Yy]$ ]]; then
-    HY2_OBFS_ENABLED="1"
-  fi
+  HY2_OBFS_PASSWORD=""
 }
 
 generate_alnum_secret() {
@@ -1632,20 +1627,40 @@ EOF
 
 full_install() {
   require_root
+  local need_cert_work=0
+  local saved_email=""
+  local input_email=""
+
+  if load_state; then
+    saved_email="${EMAIL:-}"
+  fi
 
   clear
   cyan "========== 全新安装 / 重装 =========="
   read -r -p "请输入域名: " DOMAIN
-  read -r -p "请输入邮箱: " EMAIL
-
-  if [[ -z "$DOMAIN" || -z "$EMAIL" ]]; then
-    red "域名和邮箱不能为空"
+  if [[ -z "$DOMAIN" ]]; then
+    red "域名不能为空"
     return
   fi
 
   prompt_install_profile
   if [[ "$INSTALL_WANT_VLESS" != "1" && "$INSTALL_WANT_HY2" != "1" ]]; then
     return
+  fi
+
+  if ! cert_matches_domain || ! cert_is_currently_valid; then
+    need_cert_work=1
+  fi
+
+  if [[ "$need_cert_work" == "1" ]]; then
+    read -r -p "请输入邮箱${saved_email:+ [默认: $saved_email]}: " input_email
+    EMAIL="${input_email:-$saved_email}"
+    if [[ -z "$EMAIL" ]]; then
+      red "当前需要申请/修复证书，邮箱不能为空"
+      return
+    fi
+  else
+    EMAIL="${saved_email:-}"
   fi
 
   if [[ "$INSTALL_WANT_VLESS" == "1" ]]; then
@@ -1671,7 +1686,7 @@ full_install() {
   backup_existing_files
   arm_auto_rollback
   install_packages
-  if [[ "$INSTALL_WANT_VLESS" == "1" || "$INSTALL_WANT_HY2" == "1" ]]; then
+  if [[ "$need_cert_work" == "1" ]]; then
     install_acme
     issue_cert
   fi
