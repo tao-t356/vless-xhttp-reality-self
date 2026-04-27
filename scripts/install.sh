@@ -231,6 +231,45 @@ pick_hy2_port() {
   done
 }
 
+pick_hy2_port_range() {
+  local start end
+  while :; do
+    HY2_PORT="$(shuf -i 2000-65000 -n 1)"
+    start="$(shuf -i 20000-59000 -n 1)"
+    end="$((start + 999))"
+    if [[ "$HY2_PORT" -ge "$start" && "$HY2_PORT" -le "$end" ]]; then
+      continue
+    fi
+    if ! port_in_use_udp "$HY2_PORT"; then
+      HY2_PORT_RANGE="${start}-${end}"
+      return 0
+    fi
+  done
+}
+
+clear_hy2_port_hopping_rules() {
+  local iptables_range
+  if [[ -z "${HY2_PORT:-}" || -z "${HY2_PORT_RANGE:-}" ]]; then
+    return 0
+  fi
+
+  iptables_range="${HY2_PORT_RANGE/-/:}"
+  iptables -t nat -D PREROUTING -p udp --dport "$iptables_range" -j DNAT --to-destination ":$HY2_PORT" >/dev/null 2>&1 || true
+  ip6tables -t nat -D PREROUTING -p udp --dport "$iptables_range" -j DNAT --to-destination ":$HY2_PORT" >/dev/null 2>&1 || true
+}
+
+apply_hy2_port_hopping_rules() {
+  local iptables_range
+  if [[ -z "${HY2_PORT:-}" || -z "${HY2_PORT_RANGE:-}" ]]; then
+    return 1
+  fi
+
+  clear_hy2_port_hopping_rules
+  iptables_range="${HY2_PORT_RANGE/-/:}"
+  iptables -t nat -A PREROUTING -p udp --dport "$iptables_range" -j DNAT --to-destination ":$HY2_PORT"
+  ip6tables -t nat -A PREROUTING -p udp --dport "$iptables_range" -j DNAT --to-destination ":$HY2_PORT" >/dev/null 2>&1 || true
+}
+
 
 list_active_nginx_files() {
   {
@@ -1119,7 +1158,7 @@ build_hysteria2_share_files() {
   pubkey_pin_sha256="$(calc_cert_public_key_pin_sha256)"
   e_auth="$(urlenc "$HY2_PASSWORD")"
   e_label="$(urlenc "${DOMAIN}-hy2")"
-  uri="hysteria2://${e_auth}@${HY2_SERVER_ADDR}:${HY2_PORT}/?insecure=1&sni=${HY2_TLS_SNI}"
+  uri="hysteria2://${e_auth}@${HY2_SERVER_ADDR}:${HY2_PORT},${HY2_PORT_RANGE}/?insecure=1&sni=${HY2_TLS_SNI}"
   nohop_uri="hysteria2://${e_auth}@${HY2_SERVER_ADDR}:${HY2_PORT}/?insecure=1&sni=${HY2_TLS_SNI}"
   if [[ "${HY2_OBFS_ENABLED:-0}" == "1" ]]; then
     e_obfs_pass="$(urlenc "$HY2_OBFS_PASSWORD")"
@@ -1130,7 +1169,7 @@ build_hysteria2_share_files() {
   nohop_uri="${nohop_uri}#${e_label}"
 
   cat > "$HY2_CLIENT_YAML" <<EOF
-server: ${HY2_SERVER_ADDR}:${HY2_PORT}
+server: ${HY2_SERVER_ADDR}:${HY2_PORT},${HY2_PORT_RANGE}
 auth: ${HY2_PASSWORD}
 tls:
   sni: ${HY2_TLS_SNI}
@@ -1161,7 +1200,7 @@ transport:
 EOF
 
   cat > "$HY2_CLIENT_OFFICIAL_YAML" <<EOF
-server: ${HY2_SERVER_ADDR}:${HY2_PORT}
+server: ${HY2_SERVER_ADDR}:${HY2_PORT},${HY2_PORT_RANGE}
 auth: ${HY2_PASSWORD}
 tls:
   sni: ${HY2_TLS_SNI}
@@ -1197,6 +1236,9 @@ EOF
       "tag": "hy2-out",
       "server": "${HY2_SERVER_ADDR}",
       "server_port": ${HY2_PORT},
+      "server_ports": [
+        "${HY2_PORT_RANGE}"
+      ],
       "password": "${HY2_PASSWORD}",
       "up_mbps": 100,
       "down_mbps": 1000,
