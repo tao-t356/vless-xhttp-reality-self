@@ -32,6 +32,11 @@
   - 仅安装 VLESS
   - 仅安装 Hysteria2
   - 同时安装 VLESS + Hysteria2
+- Hysteria2 额外导出：
+  - 官方客户端 YAML
+  - sing-box 客户端 JSON
+  - `pinSHA256`
+  - 兼容性 `alpn` 参数
 - 自动输出节点 URL
 - 在同一个“节点信息”页面同时展示：
   - VLESS URL
@@ -114,6 +119,8 @@ bash <(curl -fsSL https://raw.githubusercontent.com/tao-t356/vless-xhttp-reality
 /root/vless-xhttp-reality-self-all-subscription-base64.txt
 /etc/hysteria/config.yaml
 /root/vless-xhttp-reality-self-hy2-client.yaml
+/root/vless-xhttp-reality-self-hy2-official-client.yaml
+/root/vless-xhttp-reality-self-hy2-singbox-client.json
 /root/vless-xhttp-reality-self-hy2-share.txt
 /root/vless-xhttp-reality-self-hy2-subscription-raw.txt
 /root/vless-xhttp-reality-self-hy2-subscription-base64.txt
@@ -134,6 +141,7 @@ bash <(curl -fsSL https://raw.githubusercontent.com/tao-t356/vless-xhttp-reality
 - `sing-box` 对 XHTTP 的完整兼容性建议单独验证后再补充
 - Hysteria2 当前使用 **password auth**
 - Hysteria2 现支持可选 `obfs: salamander`
+- Hysteria2 现额外导出 `pinSHA256` 与桌面端友好配置
 - 当前节点信息输出偏向 SSH 终端展示
 
 ## 仓库结构

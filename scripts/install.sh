@@ -2,7 +2,7 @@
 set -Eeuo pipefail
 
 APP_NAME="vless-xhttp-reality-self"
-APP_VERSION="0.8.9"
+APP_VERSION="0.9.0"
 
 STATE_DIR="/etc/${APP_NAME}"
 STATE_FILE="${STATE_DIR}/install.env"
@@ -25,11 +25,14 @@ COMBO_SUB_B64_TXT="/root/${APP_NAME}-all-subscription-base64.txt"
 
 HYSTERIA_CFG="/etc/hysteria/config.yaml"
 HY2_CLIENT_YAML="/root/${APP_NAME}-hy2-client.yaml"
+HY2_CLIENT_OFFICIAL_YAML="/root/${APP_NAME}-hy2-official-client.yaml"
+HY2_CLIENT_SINGBOX_JSON="/root/${APP_NAME}-hy2-singbox-client.json"
 HY2_SHARE_TXT="/root/${APP_NAME}-hy2-share.txt"
 HY2_SUB_RAW_TXT="/root/${APP_NAME}-hy2-subscription-raw.txt"
 HY2_SUB_B64_TXT="/root/${APP_NAME}-hy2-subscription-base64.txt"
 HY2_QR_PNG="/root/${APP_NAME}-hy2-node-qr.png"
 HY2_SERVICE="hysteria-server.service"
+HY2_URI_ALPN_COMPAT="h3,h2,http/1.1"
 
 BACKUP_ROOT="/root/${APP_NAME}-backup"
 
@@ -333,7 +336,7 @@ backup_existing_files() {
     copied=1
   fi
 
-  for hy2_file in "$HY2_CLIENT_YAML" "$HY2_SHARE_TXT" "$HY2_SUB_RAW_TXT" "$HY2_SUB_B64_TXT" "$HY2_QR_PNG" "$COMBO_SUB_RAW_TXT" "$COMBO_SUB_B64_TXT"; do
+  for hy2_file in "$HY2_CLIENT_YAML" "$HY2_CLIENT_OFFICIAL_YAML" "$HY2_CLIENT_SINGBOX_JSON" "$HY2_SHARE_TXT" "$HY2_SUB_RAW_TXT" "$HY2_SUB_B64_TXT" "$HY2_QR_PNG" "$COMBO_SUB_RAW_TXT" "$COMBO_SUB_B64_TXT"; do
     if [[ -f "$hy2_file" ]]; then
       mkdir -p "$LAST_BACKUP_DIR$(dirname "$hy2_file")"
       cp -a "$hy2_file" "$LAST_BACKUP_DIR$hy2_file"
@@ -361,7 +364,7 @@ restore_backup_dir() {
   stop_all_related
 
   rm -f "$NGINX_CFG" "$NGINX_REALIP_CFG" "$CLIENT_JSON" "$SHARE_TXT" "$SUB_RAW_TXT" "$SUB_B64_TXT" "$NODE_QR_PNG" \
-    "$HY2_CLIENT_YAML" "$HY2_SHARE_TXT" "$HY2_SUB_RAW_TXT" "$HY2_SUB_B64_TXT" "$HY2_QR_PNG" \
+    "$HY2_CLIENT_YAML" "$HY2_CLIENT_OFFICIAL_YAML" "$HY2_CLIENT_SINGBOX_JSON" "$HY2_SHARE_TXT" "$HY2_SUB_RAW_TXT" "$HY2_SUB_B64_TXT" "$HY2_QR_PNG" \
     "$COMBO_SUB_RAW_TXT" "$COMBO_SUB_B64_TXT"
   rm -rf "$WEB_ROOT" "$SSL_DIR"
 
@@ -403,7 +406,7 @@ restore_backup_dir() {
     rm -rf /etc/hysteria
   fi
 
-  for hy2_file in "$HY2_CLIENT_YAML" "$HY2_SHARE_TXT" "$HY2_SUB_RAW_TXT" "$HY2_SUB_B64_TXT" "$HY2_QR_PNG" "$COMBO_SUB_RAW_TXT" "$COMBO_SUB_B64_TXT"; do
+  for hy2_file in "$HY2_CLIENT_YAML" "$HY2_CLIENT_OFFICIAL_YAML" "$HY2_CLIENT_SINGBOX_JSON" "$HY2_SHARE_TXT" "$HY2_SUB_RAW_TXT" "$HY2_SUB_B64_TXT" "$HY2_QR_PNG" "$COMBO_SUB_RAW_TXT" "$COMBO_SUB_B64_TXT"; do
     if [[ -f "$backup_dir$hy2_file" ]]; then
       mkdir -p "$(dirname "$hy2_file")"
       cp -a "$backup_dir$hy2_file" "$hy2_file"
@@ -877,6 +880,17 @@ urlenc() {
   jq -rn --arg v "$1" '$v|@uri'
 }
 
+calc_cert_pin_sha256() {
+  openssl x509 -in "$SSL_DIR/fullchain.cer" -noout -fingerprint -sha256 2>/dev/null | sed 's/^.*=//'
+}
+
+calc_cert_public_key_pin_sha256() {
+  openssl x509 -in "$SSL_DIR/fullchain.cer" -pubkey -noout 2>/dev/null \
+    | openssl pkey -pubin -outform der 2>/dev/null \
+    | openssl dgst -sha256 -binary 2>/dev/null \
+    | openssl base64 -A 2>/dev/null
+}
+
 build_client_files() {
   local e_path e_sni e_pbk e_sid e_label uri
   e_path="$(urlenc "$XHTTP_PATH")"
@@ -1068,10 +1082,14 @@ EOF
 }
 
 build_hysteria2_share_files() {
-  local e_auth e_label e_obfs_pass uri
+  local e_alpn e_auth e_label e_obfs_pass e_pin uri pin_sha256 pubkey_pin_sha256
+  pin_sha256="$(calc_cert_pin_sha256)"
+  pubkey_pin_sha256="$(calc_cert_public_key_pin_sha256)"
   e_auth="$(urlenc "$HY2_PASSWORD")"
   e_label="$(urlenc "${DOMAIN}-hy2")"
-  uri="hysteria2://${e_auth}@${DOMAIN}:443/?sni=${DOMAIN}"
+  e_pin="$(urlenc "$pin_sha256")"
+  e_alpn="$(urlenc "$HY2_URI_ALPN_COMPAT")"
+  uri="hysteria2://${e_auth}@${DOMAIN}:443/?sni=${DOMAIN}&insecure=0&allowInsecure=0&pinSHA256=${e_pin}&alpn=${e_alpn}"
   if [[ "${HY2_OBFS_ENABLED:-0}" == "1" ]]; then
     e_obfs_pass="$(urlenc "$HY2_OBFS_PASSWORD")"
     uri="${uri}&obfs=salamander&obfs-password=${e_obfs_pass}"
@@ -1095,17 +1113,83 @@ obfs:
 EOF
   fi
 
+  cat >> "$HY2_CLIENT_YAML" <<EOF
+socks5:
+  listen: 127.0.0.1:1080
+EOF
+
+  cat > "$HY2_CLIENT_OFFICIAL_YAML" <<EOF
+server: ${DOMAIN}:443
+auth: ${HY2_PASSWORD}
+tls:
+  sni: ${DOMAIN}
+  insecure: false
+  pinSHA256: ${pin_sha256}
+socks5:
+  listen: 127.0.0.1:1080
+EOF
+
+  if [[ "${HY2_OBFS_ENABLED:-0}" == "1" ]]; then
+    cat >> "$HY2_CLIENT_OFFICIAL_YAML" <<EOF
+obfs:
+  type: salamander
+  salamander:
+    password: ${HY2_OBFS_PASSWORD}
+EOF
+  fi
+
+  cat > "$HY2_CLIENT_SINGBOX_JSON" <<EOF
+{
+  "outbounds": [
+    {
+      "type": "hysteria2",
+      "tag": "hy2-out",
+      "server": "${DOMAIN}",
+      "server_port": 443,
+      "password": "${HY2_PASSWORD}",
+      "up_mbps": 100,
+      "down_mbps": 1000,
+      "tls": {
+        "enabled": true,
+        "server_name": "${DOMAIN}",
+        "alpn": [
+          "h3"
+        ],
+        "certificate_public_key_sha256": [
+          "${pubkey_pin_sha256}"
+        ]
+      }$( if [[ "${HY2_OBFS_ENABLED:-0}" == "1" ]]; then cat <<JSON
+,
+      "obfs": {
+        "type": "salamander",
+        "password": "${HY2_OBFS_PASSWORD}"
+      }
+JSON
+fi )
+    }
+  ]
+}
+EOF
+
   cat > "$HY2_SHARE_TXT" <<EOF
 domain: $DOMAIN
 auth: $HY2_PASSWORD
 obfs: $( [[ "${HY2_OBFS_ENABLED:-0}" == "1" ]] && echo "salamander" || echo "off" )
 obfsPassword: $( [[ "${HY2_OBFS_ENABLED:-0}" == "1" ]] && echo "$HY2_OBFS_PASSWORD" || echo "-" )
+pinSHA256: ${pin_sha256}
+alpn(compat): ${HY2_URI_ALPN_COMPAT}
 
 === Hysteria2 URI ===
 $uri
 
 === Client YAML ===
 $HY2_CLIENT_YAML
+
+=== Official Client YAML ===
+$HY2_CLIENT_OFFICIAL_YAML
+
+=== sing-box Client JSON ===
+$HY2_CLIENT_SINGBOX_JSON
 EOF
 
   printf '%s\n' "$uri" > "$HY2_SUB_RAW_TXT"
@@ -1306,7 +1390,7 @@ uninstall_hysteria2() {
 
   systemctl disable --now "$HY2_SERVICE" >/dev/null 2>&1 || true
   rm -rf /etc/hysteria
-  rm -f "$HY2_CLIENT_YAML" "$HY2_SHARE_TXT" "$HY2_SUB_RAW_TXT" "$HY2_SUB_B64_TXT" "$HY2_QR_PNG"
+  rm -f "$HY2_CLIENT_YAML" "$HY2_CLIENT_OFFICIAL_YAML" "$HY2_CLIENT_SINGBOX_JSON" "$HY2_SHARE_TXT" "$HY2_SUB_RAW_TXT" "$HY2_SUB_B64_TXT" "$HY2_QR_PNG"
   HY2_ENABLED="0"
   HY2_PASSWORD=""
   save_state
@@ -1670,7 +1754,7 @@ uninstall_all() {
   systemctl disable --now "$HY2_SERVICE" >/dev/null 2>&1 || true
 
   rm -f "$XRAY_CFG" "$NGINX_CFG" "$NGINX_REALIP_CFG" "$CLIENT_JSON" "$SHARE_TXT" "$SUB_RAW_TXT" "$SUB_B64_TXT" "$NODE_QR_PNG" \
-    "$HY2_CLIENT_YAML" "$HY2_SHARE_TXT" "$HY2_SUB_RAW_TXT" "$HY2_SUB_B64_TXT" "$HY2_QR_PNG" \
+    "$HY2_CLIENT_YAML" "$HY2_CLIENT_OFFICIAL_YAML" "$HY2_CLIENT_SINGBOX_JSON" "$HY2_SHARE_TXT" "$HY2_SUB_RAW_TXT" "$HY2_SUB_B64_TXT" "$HY2_QR_PNG" \
     "$COMBO_SUB_RAW_TXT" "$COMBO_SUB_B64_TXT"
   rm -rf /etc/hysteria
   rm -rf "$WEB_ROOT" "$SSL_DIR" "$STATE_DIR"

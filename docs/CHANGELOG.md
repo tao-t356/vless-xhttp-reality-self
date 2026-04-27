@@ -1,5 +1,17 @@
 # Changelog
 
+## 0.9.0 - 2026-04-27
+
+- Hysteria2 新增桌面兼容导出
+- 额外生成：
+  - 官方客户端 YAML
+  - sing-box 客户端 JSON
+- Hysteria2 URI 增加兼容参数：
+  - `pinSHA256`
+  - `alpn`
+  - `insecure=0`
+  - `allowInsecure=0`
+
 ## 0.8.9 - 2026-04-27
 
 - 修复 Hysteria2 生成纯字母数字密钥时的 `exit 141` 问题
