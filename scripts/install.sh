@@ -2,7 +2,7 @@
 set -Eeuo pipefail
 
 APP_NAME="vless-xhttp-reality-self"
-APP_VERSION="0.12.7"
+APP_VERSION="0.12.8"
 
 STATE_DIR="/etc/${APP_NAME}"
 STATE_FILE="${STATE_DIR}/install.env"
@@ -1277,10 +1277,10 @@ tlsInsecure: true
 pinSHA256(optional): ${pin_sha256}
 
 === Hysteria2 URI ===
-$uri
-
-=== Hysteria2 URI (No Hop / v2rayN Import) ===
 $nohop_uri
+
+=== Hysteria2 URI (Port Hopping / Advanced) ===
+$uri
 
 === Client YAML ===
 $HY2_CLIENT_YAML
@@ -1292,12 +1292,12 @@ $HY2_CLIENT_OFFICIAL_YAML
 $HY2_CLIENT_SINGBOX_JSON
 EOF
 
-  printf '%s\n' "$uri" > "$HY2_SUB_RAW_TXT"
+  printf '%s\n' "$nohop_uri" > "$HY2_SUB_RAW_TXT"
   printf '%s\n' "$nohop_uri" > "$HY2_SUB_NOHOP_RAW_TXT"
-  printf '%s\n' "$uri" | base64 -w 0 > "$HY2_SUB_B64_TXT"
+  printf '%s\n' "$nohop_uri" | base64 -w 0 > "$HY2_SUB_B64_TXT"
 
   if command -v qrencode >/dev/null 2>&1; then
-    printf '%s' "$uri" | qrencode -o "$HY2_QR_PNG" -t PNG -s 8 -m 2 >/dev/null 2>&1 || true
+    printf '%s' "$nohop_uri" | qrencode -o "$HY2_QR_PNG" -t PNG -s 8 -m 2 >/dev/null 2>&1 || true
   fi
 }
 

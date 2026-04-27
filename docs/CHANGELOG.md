@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.12.8 - 2026-04-27
+
+- HY2 默认输出 URL / 二维码 改为 `No Hop / v2rayN Import`
+- 端口跳跃链接改为附加的 `Port Hopping / Advanced` 链接
+
 ## 0.12.7 - 2026-04-27
 
 - 修复 `HY2_SUB_NOHOP_RAW_TXT` 未定义导致的安装中断
