@@ -2,7 +2,7 @@
 set -Eeuo pipefail
 
 APP_NAME="vless-xhttp-reality-self"
-APP_VERSION="0.8.7"
+APP_VERSION="0.8.8"
 
 STATE_DIR="/etc/${APP_NAME}"
 STATE_FILE="${STATE_DIR}/install.env"
@@ -1013,10 +1013,15 @@ prompt_hy2_obfs() {
   fi
 }
 
+generate_alnum_secret() {
+  local length="${1:-20}"
+  LC_ALL=C tr -dc 'A-Za-z0-9' </dev/urandom | head -c "$length"
+}
+
 generate_hy2_password() {
-  HY2_PASSWORD="$(openssl rand -base64 24 | tr -d '\r\n=' | cut -c1-24)"
+  HY2_PASSWORD="$(generate_alnum_secret 20)"
   if [[ "${HY2_OBFS_ENABLED:-0}" == "1" ]]; then
-    HY2_OBFS_PASSWORD="$(openssl rand -base64 24 | tr -d '\r\n=' | cut -c1-24)"
+    HY2_OBFS_PASSWORD="$(generate_alnum_secret 20)"
   else
     HY2_OBFS_PASSWORD=""
   fi

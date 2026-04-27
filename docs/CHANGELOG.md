@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.8.8 - 2026-04-27
+
+- Hysteria2 的 `auth` 与 `obfsPassword` 改为默认生成纯字母数字
+- 降低部分桌面客户端对 `%2F`、`%2B` 等特殊字符解析不稳定的问题
+
 ## 0.8.7 - 2026-04-27
 
 - Hysteria2 新增可选 `obfs(salamander)`
