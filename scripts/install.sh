@@ -2,7 +2,7 @@
 set -Eeuo pipefail
 
 APP_NAME="vless-xhttp-reality-self"
-APP_VERSION="0.12.1"
+APP_VERSION="0.12.2"
 
 STATE_DIR="/etc/${APP_NAME}"
 STATE_FILE="${STATE_DIR}/install.env"
@@ -250,22 +250,26 @@ pick_hy2_port_range() {
 }
 
 clear_hy2_port_hopping_rules() {
+  local iptables_range
   if [[ -z "${HY2_PORT:-}" || -z "${HY2_PORT_RANGE:-}" ]]; then
     return 0
   fi
 
-  iptables -t nat -D PREROUTING -p udp --dport "$HY2_PORT_RANGE" -j DNAT --to-destination ":$HY2_PORT" >/dev/null 2>&1 || true
-  ip6tables -t nat -D PREROUTING -p udp --dport "$HY2_PORT_RANGE" -j DNAT --to-destination ":$HY2_PORT" >/dev/null 2>&1 || true
+  iptables_range="${HY2_PORT_RANGE/-/:}"
+  iptables -t nat -D PREROUTING -p udp --dport "$iptables_range" -j DNAT --to-destination ":$HY2_PORT" >/dev/null 2>&1 || true
+  ip6tables -t nat -D PREROUTING -p udp --dport "$iptables_range" -j DNAT --to-destination ":$HY2_PORT" >/dev/null 2>&1 || true
 }
 
 apply_hy2_port_hopping_rules() {
+  local iptables_range
   if [[ -z "${HY2_PORT:-}" || -z "${HY2_PORT_RANGE:-}" ]]; then
     return 1
   fi
 
   clear_hy2_port_hopping_rules
-  iptables -t nat -A PREROUTING -p udp --dport "$HY2_PORT_RANGE" -j DNAT --to-destination ":$HY2_PORT"
-  ip6tables -t nat -A PREROUTING -p udp --dport "$HY2_PORT_RANGE" -j DNAT --to-destination ":$HY2_PORT" >/dev/null 2>&1 || true
+  iptables_range="${HY2_PORT_RANGE/-/:}"
+  iptables -t nat -A PREROUTING -p udp --dport "$iptables_range" -j DNAT --to-destination ":$HY2_PORT"
+  ip6tables -t nat -A PREROUTING -p udp --dport "$iptables_range" -j DNAT --to-destination ":$HY2_PORT" >/dev/null 2>&1 || true
 }
 
 list_active_nginx_files() {

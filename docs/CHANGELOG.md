@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.12.2 - 2026-04-27
+
+- 修复 HY2 端口跳跃的 iptables 范围语法
+- 将 iptables / ip6tables 的 `--dport` 从 `start-end` 改为正确的 `start:end`
+
 ## 0.12.1 - 2026-04-27
 
 - 修复 HY2 真端口跳跃模式下误用单端口选择器的问题
