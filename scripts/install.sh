@@ -2,7 +2,7 @@
 set -Eeuo pipefail
 
 APP_NAME="vless-xhttp-reality-self"
-APP_VERSION="0.12.4"
+APP_VERSION="0.12.6"
 
 STATE_DIR="/etc/${APP_NAME}"
 STATE_FILE="${STATE_DIR}/install.env"
@@ -29,7 +29,6 @@ HY2_CLIENT_OFFICIAL_YAML="/root/${APP_NAME}-hy2-official-client.yaml"
 HY2_CLIENT_SINGBOX_JSON="/root/${APP_NAME}-hy2-singbox-client.json"
 HY2_SHARE_TXT="/root/${APP_NAME}-hy2-share.txt"
 HY2_SUB_RAW_TXT="/root/${APP_NAME}-hy2-subscription-raw.txt"
-HY2_SUB_NOHOP_RAW_TXT="/root/${APP_NAME}-hy2-subscription-nohop-raw.txt"
 HY2_SUB_B64_TXT="/root/${APP_NAME}-hy2-subscription-base64.txt"
 HY2_QR_PNG="/root/${APP_NAME}-hy2-node-qr.png"
 HY2_SERVICE="hysteria-server.service"
@@ -37,7 +36,6 @@ HY2_URI_ALPN_COMPAT="h3,h2,http/1.1"
 HY2_TLS_SNI=""
 HY2_CERT_FILE="/etc/hysteria/cert.crt"
 HY2_KEY_FILE="/etc/hysteria/private.key"
-HY2_PORT_RANGE=""
 
 BACKUP_ROOT="/root/${APP_NAME}-backup"
 
@@ -155,7 +153,6 @@ save_state() {
       printf 'LAST_BACKUP_DIR=%q\n' "$LAST_BACKUP_DIR"
       printf 'HY2_ENABLED=%q\n' "$HY2_ENABLED"
       printf 'HY2_PORT=%q\n' "$HY2_PORT"
-      printf 'HY2_PORT_RANGE=%q\n' "$HY2_PORT_RANGE"
       printf 'HY2_PASSWORD=%q\n' "$HY2_PASSWORD"
       printf 'HY2_OBFS_ENABLED=%q\n' "$HY2_OBFS_ENABLED"
       printf 'HY2_OBFS_PASSWORD=%q\n' "$HY2_OBFS_PASSWORD"
@@ -234,44 +231,6 @@ pick_hy2_port() {
   done
 }
 
-pick_hy2_port_range() {
-  local start end
-  while :; do
-    HY2_PORT="$(shuf -i 2000-65000 -n 1)"
-    start="$(shuf -i 20000-59000 -n 1)"
-    end="$((start + 999))"
-    if [[ "$HY2_PORT" -ge "$start" && "$HY2_PORT" -le "$end" ]]; then
-      continue
-    fi
-    if ! port_in_use_udp "$HY2_PORT"; then
-      HY2_PORT_RANGE="${start}-${end}"
-      return 0
-    fi
-  done
-}
-
-clear_hy2_port_hopping_rules() {
-  local iptables_range
-  if [[ -z "${HY2_PORT:-}" || -z "${HY2_PORT_RANGE:-}" ]]; then
-    return 0
-  fi
-
-  iptables_range="${HY2_PORT_RANGE/-/:}"
-  iptables -t nat -D PREROUTING -p udp --dport "$iptables_range" -j DNAT --to-destination ":$HY2_PORT" >/dev/null 2>&1 || true
-  ip6tables -t nat -D PREROUTING -p udp --dport "$iptables_range" -j DNAT --to-destination ":$HY2_PORT" >/dev/null 2>&1 || true
-}
-
-apply_hy2_port_hopping_rules() {
-  local iptables_range
-  if [[ -z "${HY2_PORT:-}" || -z "${HY2_PORT_RANGE:-}" ]]; then
-    return 1
-  fi
-
-  clear_hy2_port_hopping_rules
-  iptables_range="${HY2_PORT_RANGE/-/:}"
-  iptables -t nat -A PREROUTING -p udp --dport "$iptables_range" -j DNAT --to-destination ":$HY2_PORT"
-  ip6tables -t nat -A PREROUTING -p udp --dport "$iptables_range" -j DNAT --to-destination ":$HY2_PORT" >/dev/null 2>&1 || true
-}
 
 list_active_nginx_files() {
   {
@@ -398,7 +357,7 @@ backup_existing_files() {
     copied=1
   fi
 
-  for hy2_file in "$HY2_CLIENT_YAML" "$HY2_CLIENT_OFFICIAL_YAML" "$HY2_CLIENT_SINGBOX_JSON" "$HY2_SHARE_TXT" "$HY2_SUB_RAW_TXT" "$HY2_SUB_NOHOP_RAW_TXT" "$HY2_SUB_B64_TXT" "$HY2_QR_PNG" "$COMBO_SUB_RAW_TXT" "$COMBO_SUB_B64_TXT"; do
+  for hy2_file in "$HY2_CLIENT_YAML" "$HY2_CLIENT_OFFICIAL_YAML" "$HY2_CLIENT_SINGBOX_JSON" "$HY2_SHARE_TXT" "$HY2_SUB_RAW_TXT" "$HY2_SUB_B64_TXT" "$HY2_QR_PNG" "$COMBO_SUB_RAW_TXT" "$COMBO_SUB_B64_TXT"; do
     if [[ -f "$hy2_file" ]]; then
       mkdir -p "$LAST_BACKUP_DIR$(dirname "$hy2_file")"
       cp -a "$hy2_file" "$LAST_BACKUP_DIR$hy2_file"
@@ -426,7 +385,7 @@ restore_backup_dir() {
   stop_all_related
 
   rm -f "$NGINX_CFG" "$NGINX_REALIP_CFG" "$CLIENT_JSON" "$SHARE_TXT" "$SUB_RAW_TXT" "$SUB_B64_TXT" "$NODE_QR_PNG" \
-    "$HY2_CLIENT_YAML" "$HY2_CLIENT_OFFICIAL_YAML" "$HY2_CLIENT_SINGBOX_JSON" "$HY2_SHARE_TXT" "$HY2_SUB_RAW_TXT" "$HY2_SUB_NOHOP_RAW_TXT" "$HY2_SUB_B64_TXT" "$HY2_QR_PNG" \
+    "$HY2_CLIENT_YAML" "$HY2_CLIENT_OFFICIAL_YAML" "$HY2_CLIENT_SINGBOX_JSON" "$HY2_SHARE_TXT" "$HY2_SUB_RAW_TXT" "$HY2_SUB_B64_TXT" "$HY2_QR_PNG" \
     "$COMBO_SUB_RAW_TXT" "$COMBO_SUB_B64_TXT"
   rm -rf "$WEB_ROOT" "$SSL_DIR"
 
@@ -468,7 +427,7 @@ restore_backup_dir() {
     rm -rf /etc/hysteria
   fi
 
-  for hy2_file in "$HY2_CLIENT_YAML" "$HY2_CLIENT_OFFICIAL_YAML" "$HY2_CLIENT_SINGBOX_JSON" "$HY2_SHARE_TXT" "$HY2_SUB_RAW_TXT" "$HY2_SUB_NOHOP_RAW_TXT" "$HY2_SUB_B64_TXT" "$HY2_QR_PNG" "$COMBO_SUB_RAW_TXT" "$COMBO_SUB_B64_TXT"; do
+  for hy2_file in "$HY2_CLIENT_YAML" "$HY2_CLIENT_OFFICIAL_YAML" "$HY2_CLIENT_SINGBOX_JSON" "$HY2_SHARE_TXT" "$HY2_SUB_RAW_TXT" "$HY2_SUB_B64_TXT" "$HY2_QR_PNG" "$COMBO_SUB_RAW_TXT" "$COMBO_SUB_B64_TXT"; do
     if [[ -f "$backup_dir$hy2_file" ]]; then
       mkdir -p "$(dirname "$hy2_file")"
       cp -a "$backup_dir$hy2_file" "$hy2_file"
@@ -954,11 +913,7 @@ calc_cert_public_key_pin_sha256() {
 }
 
 resolve_hy2_server_addr() {
-  local addr=""
-  addr="$(curl -4fsSL --max-time 3 https://api.ipify.org 2>/dev/null || true)"
-  [[ -z "$addr" ]] && addr="$(curl -4fsSL --max-time 3 https://ipv4.ip.sb 2>/dev/null || true)"
-  [[ -z "$addr" ]] && addr="$DOMAIN"
-  HY2_SERVER_ADDR="$addr"
+  HY2_SERVER_ADDR="$DOMAIN"
   HY2_TLS_SNI="$DOMAIN"
 }
 
@@ -1164,7 +1119,7 @@ build_hysteria2_share_files() {
   pubkey_pin_sha256="$(calc_cert_public_key_pin_sha256)"
   e_auth="$(urlenc "$HY2_PASSWORD")"
   e_label="$(urlenc "${DOMAIN}-hy2")"
-  uri="hysteria2://${e_auth}@${HY2_SERVER_ADDR}:${HY2_PORT},${HY2_PORT_RANGE}/?insecure=1&sni=${HY2_TLS_SNI}"
+  uri="hysteria2://${e_auth}@${HY2_SERVER_ADDR}:${HY2_PORT}/?insecure=1&sni=${HY2_TLS_SNI}"
   nohop_uri="hysteria2://${e_auth}@${HY2_SERVER_ADDR}:${HY2_PORT}/?insecure=1&sni=${HY2_TLS_SNI}"
   if [[ "${HY2_OBFS_ENABLED:-0}" == "1" ]]; then
     e_obfs_pass="$(urlenc "$HY2_OBFS_PASSWORD")"
@@ -1175,7 +1130,7 @@ build_hysteria2_share_files() {
   nohop_uri="${nohop_uri}#${e_label}"
 
   cat > "$HY2_CLIENT_YAML" <<EOF
-server: ${HY2_SERVER_ADDR}:${HY2_PORT},${HY2_PORT_RANGE}
+server: ${HY2_SERVER_ADDR}:${HY2_PORT}
 auth: ${HY2_PASSWORD}
 tls:
   sni: ${HY2_TLS_SNI}
@@ -1206,7 +1161,7 @@ transport:
 EOF
 
   cat > "$HY2_CLIENT_OFFICIAL_YAML" <<EOF
-server: ${HY2_SERVER_ADDR}:${HY2_PORT},${HY2_PORT_RANGE}
+server: ${HY2_SERVER_ADDR}:${HY2_PORT}
 auth: ${HY2_PASSWORD}
 tls:
   sni: ${HY2_TLS_SNI}
@@ -1242,9 +1197,6 @@ EOF
       "tag": "hy2-out",
       "server": "${HY2_SERVER_ADDR}",
       "server_port": ${HY2_PORT},
-      "server_ports": [
-        "${HY2_PORT_RANGE}"
-      ],
       "password": "${HY2_PASSWORD}",
       "up_mbps": 100,
       "down_mbps": 1000,
