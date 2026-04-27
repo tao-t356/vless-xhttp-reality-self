@@ -2,7 +2,7 @@
 set -Eeuo pipefail
 
 APP_NAME="vless-xhttp-reality-self"
-APP_VERSION="0.9.0"
+APP_VERSION="0.9.1"
 
 STATE_DIR="/etc/${APP_NAME}"
 STATE_FILE="${STATE_DIR}/install.env"
@@ -1082,14 +1082,13 @@ EOF
 }
 
 build_hysteria2_share_files() {
-  local e_alpn e_auth e_label e_obfs_pass e_pin uri pin_sha256 pubkey_pin_sha256
+  local e_alpn e_auth e_label e_obfs_pass uri pin_sha256 pubkey_pin_sha256
   pin_sha256="$(calc_cert_pin_sha256)"
   pubkey_pin_sha256="$(calc_cert_public_key_pin_sha256)"
   e_auth="$(urlenc "$HY2_PASSWORD")"
   e_label="$(urlenc "${DOMAIN}-hy2")"
-  e_pin="$(urlenc "$pin_sha256")"
   e_alpn="$(urlenc "$HY2_URI_ALPN_COMPAT")"
-  uri="hysteria2://${e_auth}@${DOMAIN}:443/?sni=${DOMAIN}&insecure=0&allowInsecure=0&pinSHA256=${e_pin}&alpn=${e_alpn}"
+  uri="hysteria2://${e_auth}@${DOMAIN}:443?sni=${DOMAIN}&alpn=${e_alpn}&insecure=0&allowInsecure=0"
   if [[ "${HY2_OBFS_ENABLED:-0}" == "1" ]]; then
     e_obfs_pass="$(urlenc "$HY2_OBFS_PASSWORD")"
     uri="${uri}&obfs=salamander&obfs-password=${e_obfs_pass}"

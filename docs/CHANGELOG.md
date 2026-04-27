@@ -1,5 +1,14 @@
 # Changelog
 
+## 0.9.1 - 2026-04-27
+
+- Hysteria2 URI 调整为更接近 v2rayN 兼容格式
+- URI 现在默认：
+  - 去掉 `:443/?` 中多余的 `/`
+  - 保留 `alpn`、`insecure=0`、`allowInsecure=0`
+  - 不再在 URI 中携带 `pinSHA256`
+- `pinSHA256` 继续保留在官方 YAML 导出中
+
 ## 0.9.0 - 2026-04-27
 
 - Hysteria2 新增桌面兼容导出

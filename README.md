@@ -36,7 +36,7 @@
   - 官方客户端 YAML
   - sing-box 客户端 JSON
   - `pinSHA256`
-  - 兼容性 `alpn` 参数
+  - 更接近 v2rayN 的兼容 URI
 - 自动输出节点 URL
 - 在同一个“节点信息”页面同时展示：
   - VLESS URL
