@@ -1,5 +1,15 @@
 # Changelog
 
+## 0.9.3 - 2026-04-27
+
+- Hysteria2 默认改为客户端兼容优先导出
+- URI 进一步向 Misaka 风格靠拢：
+  - `insecure=1`
+  - 保留 `sni` 与 `alpn`
+  - 恢复 `:443/?...` 形式
+- 官方 YAML / sing-box JSON 同步改为 `insecure: true`
+- `pinSHA256` 改为仅作为可选参考信息保留
+
 ## 0.9.2 - 2026-04-27
 
 - Hysteria2 的 obfs 交互调整为默认关闭

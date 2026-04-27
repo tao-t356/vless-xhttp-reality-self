@@ -2,7 +2,7 @@
 set -Eeuo pipefail
 
 APP_NAME="vless-xhttp-reality-self"
-APP_VERSION="0.9.2"
+APP_VERSION="0.9.3"
 
 STATE_DIR="/etc/${APP_NAME}"
 STATE_FILE="${STATE_DIR}/install.env"
@@ -1083,13 +1083,12 @@ EOF
 }
 
 build_hysteria2_share_files() {
-  local e_alpn e_auth e_label e_obfs_pass uri pin_sha256 pubkey_pin_sha256
+  local e_alpn e_auth e_label e_obfs_pass uri pin_sha256
   pin_sha256="$(calc_cert_pin_sha256)"
-  pubkey_pin_sha256="$(calc_cert_public_key_pin_sha256)"
   e_auth="$(urlenc "$HY2_PASSWORD")"
   e_label="$(urlenc "${DOMAIN}-hy2")"
   e_alpn="$(urlenc "$HY2_URI_ALPN_COMPAT")"
-  uri="hysteria2://${e_auth}@${DOMAIN}:443?sni=${DOMAIN}&alpn=${e_alpn}&insecure=0&allowInsecure=0"
+  uri="hysteria2://${e_auth}@${DOMAIN}:443/?sni=${DOMAIN}&alpn=${e_alpn}&insecure=1"
   if [[ "${HY2_OBFS_ENABLED:-0}" == "1" ]]; then
     e_obfs_pass="$(urlenc "$HY2_OBFS_PASSWORD")"
     uri="${uri}&obfs=salamander&obfs-password=${e_obfs_pass}"
@@ -1101,7 +1100,7 @@ server: ${DOMAIN}:443
 auth: ${HY2_PASSWORD}
 tls:
   sni: ${DOMAIN}
-  insecure: false
+  insecure: true
 EOF
 
   if [[ "${HY2_OBFS_ENABLED:-0}" == "1" ]]; then
@@ -1123,8 +1122,8 @@ server: ${DOMAIN}:443
 auth: ${HY2_PASSWORD}
 tls:
   sni: ${DOMAIN}
-  insecure: false
-  pinSHA256: ${pin_sha256}
+  insecure: true
+  # pinSHA256: ${pin_sha256}
 socks5:
   listen: 127.0.0.1:1080
 EOF
@@ -1152,11 +1151,11 @@ EOF
       "tls": {
         "enabled": true,
         "server_name": "${DOMAIN}",
+        "insecure": true,
         "alpn": [
-          "h3"
-        ],
-        "certificate_public_key_sha256": [
-          "${pubkey_pin_sha256}"
+          "h3",
+          "h2",
+          "http/1.1"
         ]
       }$( if [[ "${HY2_OBFS_ENABLED:-0}" == "1" ]]; then cat <<JSON
 ,
@@ -1176,7 +1175,8 @@ domain: $DOMAIN
 auth: $HY2_PASSWORD
 obfs: $( [[ "${HY2_OBFS_ENABLED:-0}" == "1" ]] && echo "salamander" || echo "off" )
 obfsPassword: $( [[ "${HY2_OBFS_ENABLED:-0}" == "1" ]] && echo "$HY2_OBFS_PASSWORD" || echo "-" )
-pinSHA256: ${pin_sha256}
+tlsInsecure: true
+pinSHA256(optional): ${pin_sha256}
 alpn(compat): ${HY2_URI_ALPN_COMPAT}
 
 === Hysteria2 URI ===

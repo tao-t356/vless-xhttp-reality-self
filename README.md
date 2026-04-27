@@ -37,6 +37,10 @@
   - sing-box 客户端 JSON
   - `pinSHA256`
   - 更接近 v2rayN 的兼容 URI
+- Hysteria2 默认走“客户端兼容优先”导出：
+  - `insecure=true`
+  - 极简 URI
+  - `alpn=h3,h2,http/1.1`
 - 自动输出节点 URL
 - 在同一个“节点信息”页面同时展示：
   - VLESS URL
@@ -142,6 +146,7 @@ bash <(curl -fsSL https://raw.githubusercontent.com/tao-t356/vless-xhttp-reality
 - Hysteria2 当前使用 **password auth**
 - Hysteria2 现支持可选 `obfs: salamander`
 - Hysteria2 现额外导出 `pinSHA256` 与桌面端友好配置
+- Hysteria2 当前默认更偏向桌面客户端兼容模式
 - 当前节点信息输出偏向 SSH 终端展示
 
 ## 仓库结构
