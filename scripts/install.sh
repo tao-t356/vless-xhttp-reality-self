@@ -236,14 +236,36 @@ pick_hy2_port() {
 pick_hy2_port_range() {
   local start end
   while :; do
+    HY2_PORT="$(shuf -i 2000-65000 -n 1)"
     start="$(shuf -i 20000-59000 -n 1)"
     end="$((start + 999))"
-    if ! port_in_use_udp "$start"; then
-      HY2_PORT="$start"
+    if [[ "$HY2_PORT" -ge "$start" && "$HY2_PORT" -le "$end" ]]; then
+      continue
+    fi
+    if ! port_in_use_udp "$HY2_PORT"; then
       HY2_PORT_RANGE="${start}-${end}"
       return 0
     fi
   done
+}
+
+clear_hy2_port_hopping_rules() {
+  if [[ -z "${HY2_PORT:-}" || -z "${HY2_PORT_RANGE:-}" ]]; then
+    return 0
+  fi
+
+  iptables -t nat -D PREROUTING -p udp --dport "$HY2_PORT_RANGE" -j DNAT --to-destination ":$HY2_PORT" >/dev/null 2>&1 || true
+  ip6tables -t nat -D PREROUTING -p udp --dport "$HY2_PORT_RANGE" -j DNAT --to-destination ":$HY2_PORT" >/dev/null 2>&1 || true
+}
+
+apply_hy2_port_hopping_rules() {
+  if [[ -z "${HY2_PORT:-}" || -z "${HY2_PORT_RANGE:-}" ]]; then
+    return 1
+  fi
+
+  clear_hy2_port_hopping_rules
+  iptables -t nat -A PREROUTING -p udp --dport "$HY2_PORT_RANGE" -j DNAT --to-destination ":$HY2_PORT"
+  ip6tables -t nat -A PREROUTING -p udp --dport "$HY2_PORT_RANGE" -j DNAT --to-destination ":$HY2_PORT" >/dev/null 2>&1 || true
 }
 
 list_active_nginx_files() {
@@ -1089,7 +1111,7 @@ write_hysteria2_config() {
   mkdir -p /etc/hysteria
 
   cat > "$HYSTERIA_CFG" <<EOF
-listen: :${HY2_PORT_RANGE}
+listen: :${HY2_PORT}
 
 tls:
   cert: ${SSL_DIR}/fullchain.cer
@@ -1134,7 +1156,7 @@ build_hysteria2_share_files() {
   e_auth="$(urlenc "$HY2_PASSWORD")"
   e_label="$(urlenc "${DOMAIN}-hy2")"
   e_alpn="$(urlenc "$HY2_URI_ALPN_COMPAT")"
-  uri="hysteria2://${e_auth}@${HY2_SERVER_ADDR}:${HY2_PORT_RANGE}?sni=${HY2_TLS_SNI}&alpn=${e_alpn}&insecure=0&allowInsecure=0"
+  uri="hysteria2://${e_auth}@${HY2_SERVER_ADDR}:${HY2_PORT},${HY2_PORT_RANGE}/?sni=${HY2_TLS_SNI}&alpn=${e_alpn}&insecure=0&allowInsecure=0"
   if [[ "${HY2_OBFS_ENABLED:-0}" == "1" ]]; then
     e_obfs_pass="$(urlenc "$HY2_OBFS_PASSWORD")"
     uri="${uri}&obfs=salamander&obfs-password=${e_obfs_pass}"
@@ -1142,7 +1164,7 @@ build_hysteria2_share_files() {
   uri="${uri}#${e_label}"
 
   cat > "$HY2_CLIENT_YAML" <<EOF
-server: ${HY2_SERVER_ADDR}:${HY2_PORT_RANGE}
+server: ${HY2_SERVER_ADDR}:${HY2_PORT},${HY2_PORT_RANGE}
 auth: ${HY2_PASSWORD}
 tls:
   sni: ${HY2_TLS_SNI}
@@ -1173,7 +1195,7 @@ transport:
 EOF
 
   cat > "$HY2_CLIENT_OFFICIAL_YAML" <<EOF
-server: ${HY2_SERVER_ADDR}:${HY2_PORT_RANGE}
+server: ${HY2_SERVER_ADDR}:${HY2_PORT},${HY2_PORT_RANGE}
 auth: ${HY2_PASSWORD}
 tls:
   sni: ${HY2_TLS_SNI}
@@ -1208,6 +1230,7 @@ EOF
       "type": "hysteria2",
       "tag": "hy2-out",
       "server": "${HY2_SERVER_ADDR}",
+      "server_port": ${HY2_PORT},
       "server_ports": [
         "${HY2_PORT_RANGE}"
       ],
@@ -1297,11 +1320,16 @@ install_hysteria2_core() {
     return 1
   fi
 
+  if [[ -n "${HY2_PORT:-}" || -n "${HY2_PORT_RANGE:-}" ]]; then
+    clear_hy2_port_hopping_rules
+  fi
+
   install_hysteria2_binary
   resolve_hy2_server_addr
   pick_hy2_port_range
   generate_hy2_password
   write_hysteria2_config
+  apply_hy2_port_hopping_rules
   HY2_ENABLED="1"
   build_hysteria2_share_files
   return 0
@@ -1457,10 +1485,12 @@ uninstall_hysteria2() {
   [[ "$ans" =~ ^[Yy]$ ]] || return
 
   systemctl disable --now "$HY2_SERVICE" >/dev/null 2>&1 || true
+  clear_hy2_port_hopping_rules
   rm -rf /etc/hysteria
   rm -f "$HY2_CLIENT_YAML" "$HY2_CLIENT_OFFICIAL_YAML" "$HY2_CLIENT_SINGBOX_JSON" "$HY2_SHARE_TXT" "$HY2_SUB_RAW_TXT" "$HY2_SUB_B64_TXT" "$HY2_QR_PNG"
   HY2_ENABLED="0"
   HY2_PORT=""
+  HY2_PORT_RANGE=""
   HY2_PASSWORD=""
   save_state
   build_combined_subscription_files || true
@@ -1844,6 +1874,7 @@ uninstall_all() {
 
   stop_all_related
   systemctl disable --now "$HY2_SERVICE" >/dev/null 2>&1 || true
+  clear_hy2_port_hopping_rules
 
   rm -f "$XRAY_CFG" "$NGINX_CFG" "$NGINX_REALIP_CFG" "$CLIENT_JSON" "$SHARE_TXT" "$SUB_RAW_TXT" "$SUB_B64_TXT" "$NODE_QR_PNG" \
     "$HY2_CLIENT_YAML" "$HY2_CLIENT_OFFICIAL_YAML" "$HY2_CLIENT_SINGBOX_JSON" "$HY2_SHARE_TXT" "$HY2_SUB_RAW_TXT" "$HY2_SUB_B64_TXT" "$HY2_QR_PNG" \
