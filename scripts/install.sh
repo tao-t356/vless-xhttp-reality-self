@@ -2,7 +2,7 @@
 set -Eeuo pipefail
 
 APP_NAME="vless-xhttp-reality-self"
-APP_VERSION="0.8.8"
+APP_VERSION="0.8.9"
 
 STATE_DIR="/etc/${APP_NAME}"
 STATE_FILE="${STATE_DIR}/install.env"
@@ -1015,7 +1015,15 @@ prompt_hy2_obfs() {
 
 generate_alnum_secret() {
   local length="${1:-20}"
-  LC_ALL=C tr -dc 'A-Za-z0-9' </dev/urandom | head -c "$length"
+  python3 - "$length" <<'PY'
+import secrets
+import string
+import sys
+
+length = int(sys.argv[1])
+alphabet = string.ascii_letters + string.digits
+print(''.join(secrets.choice(alphabet) for _ in range(length)), end='')
+PY
 }
 
 generate_hy2_password() {

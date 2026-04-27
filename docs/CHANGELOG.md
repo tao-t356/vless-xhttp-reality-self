@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.8.9 - 2026-04-27
+
+- 修复 Hysteria2 生成纯字母数字密钥时的 `exit 141` 问题
+- 原因是 `pipefail` 下 `tr | head` 提前触发 `SIGPIPE`
+- 改为使用 Python 安全随机生成纯字母数字密钥
+
 ## 0.8.8 - 2026-04-27
 
 - Hysteria2 的 `auth` 与 `obfsPassword` 改为默认生成纯字母数字
