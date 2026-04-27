@@ -2,7 +2,7 @@
 set -Eeuo pipefail
 
 APP_NAME="vless-xhttp-reality-self"
-APP_VERSION="0.12.6"
+APP_VERSION="0.12.7"
 
 STATE_DIR="/etc/${APP_NAME}"
 STATE_FILE="${STATE_DIR}/install.env"
@@ -29,6 +29,7 @@ HY2_CLIENT_OFFICIAL_YAML="/root/${APP_NAME}-hy2-official-client.yaml"
 HY2_CLIENT_SINGBOX_JSON="/root/${APP_NAME}-hy2-singbox-client.json"
 HY2_SHARE_TXT="/root/${APP_NAME}-hy2-share.txt"
 HY2_SUB_RAW_TXT="/root/${APP_NAME}-hy2-subscription-raw.txt"
+HY2_SUB_NOHOP_RAW_TXT="/root/${APP_NAME}-hy2-subscription-nohop-raw.txt"
 HY2_SUB_B64_TXT="/root/${APP_NAME}-hy2-subscription-base64.txt"
 HY2_QR_PNG="/root/${APP_NAME}-hy2-node-qr.png"
 HY2_SERVICE="hysteria-server.service"
