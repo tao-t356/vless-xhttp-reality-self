@@ -38,9 +38,11 @@
   - `pinSHA256`
   - 更接近 v2rayN 的兼容 URI
 - Hysteria2 默认走“客户端兼容优先”导出：
+  - 自签证书
+  - `sni=www.bing.com`
   - `insecure=true`
   - 极简 URI
-  - `alpn=h3,h2,http/1.1`
+  - 更接近 Misaka 风格
 - Hysteria2 服务端默认补充：
   - `masquerade`
   - `quic` 窗口参数

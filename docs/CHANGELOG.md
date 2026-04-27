@@ -1,5 +1,15 @@
 # Changelog
 
+## 0.10.0 - 2026-04-27
+
+- Hysteria2 进一步按 Misaka 风格重构
+- 默认使用独立自签证书：
+  - `CN=www.bing.com`
+  - `sni=www.bing.com`
+- HY2 分享地址默认使用服务器公网 IP
+- HY2 不再依赖 VLESS 的域名证书链
+- 客户端导出进一步贴近 Misaka 结构
+
 ## 0.9.4 - 2026-04-27
 
 - Hysteria2 服务端补充：

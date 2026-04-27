@@ -2,7 +2,7 @@
 set -Eeuo pipefail
 
 APP_NAME="vless-xhttp-reality-self"
-APP_VERSION="0.9.4"
+APP_VERSION="0.10.0"
 
 STATE_DIR="/etc/${APP_NAME}"
 STATE_FILE="${STATE_DIR}/install.env"
@@ -33,6 +33,9 @@ HY2_SUB_B64_TXT="/root/${APP_NAME}-hy2-subscription-base64.txt"
 HY2_QR_PNG="/root/${APP_NAME}-hy2-node-qr.png"
 HY2_SERVICE="hysteria-server.service"
 HY2_URI_ALPN_COMPAT="h3,h2,http/1.1"
+HY2_TLS_SNI="www.bing.com"
+HY2_CERT_FILE="/etc/hysteria/cert.crt"
+HY2_KEY_FILE="/etc/hysteria/private.key"
 
 BACKUP_ROOT="/root/${APP_NAME}-backup"
 
@@ -55,6 +58,7 @@ HY2_PASSWORD=""
 HY2_OBFS_ENABLED="0"
 HY2_OBFS_PASSWORD=""
 HY2_MASQUERADE_URL="https://maimai.sega.jp"
+HY2_SERVER_ADDR=""
 AUTO_ROLLBACK_ARMED="0"
 ROLLBACK_IN_PROGRESS="0"
 
@@ -151,6 +155,7 @@ save_state() {
       printf 'HY2_OBFS_ENABLED=%q\n' "$HY2_OBFS_ENABLED"
       printf 'HY2_OBFS_PASSWORD=%q\n' "$HY2_OBFS_PASSWORD"
       printf 'HY2_MASQUERADE_URL=%q\n' "$HY2_MASQUERADE_URL"
+      printf 'HY2_SERVER_ADDR=%q\n' "$HY2_SERVER_ADDR"
     } > "$STATE_FILE"
   chmod 600 "$STATE_FILE"
 }
@@ -893,6 +898,22 @@ calc_cert_public_key_pin_sha256() {
     | openssl base64 -A 2>/dev/null
 }
 
+resolve_hy2_server_addr() {
+  local addr=""
+  addr="$(curl -4fsSL --max-time 3 https://api.ipify.org 2>/dev/null || true)"
+  [[ -z "$addr" ]] && addr="$(curl -4fsSL --max-time 3 https://ipv4.ip.sb 2>/dev/null || true)"
+  [[ -z "$addr" ]] && addr="$DOMAIN"
+  HY2_SERVER_ADDR="$addr"
+}
+
+generate_hy2_self_signed_cert() {
+  mkdir -p /etc/hysteria
+  openssl ecparam -genkey -name prime256v1 -out "$HY2_KEY_FILE"
+  openssl req -new -x509 -days 36500 -key "$HY2_KEY_FILE" -out "$HY2_CERT_FILE" -subj "/CN=${HY2_TLS_SNI}"
+  chmod 600 "$HY2_KEY_FILE" || true
+  chmod 644 "$HY2_CERT_FILE" || true
+}
+
 build_client_files() {
   local e_path e_sni e_pbk e_sid e_label uri
   e_path="$(urlenc "$XHTTP_PATH")"
@@ -1059,9 +1080,8 @@ write_hysteria2_config() {
 listen: :443
 
 tls:
-  cert: ${SSL_DIR}/fullchain.cer
-  key: ${SSL_DIR}/private.key
-  sniGuard: strict
+  cert: ${HY2_CERT_FILE}
+  key: ${HY2_KEY_FILE}
 
 auth:
   type: password
@@ -1078,8 +1098,6 @@ masquerade:
   proxy:
     url: ${HY2_MASQUERADE_URL}
     rewriteHost: true
-
-speedTest: true
 EOF
 
   if [[ "${HY2_OBFS_ENABLED:-0}" == "1" ]]; then
@@ -1097,12 +1115,11 @@ EOF
 }
 
 build_hysteria2_share_files() {
-  local e_alpn e_auth e_label e_obfs_pass uri pin_sha256
-  pin_sha256="$(calc_cert_pin_sha256)"
+  local e_auth e_label e_obfs_pass uri pin_sha256
+  pin_sha256="$(openssl x509 -in "$HY2_CERT_FILE" -noout -fingerprint -sha256 2>/dev/null | sed 's/^.*=//')"
   e_auth="$(urlenc "$HY2_PASSWORD")"
   e_label="$(urlenc "${DOMAIN}-hy2")"
-  e_alpn="$(urlenc "$HY2_URI_ALPN_COMPAT")"
-  uri="hysteria2://${e_auth}@${DOMAIN}:443/?sni=${DOMAIN}&alpn=${e_alpn}&insecure=1"
+  uri="hysteria2://${e_auth}@${HY2_SERVER_ADDR}:443/?insecure=1&sni=${HY2_TLS_SNI}"
   if [[ "${HY2_OBFS_ENABLED:-0}" == "1" ]]; then
     e_obfs_pass="$(urlenc "$HY2_OBFS_PASSWORD")"
     uri="${uri}&obfs=salamander&obfs-password=${e_obfs_pass}"
@@ -1110,10 +1127,10 @@ build_hysteria2_share_files() {
   uri="${uri}#${e_label}"
 
   cat > "$HY2_CLIENT_YAML" <<EOF
-server: ${DOMAIN}:443
+server: ${HY2_SERVER_ADDR}:443
 auth: ${HY2_PASSWORD}
 tls:
-  sni: ${DOMAIN}
+  sni: ${HY2_TLS_SNI}
   insecure: true
 quic:
   initStreamReceiveWindow: 16777216
@@ -1141,10 +1158,10 @@ transport:
 EOF
 
   cat > "$HY2_CLIENT_OFFICIAL_YAML" <<EOF
-server: ${DOMAIN}:443
+server: ${HY2_SERVER_ADDR}:443
 auth: ${HY2_PASSWORD}
 tls:
-  sni: ${DOMAIN}
+  sni: ${HY2_TLS_SNI}
   insecure: true
   # pinSHA256: ${pin_sha256}
 quic:
@@ -1175,19 +1192,17 @@ EOF
     {
       "type": "hysteria2",
       "tag": "hy2-out",
-      "server": "${DOMAIN}",
+      "server": "${HY2_SERVER_ADDR}",
       "server_port": 443,
       "password": "${HY2_PASSWORD}",
       "up_mbps": 100,
       "down_mbps": 1000,
       "tls": {
         "enabled": true,
-        "server_name": "${DOMAIN}",
+        "server_name": "${HY2_TLS_SNI}",
         "insecure": true,
         "alpn": [
-          "h3",
-          "h2",
-          "http/1.1"
+          "h3"
         ]
       }$( if [[ "${HY2_OBFS_ENABLED:-0}" == "1" ]]; then cat <<JSON
 ,
@@ -1204,13 +1219,14 @@ EOF
 
   cat > "$HY2_SHARE_TXT" <<EOF
 domain: $DOMAIN
+serverAddress: ${HY2_SERVER_ADDR}
+sni: ${HY2_TLS_SNI}
 auth: $HY2_PASSWORD
 obfs: $( [[ "${HY2_OBFS_ENABLED:-0}" == "1" ]] && echo "salamander" || echo "off" )
 obfsPassword: $( [[ "${HY2_OBFS_ENABLED:-0}" == "1" ]] && echo "$HY2_OBFS_PASSWORD" || echo "-" )
 masqueradeUrl: ${HY2_MASQUERADE_URL}
 tlsInsecure: true
 pinSHA256(optional): ${pin_sha256}
-alpn(compat): ${HY2_URI_ALPN_COMPAT}
 
 === Hysteria2 URI ===
 $uri
@@ -1253,11 +1269,6 @@ build_combined_subscription_files() {
 }
 
 install_hysteria2_core() {
-  if ! cert_matches_domain || ! cert_is_currently_valid; then
-    red "当前域名证书不可用，请先执行菜单 2 修复证书。"
-    return 1
-  fi
-
   if port_in_use_udp 443 && ! udp_port_used_by_hysteria 443; then
     red "UDP 443 已被其他服务占用，无法安装 Hysteria2。"
     show_udp_port_usage 443
@@ -1265,6 +1276,8 @@ install_hysteria2_core() {
   fi
 
   install_hysteria2_binary
+  resolve_hy2_server_addr
+  generate_hy2_self_signed_cert
   generate_hy2_password
   write_hysteria2_config
   HY2_ENABLED="1"
@@ -1281,7 +1294,7 @@ install_hysteria2() {
   fi
 
   yellow "将为当前域名 ${DOMAIN} 安装/重装 Hysteria2（UDP 443）"
-  yellow "会复用现有证书：${SSL_DIR}/fullchain.cer"
+  yellow "将按兼容优先方式生成 Hysteria2 自签证书与分享信息"
   read -r -p "确认继续？[y/N]: " ans
   [[ "$ans" =~ ^[Yy]$ ]] || return
 
@@ -1647,8 +1660,10 @@ full_install() {
   backup_existing_files
   arm_auto_rollback
   install_packages
-  install_acme
-  issue_cert
+  if [[ "$INSTALL_WANT_VLESS" == "1" ]]; then
+    install_acme
+    issue_cert
+  fi
 
   if [[ "$INSTALL_WANT_HY2" == "1" ]]; then
     prompt_hy2_obfs
