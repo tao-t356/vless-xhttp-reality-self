@@ -38,12 +38,11 @@
   - `pinSHA256`
   - 更接近 v2rayN 的兼容 URI
 - Hysteria2 默认走“客户端兼容优先”导出：
-  - 自签证书
-  - `sni=www.bing.com`
-  - `insecure=true`
+  - 有效域名证书
+  - `sni=你的域名`
+  - `insecure=false`
   - 随机高位 UDP 端口
-  - 极简 URI
-  - 更接近 Misaka 风格
+  - 适合严格证书校验
 - Hysteria2 服务端默认补充：
   - `masquerade`
   - `quic` 窗口参数

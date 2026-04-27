@@ -2,7 +2,7 @@
 set -Eeuo pipefail
 
 APP_NAME="vless-xhttp-reality-self"
-APP_VERSION="0.10.2"
+APP_VERSION="0.11.0"
 
 STATE_DIR="/etc/${APP_NAME}"
 STATE_FILE="${STATE_DIR}/install.env"
@@ -33,7 +33,7 @@ HY2_SUB_B64_TXT="/root/${APP_NAME}-hy2-subscription-base64.txt"
 HY2_QR_PNG="/root/${APP_NAME}-hy2-node-qr.png"
 HY2_SERVICE="hysteria-server.service"
 HY2_URI_ALPN_COMPAT="h3,h2,http/1.1"
-HY2_TLS_SNI="www.bing.com"
+HY2_TLS_SNI=""
 HY2_CERT_FILE="/etc/hysteria/cert.crt"
 HY2_KEY_FILE="/etc/hysteria/private.key"
 
@@ -912,19 +912,8 @@ calc_cert_public_key_pin_sha256() {
 }
 
 resolve_hy2_server_addr() {
-  local addr=""
-  addr="$(curl -4fsSL --max-time 3 https://api.ipify.org 2>/dev/null || true)"
-  [[ -z "$addr" ]] && addr="$(curl -4fsSL --max-time 3 https://ipv4.ip.sb 2>/dev/null || true)"
-  [[ -z "$addr" ]] && addr="$DOMAIN"
-  HY2_SERVER_ADDR="$addr"
-}
-
-generate_hy2_self_signed_cert() {
-  mkdir -p /etc/hysteria
-  openssl ecparam -genkey -name prime256v1 -out "$HY2_KEY_FILE"
-  openssl req -new -x509 -days 36500 -key "$HY2_KEY_FILE" -out "$HY2_CERT_FILE" -subj "/CN=${HY2_TLS_SNI}"
-  chmod 600 "$HY2_KEY_FILE" || true
-  chmod 644 "$HY2_CERT_FILE" || true
+  HY2_SERVER_ADDR="$DOMAIN"
+  HY2_TLS_SNI="$DOMAIN"
 }
 
 build_client_files() {
@@ -1093,8 +1082,9 @@ write_hysteria2_config() {
 listen: :${HY2_PORT}
 
 tls:
-  cert: ${HY2_CERT_FILE}
-  key: ${HY2_KEY_FILE}
+  cert: ${SSL_DIR}/fullchain.cer
+  key: ${SSL_DIR}/private.key
+  sniGuard: strict
 
 auth:
   type: password
@@ -1128,11 +1118,13 @@ EOF
 }
 
 build_hysteria2_share_files() {
-  local e_auth e_label e_obfs_pass uri pin_sha256
-  pin_sha256="$(openssl x509 -in "$HY2_CERT_FILE" -noout -fingerprint -sha256 2>/dev/null | sed 's/^.*=//')"
+  local e_alpn e_auth e_label e_obfs_pass uri pin_sha256 pubkey_pin_sha256
+  pin_sha256="$(calc_cert_pin_sha256)"
+  pubkey_pin_sha256="$(calc_cert_public_key_pin_sha256)"
   e_auth="$(urlenc "$HY2_PASSWORD")"
   e_label="$(urlenc "${DOMAIN}-hy2")"
-  uri="hysteria2://${e_auth}@${HY2_SERVER_ADDR}:${HY2_PORT}/?insecure=1&sni=${HY2_TLS_SNI}"
+  e_alpn="$(urlenc "$HY2_URI_ALPN_COMPAT")"
+  uri="hysteria2://${e_auth}@${HY2_SERVER_ADDR}:${HY2_PORT}?sni=${HY2_TLS_SNI}&alpn=${e_alpn}&insecure=0&allowInsecure=0"
   if [[ "${HY2_OBFS_ENABLED:-0}" == "1" ]]; then
     e_obfs_pass="$(urlenc "$HY2_OBFS_PASSWORD")"
     uri="${uri}&obfs=salamander&obfs-password=${e_obfs_pass}"
@@ -1144,7 +1136,7 @@ server: ${HY2_SERVER_ADDR}:${HY2_PORT}
 auth: ${HY2_PASSWORD}
 tls:
   sni: ${HY2_TLS_SNI}
-  insecure: true
+  insecure: false
 quic:
   initStreamReceiveWindow: 16777216
   maxStreamReceiveWindow: 16777216
@@ -1175,8 +1167,8 @@ server: ${HY2_SERVER_ADDR}:${HY2_PORT}
 auth: ${HY2_PASSWORD}
 tls:
   sni: ${HY2_TLS_SNI}
-  insecure: true
-  # pinSHA256: ${pin_sha256}
+  insecure: false
+  pinSHA256: ${pin_sha256}
 quic:
   initStreamReceiveWindow: 16777216
   maxStreamReceiveWindow: 16777216
@@ -1213,9 +1205,12 @@ EOF
       "tls": {
         "enabled": true,
         "server_name": "${HY2_TLS_SNI}",
-        "insecure": true,
+        "insecure": false,
         "alpn": [
           "h3"
+        ],
+        "certificate_public_key_sha256": [
+          "${pubkey_pin_sha256}"
         ]
       }$( if [[ "${HY2_OBFS_ENABLED:-0}" == "1" ]]; then cat <<JSON
 ,
@@ -1239,8 +1234,9 @@ auth: $HY2_PASSWORD
 obfs: $( [[ "${HY2_OBFS_ENABLED:-0}" == "1" ]] && echo "salamander" || echo "off" )
 obfsPassword: $( [[ "${HY2_OBFS_ENABLED:-0}" == "1" ]] && echo "$HY2_OBFS_PASSWORD" || echo "-" )
 masqueradeUrl: ${HY2_MASQUERADE_URL}
-tlsInsecure: true
-pinSHA256(optional): ${pin_sha256}
+tlsInsecure: false
+pinSHA256: ${pin_sha256}
+alpn(compat): ${HY2_URI_ALPN_COMPAT}
 
 === Hysteria2 URI ===
 $uri
@@ -1283,10 +1279,14 @@ build_combined_subscription_files() {
 }
 
 install_hysteria2_core() {
+  if ! cert_matches_domain || ! cert_is_currently_valid; then
+    red "当前域名证书不可用，请先执行菜单 2 修复证书。"
+    return 1
+  fi
+
   install_hysteria2_binary
   resolve_hy2_server_addr
   pick_hy2_port
-  generate_hy2_self_signed_cert
   generate_hy2_password
   write_hysteria2_config
   HY2_ENABLED="1"
@@ -1662,7 +1662,7 @@ full_install() {
 
   if [[ "$INSTALL_WANT_HY2" == "1" ]]; then
     yellow "将安装 / 重装 Hysteria2（随机高位 UDP 端口）"
-    yellow "将按 Misaka 风格使用独立自签证书与 IP 分享"
+    yellow "将按严格证书模式使用域名证书与高位 UDP 端口"
   fi
 
   read -r -p "确认继续？[y/N]: " ans
@@ -1671,7 +1671,7 @@ full_install() {
   backup_existing_files
   arm_auto_rollback
   install_packages
-  if [[ "$INSTALL_WANT_VLESS" == "1" ]]; then
+  if [[ "$INSTALL_WANT_VLESS" == "1" || "$INSTALL_WANT_HY2" == "1" ]]; then
     install_acme
     issue_cert
   fi
