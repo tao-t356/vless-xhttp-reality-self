@@ -2,7 +2,7 @@
 set -Eeuo pipefail
 
 APP_NAME="vless-xhttp-reality-self"
-APP_VERSION="0.9.1"
+APP_VERSION="0.9.2"
 
 STATE_DIR="/etc/${APP_NAME}"
 STATE_FILE="${STATE_DIR}/install.env"
@@ -1020,10 +1020,11 @@ install_hysteria2_binary() {
 
 prompt_hy2_obfs() {
   local ans
-  HY2_OBFS_ENABLED="1"
-  read -r -p "Hysteria2 是否启用 obfs(salamander)？[Y/n]: " ans
-  if [[ "$ans" =~ ^[Nn]$ ]]; then
-    HY2_OBFS_ENABLED="0"
+  HY2_OBFS_ENABLED="0"
+  yellow "桌面客户端兼容优先时，建议关闭 obfs。"
+  read -r -p "Hysteria2 是否启用 obfs(salamander)？[y/N]: " ans
+  if [[ "$ans" =~ ^[Yy]$ ]]; then
+    HY2_OBFS_ENABLED="1"
   fi
 }
 
