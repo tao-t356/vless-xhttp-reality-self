@@ -1,5 +1,16 @@
 # Changelog
 
+## 0.9.4 - 2026-04-27
+
+- Hysteria2 服务端补充：
+  - `masquerade.proxy.url`
+  - `quic` 窗口参数
+- Hysteria2 客户端 YAML 补充：
+  - `quic`
+  - `fastOpen`
+  - `transport.udp.hopInterval`
+- 进一步向 Misaka 风格靠拢
+
 ## 0.9.3 - 2026-04-27
 
 - Hysteria2 默认改为客户端兼容优先导出

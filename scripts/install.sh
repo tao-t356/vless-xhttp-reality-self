@@ -2,7 +2,7 @@
 set -Eeuo pipefail
 
 APP_NAME="vless-xhttp-reality-self"
-APP_VERSION="0.9.3"
+APP_VERSION="0.9.4"
 
 STATE_DIR="/etc/${APP_NAME}"
 STATE_FILE="${STATE_DIR}/install.env"
@@ -54,6 +54,7 @@ HY2_ENABLED="0"
 HY2_PASSWORD=""
 HY2_OBFS_ENABLED="0"
 HY2_OBFS_PASSWORD=""
+HY2_MASQUERADE_URL="https://maimai.sega.jp"
 AUTO_ROLLBACK_ARMED="0"
 ROLLBACK_IN_PROGRESS="0"
 
@@ -149,6 +150,7 @@ save_state() {
       printf 'HY2_PASSWORD=%q\n' "$HY2_PASSWORD"
       printf 'HY2_OBFS_ENABLED=%q\n' "$HY2_OBFS_ENABLED"
       printf 'HY2_OBFS_PASSWORD=%q\n' "$HY2_OBFS_PASSWORD"
+      printf 'HY2_MASQUERADE_URL=%q\n' "$HY2_MASQUERADE_URL"
     } > "$STATE_FILE"
   chmod 600 "$STATE_FILE"
 }
@@ -1065,6 +1067,18 @@ auth:
   type: password
   password: ${HY2_PASSWORD}
 
+quic:
+  initStreamReceiveWindow: 16777216
+  maxStreamReceiveWindow: 16777216
+  initConnReceiveWindow: 33554432
+  maxConnReceiveWindow: 33554432
+
+masquerade:
+  type: proxy
+  proxy:
+    url: ${HY2_MASQUERADE_URL}
+    rewriteHost: true
+
 speedTest: true
 EOF
 
@@ -1101,6 +1115,12 @@ auth: ${HY2_PASSWORD}
 tls:
   sni: ${DOMAIN}
   insecure: true
+quic:
+  initStreamReceiveWindow: 16777216
+  maxStreamReceiveWindow: 16777216
+  initConnReceiveWindow: 33554432
+  maxConnReceiveWindow: 33554432
+fastOpen: true
 EOF
 
   if [[ "${HY2_OBFS_ENABLED:-0}" == "1" ]]; then
@@ -1115,6 +1135,9 @@ EOF
   cat >> "$HY2_CLIENT_YAML" <<EOF
 socks5:
   listen: 127.0.0.1:1080
+transport:
+  udp:
+    hopInterval: 30s
 EOF
 
   cat > "$HY2_CLIENT_OFFICIAL_YAML" <<EOF
@@ -1124,8 +1147,17 @@ tls:
   sni: ${DOMAIN}
   insecure: true
   # pinSHA256: ${pin_sha256}
+quic:
+  initStreamReceiveWindow: 16777216
+  maxStreamReceiveWindow: 16777216
+  initConnReceiveWindow: 33554432
+  maxConnReceiveWindow: 33554432
+fastOpen: true
 socks5:
   listen: 127.0.0.1:1080
+transport:
+  udp:
+    hopInterval: 30s
 EOF
 
   if [[ "${HY2_OBFS_ENABLED:-0}" == "1" ]]; then
@@ -1175,6 +1207,7 @@ domain: $DOMAIN
 auth: $HY2_PASSWORD
 obfs: $( [[ "${HY2_OBFS_ENABLED:-0}" == "1" ]] && echo "salamander" || echo "off" )
 obfsPassword: $( [[ "${HY2_OBFS_ENABLED:-0}" == "1" ]] && echo "$HY2_OBFS_PASSWORD" || echo "-" )
+masqueradeUrl: ${HY2_MASQUERADE_URL}
 tlsInsecure: true
 pinSHA256(optional): ${pin_sha256}
 alpn(compat): ${HY2_URI_ALPN_COMPAT}

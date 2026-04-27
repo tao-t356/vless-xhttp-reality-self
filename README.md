@@ -41,6 +41,12 @@
   - `insecure=true`
   - 极简 URI
   - `alpn=h3,h2,http/1.1`
+- Hysteria2 服务端默认补充：
+  - `masquerade`
+  - `quic` 窗口参数
+- Hysteria2 客户端导出默认补充：
+  - `fastOpen`
+  - `transport.udp.hopInterval`
 - 自动输出节点 URL
 - 在同一个“节点信息”页面同时展示：
   - VLESS URL
