@@ -2,7 +2,7 @@
 set -Eeuo pipefail
 
 APP_NAME="vless-xhttp-reality-self"
-APP_VERSION="0.10.0"
+APP_VERSION="0.10.1"
 
 STATE_DIR="/etc/${APP_NAME}"
 STATE_FILE="${STATE_DIR}/install.env"
@@ -1651,7 +1651,7 @@ full_install() {
 
   if [[ "$INSTALL_WANT_HY2" == "1" ]]; then
     yellow "将安装 / 重装 Hysteria2（UDP 443）"
-    yellow "会复用当前域名证书；未选中的协议不会自动卸载"
+    yellow "将按 Misaka 风格使用独立自签证书与 IP 分享"
   fi
 
   read -r -p "确认继续？[y/N]: " ans
