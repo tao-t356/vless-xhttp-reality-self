@@ -2,7 +2,7 @@
 set -Eeuo pipefail
 
 APP_NAME="vless-xhttp-reality-self"
-APP_VERSION="0.12.8"
+APP_VERSION="0.12.9"
 
 STATE_DIR="/etc/${APP_NAME}"
 STATE_FILE="${STATE_DIR}/install.env"
@@ -1351,9 +1351,6 @@ install_hysteria2() {
 
   yellow "将为当前域名 ${DOMAIN} 安装/重装 Hysteria2（随机高位 UDP 端口）"
   yellow "将按兼容优先方式生成 Hysteria2 自签证书与分享信息"
-  read -r -p "确认继续？[y/N]: " ans
-  [[ "$ans" =~ ^[Yy]$ ]] || return
-
   backup_existing_files
   arm_auto_rollback
   install_packages
@@ -1460,9 +1457,6 @@ reset_hysteria2_password() {
   if [[ "${HY2_OBFS_ENABLED:-0}" == "1" ]]; then
     yellow "当前已启用 obfs(salamander)，本次也会同步重置 obfs 密码。"
   fi
-  read -r -p "确认继续？[y/N]: " ans
-  [[ "$ans" =~ ^[Yy]$ ]] || return
-
   backup_existing_files
   arm_auto_rollback
   generate_hy2_password
@@ -1734,9 +1728,6 @@ full_install() {
     yellow "将按严格证书模式使用域名证书与高位 UDP 端口"
   fi
 
-  read -r -p "确认继续？[y/N]: " ans
-  [[ "$ans" =~ ^[Yy]$ ]] || return
-
   backup_existing_files
   arm_auto_rollback
   install_packages
@@ -1801,9 +1792,6 @@ reset_node_identity() {
   echo "  - REALITY key pair"
   echo
   yellow "不会重新签发证书，也不会改动现有 Nginx 迁移模式。"
-  read -r -p "确认继续？[y/N]: " ans
-  [[ "$ans" =~ ^[Yy]$ ]] || return
-
   backup_existing_files
   arm_auto_rollback
   generate_keys_and_ids
