@@ -2,7 +2,7 @@
 set -Eeuo pipefail
 
 APP_NAME="vless-xhttp-reality-self"
-APP_VERSION="0.12.9"
+APP_VERSION="0.13.0"
 
 STATE_DIR="/etc/${APP_NAME}"
 STATE_FILE="${STATE_DIR}/install.env"
@@ -550,7 +550,7 @@ check_ports_before_install() {
 install_packages() {
   export DEBIAN_FRONTEND=noninteractive
   apt-get update
-  apt-get install -y curl socat openssl nginx jq ca-certificates python3 qrencode iptables nftables
+  apt-get install -y curl socat openssl nginx jq ca-certificates python3 qrencode iptables nftables cron
 }
 
 install_xray() {
@@ -561,7 +561,11 @@ install_xray() {
 
 install_acme() {
   if [[ ! -x "$ACME_SH" ]]; then
-    curl -fsSL https://get.acme.sh | sh -s email="$EMAIL"
+    curl -fsSL https://get.acme.sh | sh -s email="$EMAIL" --force
+  fi
+  if [[ ! -x "$ACME_SH" ]]; then
+    red "acme.sh 安装失败：未找到 ${ACME_SH}"
+    exit 1
   fi
 }
 
