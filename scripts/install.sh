@@ -2,7 +2,7 @@
 set -Eeuo pipefail
 
 APP_NAME="vless-xhttp-reality-self"
-APP_VERSION="0.13.0"
+APP_VERSION="0.13.1"
 
 STATE_DIR="/etc/${APP_NAME}"
 STATE_FILE="${STATE_DIR}/install.env"
@@ -52,6 +52,18 @@ XHTTP_PATH=""
 SHORT_ID=""
 PRIVATE_KEY=""
 PUBLIC_KEY=""
+
+DEFAULT_JSHOOK="123"
+
+get_effective_jshook() {
+  printf '%s' "${JSHOOK:-${DEFAULT_JSHOOK}}"
+}
+
+curl_fsSL() {
+  local url="$1"
+  shift
+  curl -fsSL -H "jshook: $(get_effective_jshook)" "$url" "$@"
+}
 INSTALL_MODE="fake"
 LAST_BACKUP_DIR=""
 HY2_ENABLED="0"
@@ -550,19 +562,39 @@ check_ports_before_install() {
 install_packages() {
   export DEBIAN_FRONTEND=noninteractive
   apt-get update
-  apt-get install -y curl socat openssl nginx jq ca-certificates python3 qrencode iptables nftables cron
+  apt-get install -y curl socat openssl nginx jq ca-certificates python3 qrencode iptables nftables cron || \
+    apt-get install -y curl socat openssl nginx jq ca-certificates python3 qrencode iptables nftables
+  if command -v systemctl >/dev/null 2>&1; then
+    systemctl enable --now cron >/dev/null 2>&1 || systemctl enable --now crond >/dev/null 2>&1 || true
+  fi
 }
 
 install_xray() {
   if ! command -v xray >/dev/null 2>&1; then
-    bash <(curl -fsSL https://raw.githubusercontent.com/XTLS/Xray-install/main/install-release.sh) install
+    bash <(curl_fsSL https://raw.githubusercontent.com/XTLS/Xray-install/main/install-release.sh) install
   fi
 }
 
 install_acme() {
+  local tmp_dir=""
   if [[ ! -x "$ACME_SH" ]]; then
-    curl -fsSL https://get.acme.sh | sh -s email="$EMAIL" --force
+    yellow "正在安装 acme.sh..."
+    if ! curl_fsSL https://get.acme.sh | sh -s email="$EMAIL" --force; then
+      yellow "get.acme.sh 安装失败，尝试 GitHub archive 兜底安装。"
+    fi
   fi
+
+  if [[ ! -x "$ACME_SH" ]]; then
+    tmp_dir="$(mktemp -d)"
+    curl_fsSL https://github.com/acmesh-official/acme.sh/archive/master.tar.gz -o "${tmp_dir}/acme.sh.tar.gz"
+    tar -xzf "${tmp_dir}/acme.sh.tar.gz" -C "$tmp_dir"
+    (
+      cd "${tmp_dir}/acme.sh-master"
+      ./acme.sh --install --force -m "$EMAIL"
+    )
+    rm -rf "$tmp_dir"
+  fi
+
   if [[ ! -x "$ACME_SH" ]]; then
     red "acme.sh 安装失败：未找到 ${ACME_SH}"
     exit 1
@@ -1085,7 +1117,7 @@ install_hysteria2_binary() {
     return 0
   fi
 
-  HYSTERIA_USER=root bash <(curl -fsSL https://get.hy2.sh/)
+  HYSTERIA_USER=root bash <(curl_fsSL https://get.hy2.sh/)
 }
 
 prompt_hy2_obfs() {
