@@ -9,6 +9,9 @@
 - XHTTP
 - REALITY
 - Hysteria2
+- AnyTLS（mihomo / Clash 系）
+- Argo / Cloudflare Quick Tunnel
+- 智能订阅
 - 偷自己域名（steal oneself）
 - 本地伪装站
 
@@ -18,20 +21,33 @@
 ## 项目特点
 
 - 菜单式交互，适合直接上手
-- 自动安装 Xray / Nginx / acme.sh
+- 自动安装 Xray / Nginx / acme.sh / mihomo / cloudflared
 - 自动申请并安装 Let's Encrypt 证书
 - 自动部署本机伪装站
 - 安装前自动备份旧配置
 - 自动检测并迁移现有 **Nginx 443 网站** 到 `127.0.0.1:8443`
 - `443` 使用 REALITY
 - 内部通过 `fallback -> @xhttp`
-- 支持额外启用 **Hysteria2 / UDP 443**
+- 支持额外启用 **Hysteria2 / 随机高位 UDP 端口**
 - Hysteria2 复用同一域名和证书
 - Hysteria2 支持可选 **obfs(salamander)**
+- 支持额外启用 **AnyTLS / mihomo / 随机高位 TCP 端口**
+- AnyTLS 复用同一域名和证书
+- AnyTLS 导出 mihomo / Clash YAML，也导出 `anytls://` URI
+- 支持额外启用 **Argo / Cloudflare Quick Tunnel / VLESS-WS**
+- Argo 不需要 Cloudflare 账号，使用 `trycloudflare.com` 临时域名
+- 自动生成智能订阅 HTTPS 服务：
+  - 主链接按客户端 `User-Agent` 尽量自动返回合适格式
+  - 支持 Clash / mihomo / Stash YAML
+  - 支持 v2rayN / V2Ray Base64
+  - 支持 Raw URI 与浏览器 HTML 页面
+  - 支持 `target=clash|v2rayn|raw|base64|html` 强制指定格式
 - 安装时可选择：
   - 仅安装 VLESS
   - 仅安装 Hysteria2
-  - 同时安装 VLESS + Hysteria2
+  - 仅安装 AnyTLS
+  - 仅安装 Argo
+  - 任意组合安装 VLESS / Hysteria2 / AnyTLS / Argo
 - Hysteria2 额外导出：
   - 官方客户端 YAML
   - sing-box 客户端 JSON
@@ -50,17 +66,31 @@
 - Hysteria2 客户端导出默认补充：
   - `fastOpen`
   - `transport.udp.hopInterval`
+- AnyTLS 默认走“Clash 系兼容优先”导出：
+  - mihomo 独立 systemd 服务
+  - 随机高位 TCP 端口，避免占用 `443`
+  - 使用有效域名证书
+  - `sni=你的域名`
+  - 导出完整 mihomo / Clash YAML 与 `anytls://` URI
+- Argo 默认走“临时隧道优先”导出：
+  - cloudflared 独立 systemd 服务
+  - 本地 Xray 增加 VLESS-WS 入站
+  - Cloudflare Quick Tunnel 转发到本机高位端口
+  - 导出 VLESS-WS-TLS URI
 - 自动输出节点 URL
 - 在同一个“节点信息”页面同时展示：
   - VLESS URL
   - Hysteria2 URL
+  - AnyTLS URL / mihomo YAML 路径
+  - Argo URL
+  - 智能订阅链接
   - 对应二维码
 - 自动生成节点二维码 PNG，并支持终端显示二维码
 - 同域名重装优先复用现有证书，避免重复申请触发限流
 - 提供重启服务与查看日志菜单
 - 维护操作失败时自动回滚到最近备份
 - 提供最近一次备份恢复菜单
-- 支持一键重置 `UUID / path / shortId / REALITY key`
+- 支持一键重置 `UUID / path / shortId / REALITY key`、HY2 密码、AnyTLS 密码
 
 ## 架构说明
 
@@ -71,8 +101,15 @@ flowchart TD
   C --> D["XHTTP inbound"]
   B --> E["target -> 127.0.0.1:8443"]
   E --> F["Nginx fake site"]
-  G["Hysteria2 Client"] --> H["UDP 443 / Hysteria2"]
+  G["Hysteria2 Client"] --> H["High UDP / Hysteria2"]
+  I["mihomo / Clash Client"] --> J["High TCP / AnyTLS"]
+  K["Cloudflare Edge"] --> L["cloudflared Quick Tunnel"]
+  L --> M["127.0.0.1 High TCP / VLESS-WS"]
+  N["Clash / v2rayN / Shadowrocket"] --> O["High HTTPS / Smart Subscription"]
 ```
+
+> AnyTLS 当前不和 REALITY 组合；脚本按 mihomo 支持方式使用证书 TLS，并单独监听随机高位 TCP 端口。
+> Argo 使用 Cloudflare Quick Tunnel，`trycloudflare.com` 域名是临时域名，服务重启后可能变化。
 
 ## 功能菜单
 
@@ -88,6 +125,33 @@ flowchart TD
 9) 卸载
 0) 退出
 ```
+
+## 智能订阅
+
+安装完成后，菜单 `3) 查看节点信息 / URL / 二维码` 会输出类似：
+
+```text
+https://你的域名:随机高位端口/sub-随机路径
+```
+
+主链接会按客户端 `User-Agent` 尽量自动识别格式：
+
+- Clash / mihomo / Stash：返回 YAML
+- v2rayN / V2Ray 系：返回 Base64
+- 浏览器：返回 HTML 页面
+- 未识别客户端：默认返回 Base64
+
+也可以手动指定格式：
+
+```text
+https://你的域名:端口/路径?target=clash
+https://你的域名:端口/路径?target=v2rayn
+https://你的域名:端口/路径?target=raw
+https://你的域名:端口/路径?target=base64
+https://你的域名:端口/路径?target=html
+```
+
+订阅服务使用独立 HTTPS 高位端口。服务器防火墙和云厂商安全组需要放行菜单里显示的 `sub_port`。
 
 ## 快速开始
 
@@ -136,8 +200,29 @@ bash <(curl -fsSL https://raw.githubusercontent.com/tao-t356/vless-xhttp-reality
 /root/vless-xhttp-reality-self-hy2-singbox-client.json
 /root/vless-xhttp-reality-self-hy2-share.txt
 /root/vless-xhttp-reality-self-hy2-subscription-raw.txt
+/root/vless-xhttp-reality-self-hy2-subscription-nohop-raw.txt
 /root/vless-xhttp-reality-self-hy2-subscription-base64.txt
 /root/vless-xhttp-reality-self-hy2-node-qr.png
+/usr/local/bin/mihomo
+/etc/mihomo-anytls/config.yaml
+/etc/systemd/system/mihomo-anytls.service
+/root/vless-xhttp-reality-self-anytls-mihomo-client.yaml
+/root/vless-xhttp-reality-self-anytls-share.txt
+/root/vless-xhttp-reality-self-anytls-subscription-raw.txt
+/root/vless-xhttp-reality-self-anytls-subscription-base64.txt
+/root/vless-xhttp-reality-self-anytls-node-qr.png
+/etc/vless-xhttp-reality-self/subscription/raw.txt
+/etc/vless-xhttp-reality-self/subscription/base64.txt
+/etc/vless-xhttp-reality-self/subscription/clash.yaml
+/etc/vless-xhttp-reality-self/subscription/index.html
+/usr/local/bin/vless-xhttp-reality-self-subscription-server.py
+/etc/systemd/system/vless-xhttp-reality-self-subscription.service
+/usr/local/bin/cloudflared
+/etc/systemd/system/vless-xhttp-reality-self-argo.service
+/root/vless-xhttp-reality-self-argo-share.txt
+/root/vless-xhttp-reality-self-argo-subscription-raw.txt
+/root/vless-xhttp-reality-self-argo-subscription-base64.txt
+/root/vless-xhttp-reality-self-argo-node-qr.png
 ```
 
 ## 已知限制
@@ -150,12 +235,18 @@ bash <(curl -fsSL https://raw.githubusercontent.com/tao-t356/vless-xhttp-reality
   - `/etc/nginx/conf.d/vless-xhttp-reality-self.conf`
 - 但脚本会先把检测到的旧配置备份到 `/root/vless-xhttp-reality-self-backup/`
 - 自动回滚依赖最近一次成功生成的备份
-- 当前仓库只提供 **Xray 客户端示例**
+- `examples/` 目录仍只提供 **Xray 客户端示例**；安装脚本会动态导出 HY2 / AnyTLS / Argo 分享文件
 - `sing-box` 对 XHTTP 的完整兼容性建议单独验证后再补充
 - Hysteria2 当前使用 **password auth**
 - Hysteria2 现支持可选 `obfs: salamander`
 - Hysteria2 现额外导出 `pinSHA256` 与桌面端友好配置
 - Hysteria2 当前默认更偏向桌面客户端兼容模式
+- AnyTLS 当前使用 mihomo 作为服务端内核
+- AnyTLS 已导出 `anytls://` URI，但不同客户端对 AnyTLS URI 的支持程度不同；Clash / mihomo YAML 仍是优先推荐方式
+- mihomo 当前不支持 AnyTLS + REALITY 组合
+- 智能订阅的自动识别基于客户端 `User-Agent`；识别不准时请使用 `?target=...` 强制指定
+- 智能订阅服务监听随机高位 HTTPS 端口，需要手动放行服务器防火墙和云安全组
+- Argo 使用 Cloudflare Quick Tunnel，`trycloudflare.com` 域名不是稳定域名；如需固定域名，后续应改为 Cloudflare Named Tunnel / token 模式
 - 当前节点信息输出偏向 SSH 终端展示
 
 ## 仓库结构
@@ -184,7 +275,7 @@ bash <(curl -fsSL https://raw.githubusercontent.com/tao-t356/vless-xhttp-reality
 1. 多域名 / 多用户支持
 2. 补充 GitHub Release 与版本号流程
 3. 更多环境兼容性测试
-4. 更完整的订阅分发方式
+4. 订阅页面与更多客户端兼容性测试
 5. 更细粒度自动回滚
 
 更多计划见：[docs/ROADMAP.md](./docs/ROADMAP.md)
@@ -196,6 +287,11 @@ bash <(curl -fsSL https://raw.githubusercontent.com/tao-t356/vless-xhttp-reality
 - [steal_oneself 示例](https://github.com/chika0801/Xray-examples/tree/main/VLESS-XHTTP-REALITY/steal_oneself)
 - [Hysteria 2 Full Server Config](https://v2.hysteria.network/docs/advanced/Full-Server-Config/)
 - [Hysteria 2 URI Scheme](https://v2.hysteria.network/docs/developers/URI-Scheme/)
+- [mihomo AnyTLS inbound](https://wiki.metacubex.one/ru/config/inbound/listeners/anytls/)
+- [mihomo AnyTLS proxy](https://github.com/MetaCubeX/Meta-Docs/blob/main/docs/config/proxies/anytls.ru.md)
+- [AnyTLS reference implementation](https://github.com/anytls/anytls-go)
+- [Cloudflare Quick Tunnels](https://developers.cloudflare.com/cloudflare-one/connections/connect-networks/do-more-with-tunnels/trycloudflare/)
+- [cloudflared GitHub](https://github.com/cloudflare/cloudflared)
 
 ## License
 

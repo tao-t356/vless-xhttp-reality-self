@@ -2,7 +2,7 @@
 set -Eeuo pipefail
 
 APP_NAME="vless-xhttp-reality-self"
-APP_VERSION="0.13.1"
+APP_VERSION="0.16.0"
 
 STATE_DIR="/etc/${APP_NAME}"
 STATE_FILE="${STATE_DIR}/install.env"
@@ -37,6 +37,33 @@ HY2_URI_ALPN_COMPAT="h3,h2,http/1.1"
 HY2_TLS_SNI=""
 HY2_CERT_FILE="/etc/hysteria/cert.crt"
 HY2_KEY_FILE="/etc/hysteria/private.key"
+
+MIHOMO_BIN="/usr/local/bin/mihomo"
+MIHOMO_ANYTLS_DIR="/etc/mihomo-anytls"
+MIHOMO_ANYTLS_CFG="${MIHOMO_ANYTLS_DIR}/config.yaml"
+MIHOMO_ANYTLS_SERVICE="mihomo-anytls.service"
+MIHOMO_GITHUB_API="https://api.github.com/repos/MetaCubeX/mihomo/releases/latest"
+ANYTLS_CLIENT_YAML="/root/${APP_NAME}-anytls-mihomo-client.yaml"
+ANYTLS_SHARE_TXT="/root/${APP_NAME}-anytls-share.txt"
+ANYTLS_SUB_RAW_TXT="/root/${APP_NAME}-anytls-subscription-raw.txt"
+ANYTLS_SUB_B64_TXT="/root/${APP_NAME}-anytls-subscription-base64.txt"
+ANYTLS_QR_PNG="/root/${APP_NAME}-anytls-node-qr.png"
+
+SUBSCRIPTION_DIR="${STATE_DIR}/subscription"
+SUB_URI_RAW_TXT="${SUBSCRIPTION_DIR}/raw.txt"
+SUB_URI_B64_TXT="${SUBSCRIPTION_DIR}/base64.txt"
+SUB_CLASH_YAML="${SUBSCRIPTION_DIR}/clash.yaml"
+SUB_INDEX_HTML="${SUBSCRIPTION_DIR}/index.html"
+SUB_SERVER_SCRIPT="/usr/local/bin/${APP_NAME}-subscription-server.py"
+SUB_SERVICE="${APP_NAME}-subscription.service"
+
+CLOUDFLARED_BIN="/usr/local/bin/cloudflared"
+CLOUDFLARED_GITHUB_API="https://api.github.com/repos/cloudflare/cloudflared/releases/latest"
+ARGO_SERVICE="${APP_NAME}-argo.service"
+ARGO_SHARE_TXT="/root/${APP_NAME}-argo-share.txt"
+ARGO_SUB_RAW_TXT="/root/${APP_NAME}-argo-subscription-raw.txt"
+ARGO_SUB_B64_TXT="/root/${APP_NAME}-argo-subscription-base64.txt"
+ARGO_QR_PNG="/root/${APP_NAME}-argo-node-qr.png"
 
 BACKUP_ROOT="/root/${APP_NAME}-backup"
 
@@ -73,6 +100,20 @@ HY2_OBFS_ENABLED="0"
 HY2_OBFS_PASSWORD=""
 HY2_MASQUERADE_URL="https://maimai.sega.jp"
 HY2_SERVER_ADDR=""
+HY2_PORT_RANGE=""
+ANYTLS_ENABLED="0"
+ANYTLS_PORT=""
+ANYTLS_PASSWORD=""
+ANYTLS_SERVER_ADDR=""
+ANYTLS_TLS_SNI=""
+SUB_ENABLED="0"
+SUB_PORT=""
+SUB_PATH=""
+ARGO_ENABLED="0"
+ARGO_LOCAL_PORT=""
+ARGO_UUID=""
+ARGO_WS_PATH=""
+ARGO_DOMAIN=""
 AUTO_ROLLBACK_ARMED="0"
 ROLLBACK_IN_PROGRESS="0"
 
@@ -151,6 +192,18 @@ has_hy2_install() {
   [[ "${HY2_ENABLED:-0}" == "1" && -n "${HY2_PASSWORD:-}" && -f "$HYSTERIA_CFG" ]]
 }
 
+has_anytls_install() {
+  [[ "${ANYTLS_ENABLED:-0}" == "1" && -n "${ANYTLS_PASSWORD:-}" && -f "$MIHOMO_ANYTLS_CFG" ]]
+}
+
+has_subscription_service() {
+  [[ "${SUB_ENABLED:-0}" == "1" && -n "${SUB_PORT:-}" && -n "${SUB_PATH:-}" ]]
+}
+
+has_argo_install() {
+  [[ "${ARGO_ENABLED:-0}" == "1" && -n "${ARGO_UUID:-}" && -n "${ARGO_WS_PATH:-}" && -n "${ARGO_LOCAL_PORT:-}" ]]
+}
+
 save_state() {
   mkdir -p "$STATE_DIR"
   {
@@ -171,6 +224,20 @@ save_state() {
       printf 'HY2_OBFS_PASSWORD=%q\n' "$HY2_OBFS_PASSWORD"
       printf 'HY2_MASQUERADE_URL=%q\n' "$HY2_MASQUERADE_URL"
       printf 'HY2_SERVER_ADDR=%q\n' "$HY2_SERVER_ADDR"
+      printf 'HY2_PORT_RANGE=%q\n' "$HY2_PORT_RANGE"
+      printf 'ANYTLS_ENABLED=%q\n' "$ANYTLS_ENABLED"
+      printf 'ANYTLS_PORT=%q\n' "$ANYTLS_PORT"
+      printf 'ANYTLS_PASSWORD=%q\n' "$ANYTLS_PASSWORD"
+      printf 'ANYTLS_SERVER_ADDR=%q\n' "$ANYTLS_SERVER_ADDR"
+      printf 'ANYTLS_TLS_SNI=%q\n' "$ANYTLS_TLS_SNI"
+      printf 'SUB_ENABLED=%q\n' "$SUB_ENABLED"
+      printf 'SUB_PORT=%q\n' "$SUB_PORT"
+      printf 'SUB_PATH=%q\n' "$SUB_PATH"
+      printf 'ARGO_ENABLED=%q\n' "$ARGO_ENABLED"
+      printf 'ARGO_LOCAL_PORT=%q\n' "$ARGO_LOCAL_PORT"
+      printf 'ARGO_UUID=%q\n' "$ARGO_UUID"
+      printf 'ARGO_WS_PATH=%q\n' "$ARGO_WS_PATH"
+      printf 'ARGO_DOMAIN=%q\n' "$ARGO_DOMAIN"
     } > "$STATE_FILE"
   chmod 600 "$STATE_FILE"
 }
@@ -195,6 +262,9 @@ stop_common_services() {
 stop_all_related() {
   systemctl stop xray 2>/dev/null || true
   systemctl stop "$HY2_SERVICE" 2>/dev/null || true
+  systemctl stop "$MIHOMO_ANYTLS_SERVICE" 2>/dev/null || true
+  systemctl stop "$SUB_SERVICE" 2>/dev/null || true
+  systemctl stop "$ARGO_SERVICE" 2>/dev/null || true
   stop_common_services
 }
 
@@ -239,6 +309,39 @@ pick_hy2_port() {
     candidate="$(shuf -i 2000-65535 -n 1)"
     if ! port_in_use_udp "$candidate"; then
       HY2_PORT="$candidate"
+      return 0
+    fi
+  done
+}
+
+pick_anytls_port() {
+  local candidate
+  while :; do
+    candidate="$(shuf -i 2000-65000 -n 1)"
+    if ! port_in_use "$candidate"; then
+      ANYTLS_PORT="$candidate"
+      return 0
+    fi
+  done
+}
+
+pick_subscription_port() {
+  local candidate
+  while :; do
+    candidate="$(shuf -i 2000-65000 -n 1)"
+    if ! port_in_use "$candidate"; then
+      SUB_PORT="$candidate"
+      return 0
+    fi
+  done
+}
+
+pick_argo_local_port() {
+  local candidate
+  while :; do
+    candidate="$(shuf -i 2000-65000 -n 1)"
+    if ! port_in_use "$candidate"; then
+      ARGO_LOCAL_PORT="$candidate"
       return 0
     fi
   done
@@ -409,10 +512,45 @@ backup_existing_files() {
     copied=1
   fi
 
-  for hy2_file in "$HY2_CLIENT_YAML" "$HY2_CLIENT_OFFICIAL_YAML" "$HY2_CLIENT_SINGBOX_JSON" "$HY2_SHARE_TXT" "$HY2_SUB_RAW_TXT" "$HY2_SUB_B64_TXT" "$HY2_QR_PNG" "$COMBO_SUB_RAW_TXT" "$COMBO_SUB_B64_TXT"; do
-    if [[ -f "$hy2_file" ]]; then
-      mkdir -p "$LAST_BACKUP_DIR$(dirname "$hy2_file")"
-      cp -a "$hy2_file" "$LAST_BACKUP_DIR$hy2_file"
+  if [[ -d "$MIHOMO_ANYTLS_DIR" ]]; then
+    mkdir -p "$LAST_BACKUP_DIR$(dirname "$MIHOMO_ANYTLS_DIR")"
+    cp -a "$MIHOMO_ANYTLS_DIR" "$LAST_BACKUP_DIR$MIHOMO_ANYTLS_DIR"
+    copied=1
+  fi
+
+  if [[ -f "/etc/systemd/system/${MIHOMO_ANYTLS_SERVICE}" ]]; then
+    mkdir -p "$LAST_BACKUP_DIR/etc/systemd/system"
+    cp -a "/etc/systemd/system/${MIHOMO_ANYTLS_SERVICE}" "$LAST_BACKUP_DIR/etc/systemd/system/"
+    copied=1
+  fi
+
+  if [[ -d "$SUBSCRIPTION_DIR" ]]; then
+    mkdir -p "$LAST_BACKUP_DIR$(dirname "$SUBSCRIPTION_DIR")"
+    cp -a "$SUBSCRIPTION_DIR" "$LAST_BACKUP_DIR$SUBSCRIPTION_DIR"
+    copied=1
+  fi
+
+  if [[ -f "$SUB_SERVER_SCRIPT" ]]; then
+    mkdir -p "$LAST_BACKUP_DIR$(dirname "$SUB_SERVER_SCRIPT")"
+    cp -a "$SUB_SERVER_SCRIPT" "$LAST_BACKUP_DIR$SUB_SERVER_SCRIPT"
+    copied=1
+  fi
+
+  for unit_file in "$SUB_SERVICE" "$ARGO_SERVICE"; do
+    if [[ -f "/etc/systemd/system/${unit_file}" ]]; then
+      mkdir -p "$LAST_BACKUP_DIR/etc/systemd/system"
+      cp -a "/etc/systemd/system/${unit_file}" "$LAST_BACKUP_DIR/etc/systemd/system/"
+      copied=1
+    fi
+  done
+
+  for share_file in "$HY2_CLIENT_YAML" "$HY2_CLIENT_OFFICIAL_YAML" "$HY2_CLIENT_SINGBOX_JSON" "$HY2_SHARE_TXT" "$HY2_SUB_RAW_TXT" "$HY2_SUB_NOHOP_RAW_TXT" "$HY2_SUB_B64_TXT" "$HY2_QR_PNG" \
+    "$ANYTLS_CLIENT_YAML" "$ANYTLS_SHARE_TXT" "$ANYTLS_SUB_RAW_TXT" "$ANYTLS_SUB_B64_TXT" "$ANYTLS_QR_PNG" \
+    "$ARGO_SHARE_TXT" "$ARGO_SUB_RAW_TXT" "$ARGO_SUB_B64_TXT" "$ARGO_QR_PNG" \
+    "$COMBO_SUB_RAW_TXT" "$COMBO_SUB_B64_TXT"; do
+    if [[ -f "$share_file" ]]; then
+      mkdir -p "$LAST_BACKUP_DIR$(dirname "$share_file")"
+      cp -a "$share_file" "$LAST_BACKUP_DIR$share_file"
       copied=1
     fi
   done
@@ -437,9 +575,12 @@ restore_backup_dir() {
   stop_all_related
 
   rm -f "$NGINX_CFG" "$NGINX_REALIP_CFG" "$CLIENT_JSON" "$SHARE_TXT" "$SUB_RAW_TXT" "$SUB_B64_TXT" "$NODE_QR_PNG" \
-    "$HY2_CLIENT_YAML" "$HY2_CLIENT_OFFICIAL_YAML" "$HY2_CLIENT_SINGBOX_JSON" "$HY2_SHARE_TXT" "$HY2_SUB_RAW_TXT" "$HY2_SUB_B64_TXT" "$HY2_QR_PNG" \
+    "$HY2_CLIENT_YAML" "$HY2_CLIENT_OFFICIAL_YAML" "$HY2_CLIENT_SINGBOX_JSON" "$HY2_SHARE_TXT" "$HY2_SUB_RAW_TXT" "$HY2_SUB_NOHOP_RAW_TXT" "$HY2_SUB_B64_TXT" "$HY2_QR_PNG" \
+    "$ANYTLS_CLIENT_YAML" "$ANYTLS_SHARE_TXT" "$ANYTLS_SUB_RAW_TXT" "$ANYTLS_SUB_B64_TXT" "$ANYTLS_QR_PNG" \
+    "$SUB_SERVER_SCRIPT" "$ARGO_SHARE_TXT" "$ARGO_SUB_RAW_TXT" "$ARGO_SUB_B64_TXT" "$ARGO_QR_PNG" \
     "$COMBO_SUB_RAW_TXT" "$COMBO_SUB_B64_TXT"
-  rm -rf "$WEB_ROOT" "$SSL_DIR"
+  rm -f "/etc/systemd/system/${SUB_SERVICE}" "/etc/systemd/system/${ARGO_SERVICE}"
+  rm -rf "$WEB_ROOT" "$SSL_DIR" "$MIHOMO_ANYTLS_DIR" "$SUBSCRIPTION_DIR"
 
   if [[ -d "$backup_dir/etc/nginx" ]]; then
     rm -rf /etc/nginx
@@ -471,6 +612,11 @@ restore_backup_dir() {
     rm -rf "$STATE_DIR"
   fi
 
+  if [[ -d "$backup_dir$SUBSCRIPTION_DIR" ]]; then
+    mkdir -p "$(dirname "$SUBSCRIPTION_DIR")"
+    cp -a "$backup_dir$SUBSCRIPTION_DIR" "$SUBSCRIPTION_DIR"
+  fi
+
   if [[ -d "$backup_dir/etc/hysteria" ]]; then
     rm -rf /etc/hysteria
     mkdir -p /etc
@@ -479,14 +625,45 @@ restore_backup_dir() {
     rm -rf /etc/hysteria
   fi
 
-  for hy2_file in "$HY2_CLIENT_YAML" "$HY2_CLIENT_OFFICIAL_YAML" "$HY2_CLIENT_SINGBOX_JSON" "$HY2_SHARE_TXT" "$HY2_SUB_RAW_TXT" "$HY2_SUB_B64_TXT" "$HY2_QR_PNG" "$COMBO_SUB_RAW_TXT" "$COMBO_SUB_B64_TXT"; do
-    if [[ -f "$backup_dir$hy2_file" ]]; then
-      mkdir -p "$(dirname "$hy2_file")"
-      cp -a "$backup_dir$hy2_file" "$hy2_file"
+  if [[ -d "$backup_dir$MIHOMO_ANYTLS_DIR" ]]; then
+    mkdir -p "$(dirname "$MIHOMO_ANYTLS_DIR")"
+    cp -a "$backup_dir$MIHOMO_ANYTLS_DIR" "$MIHOMO_ANYTLS_DIR"
+  fi
+
+  if [[ -f "$backup_dir/etc/systemd/system/${MIHOMO_ANYTLS_SERVICE}" ]]; then
+    mkdir -p /etc/systemd/system
+    cp -a "$backup_dir/etc/systemd/system/${MIHOMO_ANYTLS_SERVICE}" "/etc/systemd/system/${MIHOMO_ANYTLS_SERVICE}"
+  else
+    rm -f "/etc/systemd/system/${MIHOMO_ANYTLS_SERVICE}"
+  fi
+
+  if [[ -f "$backup_dir$SUB_SERVER_SCRIPT" ]]; then
+    mkdir -p "$(dirname "$SUB_SERVER_SCRIPT")"
+    cp -a "$backup_dir$SUB_SERVER_SCRIPT" "$SUB_SERVER_SCRIPT"
+  fi
+
+  for unit_file in "$SUB_SERVICE" "$ARGO_SERVICE"; do
+    if [[ -f "$backup_dir/etc/systemd/system/${unit_file}" ]]; then
+      mkdir -p /etc/systemd/system
+      cp -a "$backup_dir/etc/systemd/system/${unit_file}" "/etc/systemd/system/${unit_file}"
     else
-      rm -f "$hy2_file"
+      rm -f "/etc/systemd/system/${unit_file}"
     fi
   done
+
+  for share_file in "$HY2_CLIENT_YAML" "$HY2_CLIENT_OFFICIAL_YAML" "$HY2_CLIENT_SINGBOX_JSON" "$HY2_SHARE_TXT" "$HY2_SUB_RAW_TXT" "$HY2_SUB_NOHOP_RAW_TXT" "$HY2_SUB_B64_TXT" "$HY2_QR_PNG" \
+    "$ANYTLS_CLIENT_YAML" "$ANYTLS_SHARE_TXT" "$ANYTLS_SUB_RAW_TXT" "$ANYTLS_SUB_B64_TXT" "$ANYTLS_QR_PNG" \
+    "$ARGO_SHARE_TXT" "$ARGO_SUB_RAW_TXT" "$ARGO_SUB_B64_TXT" "$ARGO_QR_PNG" \
+    "$COMBO_SUB_RAW_TXT" "$COMBO_SUB_B64_TXT"; do
+    if [[ -f "$backup_dir$share_file" ]]; then
+      mkdir -p "$(dirname "$share_file")"
+      cp -a "$backup_dir$share_file" "$share_file"
+    else
+      rm -f "$share_file"
+    fi
+  done
+
+  systemctl daemon-reload >/dev/null 2>&1 || true
 
   if [[ -d /etc/nginx && -x "$(command -v nginx 2>/dev/null)" ]]; then
     nginx -t
@@ -505,6 +682,27 @@ restore_backup_dir() {
     systemctl restart "$HY2_SERVICE"
   else
     systemctl disable --now "$HY2_SERVICE" >/dev/null 2>&1 || true
+  fi
+
+  if [[ -f "$MIHOMO_ANYTLS_CFG" && -x "$MIHOMO_BIN" ]]; then
+    systemctl enable "$MIHOMO_ANYTLS_SERVICE" >/dev/null 2>&1 || true
+    systemctl restart "$MIHOMO_ANYTLS_SERVICE"
+  else
+    systemctl disable --now "$MIHOMO_ANYTLS_SERVICE" >/dev/null 2>&1 || true
+  fi
+
+  if [[ -f "/etc/systemd/system/${SUB_SERVICE}" && -x "$SUB_SERVER_SCRIPT" && -d "$SUBSCRIPTION_DIR" && -s "$SSL_DIR/fullchain.cer" && -s "$SSL_DIR/private.key" ]]; then
+    systemctl enable "$SUB_SERVICE" >/dev/null 2>&1 || true
+    systemctl restart "$SUB_SERVICE"
+  else
+    systemctl disable --now "$SUB_SERVICE" >/dev/null 2>&1 || true
+  fi
+
+  if [[ -f "/etc/systemd/system/${ARGO_SERVICE}" && -x "$CLOUDFLARED_BIN" && -f "$XRAY_CFG" ]]; then
+    systemctl enable "$ARGO_SERVICE" >/dev/null 2>&1 || true
+    systemctl restart "$ARGO_SERVICE"
+  else
+    systemctl disable --now "$ARGO_SERVICE" >/dev/null 2>&1 || true
   fi
 
   green "已恢复备份: $backup_dir"
@@ -562,8 +760,8 @@ check_ports_before_install() {
 install_packages() {
   export DEBIAN_FRONTEND=noninteractive
   apt-get update
-  apt-get install -y curl socat openssl nginx jq ca-certificates python3 qrencode iptables nftables cron || \
-    apt-get install -y curl socat openssl nginx jq ca-certificates python3 qrencode iptables nftables
+  apt-get install -y curl socat openssl nginx jq ca-certificates python3 qrencode iptables nftables gzip cron || \
+    apt-get install -y curl socat openssl nginx jq ca-certificates python3 qrencode iptables nftables gzip
   if command -v systemctl >/dev/null 2>&1; then
     systemctl enable --now cron >/dev/null 2>&1 || systemctl enable --now crond >/dev/null 2>&1 || true
   fi
@@ -890,14 +1088,11 @@ generate_keys_and_ids() {
 }
 
 write_xray_config() {
+  local inbounds="" vless_inbounds="" argo_inbound=""
   mkdir -p /usr/local/etc/xray
 
-  cat > "$XRAY_CFG" <<EOF
-{
-  "log": {
-    "loglevel": "warning"
-  },
-  "inbounds": [
+  if [[ -n "${UUID:-}" && -n "${PUBLIC_KEY:-}" && -n "${PRIVATE_KEY:-}" && -n "${XHTTP_PATH:-}" ]]; then
+    vless_inbounds="$(cat <<EOF
     {
       "listen": "@xhttp",
       "protocol": "vless",
@@ -954,6 +1149,62 @@ write_xray_config() {
         }
       }
     }
+EOF
+)"
+    inbounds="$vless_inbounds"
+  fi
+
+  if has_argo_install; then
+    argo_inbound="$(cat <<EOF
+    {
+      "listen": "127.0.0.1",
+      "port": ${ARGO_LOCAL_PORT},
+      "protocol": "vless",
+      "settings": {
+        "decryption": "none",
+        "clients": [
+          {
+            "id": "$ARGO_UUID",
+            "email": "argo@$DOMAIN"
+          }
+        ]
+      },
+      "streamSettings": {
+        "network": "ws",
+        "security": "none",
+        "wsSettings": {
+          "path": "$ARGO_WS_PATH"
+        }
+      },
+      "sniffing": {
+        "enabled": true,
+        "destOverride": [
+          "http",
+          "tls"
+        ]
+      }
+    }
+EOF
+)"
+    if [[ -n "$inbounds" ]]; then
+      inbounds="${inbounds},${argo_inbound}"
+    else
+      inbounds="$argo_inbound"
+    fi
+  fi
+
+  if [[ -z "$inbounds" ]]; then
+    red "没有可写入 Xray 的入站配置"
+    return 1
+  fi
+
+  cat > "$XRAY_CFG" <<EOF
+{
+  "log": {
+    "loglevel": "warning"
+  },
+  "inbounds": [
+$inbounds
   ],
   "outbounds": [
     {
@@ -975,6 +1226,39 @@ EOF
 
 urlenc() {
   jq -rn --arg v "$1" '$v|@uri'
+}
+
+yaml_quote() {
+  jq -rn --arg v "$1" '$v|@json'
+}
+
+generate_subscription_path() {
+  SUB_PATH="sub-$(openssl rand -hex 12)"
+}
+
+subscription_url() {
+  if [[ -n "${DOMAIN:-}" && -n "${SUB_PORT:-}" && -n "${SUB_PATH:-}" ]]; then
+    printf 'https://%s:%s/%s' "$DOMAIN" "$SUB_PORT" "$SUB_PATH"
+  fi
+}
+
+anytls_uri() {
+  local e_pass e_sni e_label
+  e_pass="$(urlenc "$ANYTLS_PASSWORD")"
+  e_sni="$(urlenc "$ANYTLS_TLS_SNI")"
+  e_label="$(urlenc "${DOMAIN}-anytls")"
+  printf 'anytls://%s@%s:%s?security=tls&sni=%s&fp=chrome&type=tcp#%s' \
+    "$e_pass" "$ANYTLS_SERVER_ADDR" "$ANYTLS_PORT" "$e_sni" "$e_label"
+}
+
+argo_uri() {
+  local e_sni e_host e_path e_label
+  e_sni="$(urlenc "$ARGO_DOMAIN")"
+  e_host="$(urlenc "$ARGO_DOMAIN")"
+  e_path="$(urlenc "$ARGO_WS_PATH")"
+  e_label="$(urlenc "${DOMAIN}-argo")"
+  printf 'vless://%s@%s:443?encryption=none&security=tls&sni=%s&fp=chrome&type=ws&host=%s&path=%s#%s' \
+    "$ARGO_UUID" "$ARGO_DOMAIN" "$e_sni" "$e_host" "$e_path" "$e_label"
 }
 
 calc_cert_pin_sha256() {
@@ -1079,6 +1363,15 @@ show_node_info() {
     build_hysteria2_share_files
   fi
 
+  if has_anytls_install && [[ ! -f "$ANYTLS_SHARE_TXT" || ! -f "$ANYTLS_CLIENT_YAML" ]]; then
+    build_anytls_share_files
+  fi
+
+  if has_argo_install && [[ -z "${ARGO_DOMAIN:-}" || ! -f "$ARGO_SHARE_TXT" || ! -f "$ARGO_SUB_RAW_TXT" ]]; then
+    build_argo_share_files || true
+    save_state
+  fi
+
   build_combined_subscription_files || true
 
   cyan "================ 节点信息 ================"
@@ -1105,7 +1398,50 @@ show_node_info() {
     fi
   fi
 
-  if ! has_vless_install && ! has_hy2_install; then
+  if has_anytls_install; then
+    echo "[AnyTLS URL / mihomo YAML]"
+    if [[ -f "$ANYTLS_SUB_RAW_TXT" ]]; then
+      sed -n '1p' "$ANYTLS_SUB_RAW_TXT"
+    fi
+    echo "server: ${ANYTLS_SERVER_ADDR}:${ANYTLS_PORT}"
+    echo "sni: ${ANYTLS_TLS_SNI}"
+    echo "client yaml: ${ANYTLS_CLIENT_YAML}"
+    echo
+  fi
+
+  if has_argo_install; then
+    echo "[Argo / Cloudflare Tunnel URL]"
+    if [[ -f "$ARGO_SUB_RAW_TXT" ]]; then
+      sed -n '1p' "$ARGO_SUB_RAW_TXT"
+    else
+      yellow "暂未获取到 trycloudflare.com 域名，请查看 cloudflared 日志。"
+    fi
+    echo "tunnel: ${ARGO_DOMAIN:-pending}"
+    echo "local: 127.0.0.1:${ARGO_LOCAL_PORT}"
+    echo "path: ${ARGO_WS_PATH}"
+    echo
+  fi
+
+  if has_subscription_service; then
+    local sub_url
+    sub_url="$(subscription_url)"
+    echo "[智能订阅链接]"
+    echo "$sub_url"
+    echo "${sub_url}?target=clash"
+    echo "${sub_url}?target=v2rayn"
+    echo "${sub_url}?target=raw"
+    echo "${sub_url}?target=html"
+    echo
+    echo "订阅文件: ${SUBSCRIPTION_DIR}"
+    echo
+  elif [[ -f "$COMBO_SUB_RAW_TXT" || -f "$COMBO_SUB_B64_TXT" ]]; then
+    echo "[本地合并订阅文件]"
+    echo "raw: $COMBO_SUB_RAW_TXT"
+    echo "base64: $COMBO_SUB_B64_TXT"
+    echo
+  fi
+
+  if ! has_vless_install && ! has_hy2_install && ! has_anytls_install && ! has_argo_install; then
     yellow "未检测到可展示的协议配置"
   fi
 
@@ -1145,6 +1481,267 @@ generate_hy2_password() {
   else
     HY2_OBFS_PASSWORD=""
   fi
+}
+
+generate_anytls_password() {
+  ANYTLS_PASSWORD="$(generate_alnum_secret 24)"
+}
+
+resolve_anytls_server_addr() {
+  ANYTLS_SERVER_ADDR="$DOMAIN"
+  ANYTLS_TLS_SNI="$DOMAIN"
+}
+
+detect_mihomo_asset() {
+  local arch tag asset_arch exact_name asset_pattern asset names
+  tag="$1"
+  arch="$(uname -m)"
+
+  case "$arch" in
+    x86_64|amd64)
+      asset_arch="amd64"
+      ;;
+    aarch64|arm64)
+      asset_arch="arm64"
+      ;;
+    armv7l|armv7)
+      asset_arch="armv7"
+      ;;
+    armv6l|armv6)
+      asset_arch="armv6"
+      ;;
+    armv5l|armv5)
+      asset_arch="armv5"
+      ;;
+    i386|i686)
+      asset_arch="386"
+      ;;
+    riscv64)
+      asset_arch="riscv64"
+      ;;
+    *)
+      red "mihomo 暂未适配当前 CPU 架构: $arch"
+      return 1
+      ;;
+  esac
+
+  exact_name="mihomo-linux-${asset_arch}-${tag}.gz"
+  asset_pattern="^mihomo-linux-${asset_arch}(-[^.]+)?-${tag}\\.gz$"
+  names="$(curl_fsSL "$MIHOMO_GITHUB_API" | jq -r '.assets[].name')"
+  asset="$(printf '%s\n' "$names" | grep -Fx "$exact_name" | head -n 1)"
+  if [[ -z "$asset" ]]; then
+    asset="$(printf '%s\n' "$names" | grep -E "$asset_pattern" | grep -Ev 'go[0-9]+|compatible|softfloat' | head -n 1)"
+  fi
+  if [[ -z "$asset" ]]; then
+    red "未找到 mihomo release 资产，匹配规则: ${asset_pattern}"
+    return 1
+  fi
+
+  printf '%s' "$asset"
+}
+
+install_mihomo_binary() {
+  local tag asset tmp_dir gz url
+  tag="$(curl_fsSL "$MIHOMO_GITHUB_API" | jq -r '.tag_name')"
+  if [[ -z "$tag" || "$tag" == "null" ]]; then
+    red "无法获取 mihomo 最新版本"
+    return 1
+  fi
+
+  asset="$(detect_mihomo_asset "$tag")"
+  tmp_dir="$(mktemp -d)"
+  gz="${tmp_dir}/${asset}"
+  url="https://github.com/MetaCubeX/mihomo/releases/download/${tag}/${asset}"
+
+  yellow "正在下载 mihomo ${tag}: ${asset}"
+  curl_fsSL "$url" -o "$gz"
+  gzip -dc "$gz" > "${tmp_dir}/mihomo"
+  install -m 0755 "${tmp_dir}/mihomo" "$MIHOMO_BIN"
+  rm -rf "$tmp_dir"
+
+  "$MIHOMO_BIN" -v | head -n 1 || true
+}
+
+write_anytls_config() {
+  mkdir -p "$MIHOMO_ANYTLS_DIR"
+
+  cat > "$MIHOMO_ANYTLS_CFG" <<EOF
+mode: rule
+log-level: info
+ipv6: true
+
+listeners:
+  - name: anytls-in
+    type: anytls
+    listen: 0.0.0.0
+    port: ${ANYTLS_PORT}
+    users:
+      user: "${ANYTLS_PASSWORD}"
+    certificate: ${SSL_DIR}/fullchain.cer
+    private-key: ${SSL_DIR}/private.key
+    padding-scheme: ""
+
+rules:
+  - MATCH,DIRECT
+EOF
+
+  chmod 600 "$MIHOMO_ANYTLS_CFG"
+
+  cat > "/etc/systemd/system/${MIHOMO_ANYTLS_SERVICE}" <<EOF
+[Unit]
+Description=mihomo AnyTLS service
+Documentation=https://github.com/MetaCubeX/mihomo
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+ExecStart=${MIHOMO_BIN} -d ${MIHOMO_ANYTLS_DIR}
+Restart=on-failure
+RestartSec=5s
+LimitNOFILE=1048576
+
+[Install]
+WantedBy=multi-user.target
+EOF
+
+  systemctl daemon-reload
+  "$MIHOMO_BIN" -t -d "$MIHOMO_ANYTLS_DIR"
+  systemctl enable "$MIHOMO_ANYTLS_SERVICE" >/dev/null 2>&1 || true
+  systemctl restart "$MIHOMO_ANYTLS_SERVICE"
+}
+
+build_anytls_share_files() {
+  local label
+  label="${DOMAIN}-anytls"
+
+  cat > "$ANYTLS_CLIENT_YAML" <<EOF
+mixed-port: 7890
+allow-lan: false
+mode: rule
+log-level: info
+ipv6: true
+
+dns:
+  enable: true
+  ipv6: true
+  enhanced-mode: fake-ip
+  nameserver:
+    - https://1.1.1.1/dns-query
+    - https://8.8.8.8/dns-query
+
+proxies:
+  - name: "${label}"
+    type: anytls
+    server: "${ANYTLS_SERVER_ADDR}"
+    port: ${ANYTLS_PORT}
+    password: "${ANYTLS_PASSWORD}"
+    client-fingerprint: chrome
+    udp: true
+    sni: "${ANYTLS_TLS_SNI}"
+    alpn:
+      - h2
+      - http/1.1
+    skip-cert-verify: false
+
+proxy-groups:
+  - name: PROXY
+    type: select
+    proxies:
+      - "${label}"
+      - DIRECT
+
+rules:
+  - GEOIP,CN,DIRECT
+  - MATCH,PROXY
+EOF
+
+  chmod 600 "$ANYTLS_CLIENT_YAML"
+
+  cat > "$ANYTLS_SHARE_TXT" <<EOF
+domain: $DOMAIN
+serverAddress: ${ANYTLS_SERVER_ADDR}
+serverPort: ${ANYTLS_PORT}
+sni: ${ANYTLS_TLS_SNI}
+password: ${ANYTLS_PASSWORD}
+client: mihomo / Clash Meta compatible
+uri: $(anytls_uri)
+
+=== AnyTLS mihomo Client YAML ===
+$ANYTLS_CLIENT_YAML
+EOF
+
+  anytls_uri > "$ANYTLS_SUB_RAW_TXT"
+  printf '\n' >> "$ANYTLS_SUB_RAW_TXT"
+  base64 -w 0 < "$ANYTLS_SUB_RAW_TXT" > "$ANYTLS_SUB_B64_TXT"
+
+  if command -v qrencode >/dev/null 2>&1; then
+    qrencode -o "$ANYTLS_QR_PNG" -t PNG -s 8 -m 2 < "$ANYTLS_SUB_RAW_TXT" >/dev/null 2>&1 || true
+  fi
+}
+
+install_anytls_core() {
+  if ! cert_matches_domain || ! cert_is_currently_valid; then
+    red "当前域名证书不可用，请先执行菜单 2 修复证书。"
+    return 1
+  fi
+
+  install_mihomo_binary
+  resolve_anytls_server_addr
+  pick_anytls_port
+  generate_anytls_password
+  write_anytls_config
+  ANYTLS_ENABLED="1"
+  build_anytls_share_files
+  return 0
+}
+
+install_anytls() {
+  require_root
+
+  if ! load_state; then
+    red "请先完成菜单 1 的主安装，以便复用域名和证书。"
+    return
+  fi
+
+  yellow "将为当前域名 ${DOMAIN} 安装/重装 AnyTLS（mihomo 内核，随机高位 TCP 端口）"
+  backup_existing_files
+  arm_auto_rollback
+  install_packages
+  install_anytls_core
+  save_state
+  install_subscription_service || refresh_subscription_service
+  save_state
+  disarm_auto_rollback
+
+  green "AnyTLS 安装完成"
+  echo
+  show_anytls_node_info
+}
+
+show_anytls_node_info() {
+  if ! load_state || [[ "${ANYTLS_ENABLED:-0}" != "1" ]]; then
+    red "未检测到 AnyTLS 安装记录"
+    return
+  fi
+
+  if [[ ! -f "$ANYTLS_SHARE_TXT" || ! -f "$ANYTLS_CLIENT_YAML" || ! -f "$ANYTLS_SUB_B64_TXT" ]]; then
+    build_anytls_share_files
+  fi
+
+  cyan "============== AnyTLS 节点信息 =============="
+  cat "$ANYTLS_SHARE_TXT"
+  echo
+  echo "订阅 URI 文件: $ANYTLS_SUB_RAW_TXT"
+  echo "订阅 Base64 文件: $ANYTLS_SUB_B64_TXT"
+  echo "节点二维码 PNG: $ANYTLS_QR_PNG"
+  echo
+  echo "----- AnyTLS URI Base64 -----"
+  cat "$ANYTLS_SUB_B64_TXT"
+  echo
+  echo
+  yellow "提示：完整 mihomo / Clash YAML 见: $ANYTLS_CLIENT_YAML"
+  cyan "============================================="
 }
 
 write_hysteria2_config() {
@@ -1337,23 +1934,636 @@ EOF
   fi
 }
 
+write_uri_subscription_raw() {
+  local out_file="$1"
+
+  : > "$out_file"
+
+  if has_vless_install && [[ -f "$SUB_RAW_TXT" ]]; then
+    sed '/^[[:space:]]*$/d' "$SUB_RAW_TXT" >> "$out_file"
+  fi
+
+  if has_hy2_install && [[ -f "$HY2_SUB_RAW_TXT" ]]; then
+    sed '/^[[:space:]]*$/d' "$HY2_SUB_RAW_TXT" >> "$out_file"
+  fi
+
+  if has_anytls_install; then
+    if [[ ! -f "$ANYTLS_SUB_RAW_TXT" ]]; then
+      build_anytls_share_files
+    fi
+    if [[ -f "$ANYTLS_SUB_RAW_TXT" ]]; then
+      sed '/^[[:space:]]*$/d' "$ANYTLS_SUB_RAW_TXT" >> "$out_file"
+    else
+      anytls_uri >> "$out_file"
+      printf '\n' >> "$out_file"
+    fi
+  fi
+
+  if has_argo_install; then
+    if [[ -z "${ARGO_DOMAIN:-}" ]]; then
+      refresh_argo_domain || true
+    fi
+    if [[ -n "${ARGO_DOMAIN:-}" ]]; then
+      if [[ ! -f "$ARGO_SUB_RAW_TXT" ]]; then
+        build_argo_share_files || true
+      fi
+      if [[ -f "$ARGO_SUB_RAW_TXT" ]]; then
+        sed '/^[[:space:]]*$/d' "$ARGO_SUB_RAW_TXT" >> "$out_file"
+      else
+        argo_uri >> "$out_file"
+        printf '\n' >> "$out_file"
+      fi
+    fi
+  fi
+
+  [[ -s "$out_file" ]]
+}
+
+append_clash_proxy_names() {
+  local name
+  for name in "$@"; do
+    printf '      - %s\n' "$(yaml_quote "$name")" >> "$SUB_CLASH_YAML"
+  done
+}
+
+build_subscription_clash_yaml() {
+  local proxies=()
+  local name
+
+  mkdir -p "$SUBSCRIPTION_DIR"
+
+  cat > "$SUB_CLASH_YAML" <<EOF
+mixed-port: 7890
+allow-lan: false
+mode: rule
+log-level: info
+ipv6: true
+
+dns:
+  enable: true
+  ipv6: true
+  enhanced-mode: fake-ip
+  nameserver:
+    - https://1.1.1.1/dns-query
+    - https://8.8.8.8/dns-query
+
+proxies:
+EOF
+
+  if has_vless_install; then
+    name="${DOMAIN}-xhttp-reality"
+    proxies+=("$name")
+    cat >> "$SUB_CLASH_YAML" <<EOF
+  - name: $(yaml_quote "$name")
+    type: vless
+    server: $(yaml_quote "$DOMAIN")
+    port: 443
+    uuid: $(yaml_quote "$UUID")
+    encryption: none
+    network: xhttp
+    tls: true
+    udp: true
+    xudp: true
+    servername: $(yaml_quote "$DOMAIN")
+    client-fingerprint: chrome
+    reality-opts:
+      public-key: $(yaml_quote "$PUBLIC_KEY")
+      short-id: $(yaml_quote "$SHORT_ID")
+    xhttp-opts:
+      path: $(yaml_quote "$XHTTP_PATH")
+      host: $(yaml_quote "$DOMAIN")
+EOF
+  fi
+
+  if has_hy2_install; then
+    name="${DOMAIN}-hy2"
+    proxies+=("$name")
+    cat >> "$SUB_CLASH_YAML" <<EOF
+  - name: $(yaml_quote "$name")
+    type: hysteria2
+    server: $(yaml_quote "$HY2_SERVER_ADDR")
+    port: ${HY2_PORT}
+EOF
+    if [[ -n "${HY2_PORT_RANGE:-}" ]]; then
+      cat >> "$SUB_CLASH_YAML" <<EOF
+    ports: $(yaml_quote "$HY2_PORT_RANGE")
+    hop-interval: 30
+EOF
+    fi
+    cat >> "$SUB_CLASH_YAML" <<EOF
+    password: $(yaml_quote "$HY2_PASSWORD")
+    sni: $(yaml_quote "$HY2_TLS_SNI")
+    skip-cert-verify: true
+    udp: true
+    alpn:
+      - h3
+EOF
+    if [[ "${HY2_OBFS_ENABLED:-0}" == "1" ]]; then
+      cat >> "$SUB_CLASH_YAML" <<EOF
+    obfs: salamander
+    obfs-password: $(yaml_quote "$HY2_OBFS_PASSWORD")
+EOF
+    fi
+  fi
+
+  if has_anytls_install; then
+    name="${DOMAIN}-anytls"
+    proxies+=("$name")
+    cat >> "$SUB_CLASH_YAML" <<EOF
+  - name: $(yaml_quote "$name")
+    type: anytls
+    server: $(yaml_quote "$ANYTLS_SERVER_ADDR")
+    port: ${ANYTLS_PORT}
+    password: $(yaml_quote "$ANYTLS_PASSWORD")
+    client-fingerprint: chrome
+    udp: true
+    sni: $(yaml_quote "$ANYTLS_TLS_SNI")
+    alpn:
+      - h2
+      - http/1.1
+    skip-cert-verify: false
+EOF
+  fi
+
+  if has_argo_install; then
+    if [[ -z "${ARGO_DOMAIN:-}" ]]; then
+      refresh_argo_domain || true
+    fi
+    if [[ -n "${ARGO_DOMAIN:-}" ]]; then
+      name="${DOMAIN}-argo"
+      proxies+=("$name")
+      cat >> "$SUB_CLASH_YAML" <<EOF
+  - name: $(yaml_quote "$name")
+    type: vless
+    server: $(yaml_quote "$ARGO_DOMAIN")
+    port: 443
+    uuid: $(yaml_quote "$ARGO_UUID")
+    encryption: none
+    network: ws
+    tls: true
+    udp: true
+    servername: $(yaml_quote "$ARGO_DOMAIN")
+    client-fingerprint: chrome
+    ws-opts:
+      path: $(yaml_quote "$ARGO_WS_PATH")
+      headers:
+        Host: $(yaml_quote "$ARGO_DOMAIN")
+EOF
+    fi
+  fi
+
+  if [[ "${#proxies[@]}" -eq 0 ]]; then
+    rm -f "$SUB_CLASH_YAML"
+    return 1
+  fi
+
+  cat >> "$SUB_CLASH_YAML" <<EOF
+
+proxy-groups:
+  - name: PROXY
+    type: select
+    proxies:
+EOF
+  append_clash_proxy_names "${proxies[@]}"
+  cat >> "$SUB_CLASH_YAML" <<EOF
+      - DIRECT
+
+rules:
+  - GEOIP,CN,DIRECT
+  - MATCH,PROXY
+EOF
+}
+
+build_subscription_index_html() {
+  local url
+  url="$(subscription_url)"
+
+  cat > "$SUB_INDEX_HTML" <<EOF
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <title>${APP_NAME} subscription</title>
+  <style>
+    body{font-family:system-ui,-apple-system,Segoe UI,Roboto,Arial,sans-serif;margin:0;background:#f7f7f8;color:#18181b}
+    main{max-width:760px;margin:8vh auto;padding:0 20px}
+    h1{font-size:28px;margin:0 0 10px}
+    p{line-height:1.7;color:#52525b}
+    a{display:block;margin:10px 0;padding:12px 14px;background:#fff;border:1px solid #e4e4e7;border-radius:8px;color:#18181b;text-decoration:none}
+    code{word-break:break-all;background:#fff;border:1px solid #e4e4e7;border-radius:6px;padding:2px 6px}
+  </style>
+</head>
+<body>
+  <main>
+    <h1>${APP_NAME}</h1>
+    <p>主订阅链接会按客户端 User-Agent 自动返回 Clash/mihomo YAML 或通用 Base64 URI。</p>
+    <p><code>${url}</code></p>
+    <a href="${url}?target=clash">Clash / mihomo YAML</a>
+    <a href="${url}?target=v2rayn">v2rayN / Base64 URI</a>
+    <a href="${url}?target=raw">Raw URI</a>
+  </main>
+</body>
+</html>
+EOF
+}
+
+write_subscription_server_script() {
+  cat > "$SUB_SERVER_SCRIPT" <<'PY'
+#!/usr/bin/env python3
+import argparse
+import http.server
+import pathlib
+import ssl
+import urllib.parse
+
+
+TARGETS = {
+    "clash": ("clash.yaml", "text/yaml; charset=utf-8"),
+    "mihomo": ("clash.yaml", "text/yaml; charset=utf-8"),
+    "stash": ("clash.yaml", "text/yaml; charset=utf-8"),
+    "raw": ("raw.txt", "text/plain; charset=utf-8"),
+    "base64": ("base64.txt", "text/plain; charset=utf-8"),
+    "v2rayn": ("base64.txt", "text/plain; charset=utf-8"),
+    "shadowrocket": ("base64.txt", "text/plain; charset=utf-8"),
+    "html": ("index.html", "text/html; charset=utf-8"),
+}
+
+CLASH_UA = ("clash", "mihomo", "stash", "verge", "flclash", "meta")
+BASE64_UA = ("v2ray", "v2rayn", "shadowrocket", "streisand", "nekobox", "hiddify")
+BROWSER_UA = ("mozilla", "chrome", "safari", "firefox", "edge", "edg/", "opera")
+
+
+class SubscriptionHandler(http.server.BaseHTTPRequestHandler):
+    root = pathlib.Path(".")
+    sub_path = ""
+
+    def log_message(self, fmt, *args):
+        return
+
+    def do_GET(self):
+        parsed = urllib.parse.urlsplit(self.path)
+        normalized_path = parsed.path.strip("/")
+        if normalized_path != self.sub_path:
+            self.send_error(404)
+            return
+
+        query = urllib.parse.parse_qs(parsed.query)
+        target = (query.get("target", [""])[0] or "").lower()
+        if not target:
+            target = self.detect_target()
+
+        filename, content_type = TARGETS.get(target, TARGETS["base64"])
+        file_path = self.root / filename
+        if not file_path.is_file():
+            self.send_error(404)
+            return
+
+        data = file_path.read_bytes()
+        self.send_response(200)
+        self.send_header("Content-Type", content_type)
+        self.send_header("Cache-Control", "no-store")
+        self.send_header("Content-Length", str(len(data)))
+        self.end_headers()
+        self.wfile.write(data)
+
+    def detect_target(self):
+        ua = self.headers.get("User-Agent", "").lower()
+        if any(item in ua for item in CLASH_UA):
+            return "clash"
+        if any(item in ua for item in BASE64_UA):
+            return "base64"
+        if any(item in ua for item in BROWSER_UA):
+            return "html"
+        return "base64"
+
+
+def main():
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--host", default="0.0.0.0")
+    parser.add_argument("--port", type=int, required=True)
+    parser.add_argument("--path", required=True)
+    parser.add_argument("--dir", required=True)
+    parser.add_argument("--cert", required=True)
+    parser.add_argument("--key", required=True)
+    args = parser.parse_args()
+
+    SubscriptionHandler.root = pathlib.Path(args.dir)
+    SubscriptionHandler.sub_path = args.path.strip("/")
+
+    httpd = http.server.ThreadingHTTPServer((args.host, args.port), SubscriptionHandler)
+    context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+    context.load_cert_chain(args.cert, args.key)
+    httpd.socket = context.wrap_socket(httpd.socket, server_side=True)
+    httpd.serve_forever()
+
+
+if __name__ == "__main__":
+    main()
+PY
+  chmod 0755 "$SUB_SERVER_SCRIPT"
+}
+
+write_subscription_service() {
+  cat > "/etc/systemd/system/${SUB_SERVICE}" <<EOF
+[Unit]
+Description=${APP_NAME} smart subscription service
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+ExecStart=/usr/bin/python3 ${SUB_SERVER_SCRIPT} --host 0.0.0.0 --port ${SUB_PORT} --path ${SUB_PATH} --dir ${SUBSCRIPTION_DIR} --cert ${SSL_DIR}/fullchain.cer --key ${SSL_DIR}/private.key
+Restart=on-failure
+RestartSec=5s
+
+[Install]
+WantedBy=multi-user.target
+EOF
+}
+
+build_subscription_payload_files() {
+  mkdir -p "$SUBSCRIPTION_DIR"
+
+  if ! write_uri_subscription_raw "$SUB_URI_RAW_TXT"; then
+    rm -f "$SUB_URI_RAW_TXT" "$SUB_URI_B64_TXT" "$SUB_CLASH_YAML" "$SUB_INDEX_HTML"
+    return 1
+  fi
+
+  base64 -w 0 < "$SUB_URI_RAW_TXT" > "$SUB_URI_B64_TXT"
+  build_subscription_clash_yaml
+  build_subscription_index_html
+}
+
+install_subscription_service() {
+  if ! cert_matches_domain || ! cert_is_currently_valid; then
+    yellow "订阅服务需要可用域名证书，已跳过 HTTPS 订阅服务。"
+    return 1
+  fi
+
+  systemctl stop "$SUB_SERVICE" >/dev/null 2>&1 || true
+
+  if [[ -z "${SUB_PORT:-}" ]]; then
+    pick_subscription_port
+  elif port_in_use "$SUB_PORT"; then
+    yellow "订阅端口 ${SUB_PORT} 已被占用，重新选择随机高位端口。"
+    pick_subscription_port
+  fi
+
+  if [[ -z "${SUB_PATH:-}" ]]; then
+    generate_subscription_path
+  fi
+
+  SUB_ENABLED="1"
+  if ! build_subscription_payload_files; then
+    yellow "当前没有可发布的订阅内容，已跳过 HTTPS 订阅服务。"
+    SUB_ENABLED="0"
+    return 1
+  fi
+  write_subscription_server_script
+  write_subscription_service
+  systemctl daemon-reload
+  systemctl enable "$SUB_SERVICE" >/dev/null 2>&1 || true
+  systemctl restart "$SUB_SERVICE"
+}
+
+refresh_subscription_service() {
+  if ! has_subscription_service; then
+    build_combined_subscription_files || true
+    return 0
+  fi
+
+  if build_subscription_payload_files; then
+    systemctl restart "$SUB_SERVICE" >/dev/null 2>&1 || true
+    build_combined_subscription_files || true
+  else
+    yellow "已无可用节点，关闭智能订阅服务。"
+    systemctl disable --now "$SUB_SERVICE" >/dev/null 2>&1 || true
+    rm -rf "$SUBSCRIPTION_DIR"
+    SUB_ENABLED="0"
+    SUB_PORT=""
+    SUB_PATH=""
+    save_state
+    build_combined_subscription_files || true
+  fi
+}
+
+detect_cloudflared_asset() {
+  local arch asset names
+  arch="$(uname -m)"
+
+  case "$arch" in
+    x86_64|amd64)
+      asset="cloudflared-linux-amd64"
+      ;;
+    aarch64|arm64)
+      asset="cloudflared-linux-arm64"
+      ;;
+    armv7l|armv7|armv6l|armv6)
+      asset="cloudflared-linux-arm"
+      ;;
+    i386|i686)
+      asset="cloudflared-linux-386"
+      ;;
+    *)
+      red "cloudflared 暂未适配当前 CPU 架构: $arch"
+      return 1
+      ;;
+  esac
+
+  names="$(curl_fsSL "$CLOUDFLARED_GITHUB_API" | jq -r '.assets[].name')"
+  if ! printf '%s\n' "$names" | grep -Fxq "$asset"; then
+    red "未找到 cloudflared release 资产: ${asset}"
+    return 1
+  fi
+
+  printf '%s' "$asset"
+}
+
+install_cloudflared_binary() {
+  local tag asset tmp_dir url
+
+  if [[ -x "$CLOUDFLARED_BIN" ]]; then
+    "$CLOUDFLARED_BIN" version | head -n 1 || true
+    return 0
+  fi
+
+  tag="$(curl_fsSL "$CLOUDFLARED_GITHUB_API" | jq -r '.tag_name')"
+  if [[ -z "$tag" || "$tag" == "null" ]]; then
+    red "无法获取 cloudflared 最新版本"
+    return 1
+  fi
+
+  asset="$(detect_cloudflared_asset)"
+  tmp_dir="$(mktemp -d)"
+  url="https://github.com/cloudflare/cloudflared/releases/download/${tag}/${asset}"
+
+  yellow "正在下载 cloudflared ${tag}: ${asset}"
+  curl_fsSL "$url" -o "${tmp_dir}/cloudflared"
+  install -m 0755 "${tmp_dir}/cloudflared" "$CLOUDFLARED_BIN"
+  rm -rf "$tmp_dir"
+
+  "$CLOUDFLARED_BIN" version | head -n 1 || true
+}
+
+generate_argo_identity() {
+  ARGO_UUID="$(cat /proc/sys/kernel/random/uuid)"
+  ARGO_WS_PATH="/argo-$(openssl rand -hex 8)"
+  pick_argo_local_port
+  ARGO_DOMAIN=""
+}
+
+write_argo_service() {
+  cat > "/etc/systemd/system/${ARGO_SERVICE}" <<EOF
+[Unit]
+Description=${APP_NAME} Cloudflare Quick Tunnel
+After=network-online.target xray.service
+Wants=network-online.target
+
+[Service]
+Type=simple
+ExecStart=${CLOUDFLARED_BIN} tunnel --no-autoupdate --url http://127.0.0.1:${ARGO_LOCAL_PORT}
+Restart=always
+RestartSec=5s
+
+[Install]
+WantedBy=multi-user.target
+EOF
+}
+
+refresh_argo_domain() {
+  local i found
+
+  for i in $(seq 1 20); do
+    found="$(journalctl -u "$ARGO_SERVICE" -n 120 --no-pager 2>/dev/null \
+      | grep -Eo 'https://[A-Za-z0-9.-]+\.trycloudflare\.com' \
+      | tail -n 1 \
+      | sed 's#^https://##' || true)"
+
+    if [[ -n "$found" ]]; then
+      ARGO_DOMAIN="$found"
+      return 0
+    fi
+
+    sleep 2
+  done
+
+  return 1
+}
+
+build_argo_share_files() {
+  local uri
+
+  if [[ -z "${ARGO_DOMAIN:-}" ]]; then
+    refresh_argo_domain || true
+  fi
+
+  if [[ -z "${ARGO_DOMAIN:-}" ]]; then
+    yellow "暂未从 cloudflared 日志中获取到 Argo 域名。"
+    return 1
+  fi
+
+  uri="$(argo_uri)"
+
+  cat > "$ARGO_SHARE_TXT" <<EOF
+domain: $DOMAIN
+cloudflareTunnel: ${ARGO_DOMAIN}
+localPort: ${ARGO_LOCAL_PORT}
+uuid: ${ARGO_UUID}
+wsPath: ${ARGO_WS_PATH}
+client: VLESS over WebSocket + TLS
+note: Quick Tunnel 域名是临时域名，cloudflared 重启后可能变化。
+
+=== Argo VLESS-WS URI ===
+$uri
+EOF
+
+  printf '%s\n' "$uri" > "$ARGO_SUB_RAW_TXT"
+  base64 -w 0 < "$ARGO_SUB_RAW_TXT" > "$ARGO_SUB_B64_TXT"
+
+  if command -v qrencode >/dev/null 2>&1; then
+    printf '%s' "$uri" | qrencode -o "$ARGO_QR_PNG" -t PNG -s 8 -m 2 >/dev/null 2>&1 || true
+  fi
+}
+
+install_argo_core() {
+  install_xray
+  install_cloudflared_binary
+  generate_argo_identity
+  ARGO_ENABLED="1"
+  write_xray_config
+  write_argo_service
+  systemctl daemon-reload
+  systemctl enable "$ARGO_SERVICE" >/dev/null 2>&1 || true
+  systemctl restart "$ARGO_SERVICE"
+
+  if ! refresh_argo_domain; then
+    yellow "cloudflared 已启动，但暂未抓到 trycloudflare.com 域名；稍后可在节点信息里刷新查看。"
+  fi
+
+  build_argo_share_files || true
+}
+
+install_argo() {
+  require_root
+
+  if ! load_state; then
+    red "请先完成菜单 1 的主安装，以便写入域名、证书和订阅服务。"
+    return
+  fi
+
+  yellow "将安装 / 重装 Argo（Cloudflare Quick Tunnel + VLESS-WS）"
+  yellow "Quick Tunnel 不需要 Cloudflare 账号，但 trycloudflare.com 域名重启后可能变化。"
+  backup_existing_files
+  arm_auto_rollback
+  install_packages
+  install_argo_core
+  save_state
+  build_argo_share_files || true
+  install_subscription_service || refresh_subscription_service
+  save_state
+  build_combined_subscription_files || true
+  disarm_auto_rollback
+
+  green "Argo 隧道节点安装完成"
+  echo
+  show_argo_node_info
+}
+
+show_argo_node_info() {
+  if ! load_state || [[ "${ARGO_ENABLED:-0}" != "1" ]]; then
+    red "未检测到 Argo 安装记录"
+    return
+  fi
+
+  if [[ -z "${ARGO_DOMAIN:-}" || ! -f "$ARGO_SHARE_TXT" || ! -f "$ARGO_SUB_RAW_TXT" ]]; then
+    build_argo_share_files || true
+    save_state
+  fi
+
+  cyan "============== Argo 节点信息 =============="
+  if [[ -f "$ARGO_SHARE_TXT" ]]; then
+    cat "$ARGO_SHARE_TXT"
+  else
+    yellow "暂未获取到 trycloudflare.com 域名，请查看 cloudflared 日志。"
+  fi
+  echo
+  echo "订阅原文文件: $ARGO_SUB_RAW_TXT"
+  echo "订阅 Base64 文件: $ARGO_SUB_B64_TXT"
+  echo "节点二维码 PNG: $ARGO_QR_PNG"
+  cyan "==========================================="
+}
+
 build_combined_subscription_files() {
-  : > "$COMBO_SUB_RAW_TXT"
-
-  if [[ -f "$SUB_RAW_TXT" ]]; then
-    sed '/^[[:space:]]*$/d' "$SUB_RAW_TXT" >> "$COMBO_SUB_RAW_TXT"
-  fi
-
-  if [[ "${HY2_ENABLED:-0}" == "1" && -f "$HY2_SUB_RAW_TXT" ]]; then
-    sed '/^[[:space:]]*$/d' "$HY2_SUB_RAW_TXT" >> "$COMBO_SUB_RAW_TXT"
-  fi
-
-  if [[ ! -s "$COMBO_SUB_RAW_TXT" ]]; then
+  if ! write_uri_subscription_raw "$COMBO_SUB_RAW_TXT"; then
     rm -f "$COMBO_SUB_RAW_TXT" "$COMBO_SUB_B64_TXT"
     return 1
   fi
 
   base64 -w 0 < "$COMBO_SUB_RAW_TXT" > "$COMBO_SUB_B64_TXT"
+  if has_subscription_service; then
+    build_subscription_payload_files || true
+  fi
 }
 
 install_hysteria2_core() {
@@ -1393,7 +2603,8 @@ install_hysteria2() {
   prompt_hy2_obfs
   install_hysteria2_core
   save_state
-  build_combined_subscription_files || true
+  install_subscription_service || refresh_subscription_service
+  save_state
   disarm_auto_rollback
 
   green "Hysteria2 安装完成"
@@ -1414,7 +2625,7 @@ show_hysteria2_node_info() {
   cyan "============== Hysteria2 节点信息 =============="
   cat "$HY2_SHARE_TXT"
   echo
-  cyan "二维码/订阅：请在菜单选择 4 查看（含 VLESS / HY2 / 合并订阅）"
+  cyan "二维码/订阅：请在菜单选择 3 查看（含全部节点与智能订阅）"
   cyan "==============================================="
 }
 
@@ -1455,12 +2666,21 @@ show_combined_subscription() {
     return
   fi
 
-  if [[ ! -f "$CLIENT_JSON" || ! -f "$SHARE_TXT" || ! -f "$SUB_RAW_TXT" || ! -f "$SUB_B64_TXT" ]]; then
+  if has_vless_install && [[ ! -f "$CLIENT_JSON" || ! -f "$SHARE_TXT" || ! -f "$SUB_RAW_TXT" || ! -f "$SUB_B64_TXT" ]]; then
     build_client_files
   fi
 
-  if [[ "${HY2_ENABLED:-0}" == "1" && ( ! -f "$HY2_SHARE_TXT" || ! -f "$HY2_SUB_RAW_TXT" || ! -f "$HY2_SUB_B64_TXT" ) ]]; then
+  if has_hy2_install && [[ ! -f "$HY2_SHARE_TXT" || ! -f "$HY2_SUB_RAW_TXT" || ! -f "$HY2_SUB_B64_TXT" ]]; then
     build_hysteria2_share_files
+  fi
+
+  if has_anytls_install && [[ ! -f "$ANYTLS_SHARE_TXT" || ! -f "$ANYTLS_CLIENT_YAML" ]]; then
+    build_anytls_share_files
+  fi
+
+  if has_argo_install && [[ -z "${ARGO_DOMAIN:-}" || ! -f "$ARGO_SHARE_TXT" || ! -f "$ARGO_SUB_RAW_TXT" ]]; then
+    build_argo_share_files || true
+    save_state
   fi
 
   if ! build_combined_subscription_files; then
@@ -1468,9 +2688,17 @@ show_combined_subscription() {
     return
   fi
 
-  cyan "============ 合并订阅（VLESS + HY2） ============"
+  cyan "========= 合并 URI 订阅（VLESS / HY2 / AnyTLS / Argo） ========="
   echo "订阅原文文件: $COMBO_SUB_RAW_TXT"
   echo "订阅 Base64 文件: $COMBO_SUB_B64_TXT"
+  if has_subscription_service; then
+    local sub_url
+    sub_url="$(subscription_url)"
+    echo "智能订阅链接: $sub_url"
+    echo "Clash/mihomo: ${sub_url}?target=clash"
+    echo "v2rayN/Base64: ${sub_url}?target=v2rayn"
+    echo "Raw URI: ${sub_url}?target=raw"
+  fi
   echo
   echo "----- 合并订阅原文 -----"
   cat "$COMBO_SUB_RAW_TXT"
@@ -1499,12 +2727,38 @@ reset_hysteria2_password() {
   write_hysteria2_config
   save_state
   build_hysteria2_share_files
-  build_combined_subscription_files || true
+  refresh_subscription_service
   disarm_auto_rollback
 
   green "Hysteria2 密码已重置"
   echo
   show_hysteria2_node_info
+}
+
+reset_anytls_password() {
+  require_root
+
+  if ! load_state || [[ "${ANYTLS_ENABLED:-0}" != "1" ]]; then
+    red "未检测到 AnyTLS 安装记录"
+    return
+  fi
+
+  yellow "此操作将重置 AnyTLS 密码，并重新生成 mihomo / Clash YAML。"
+  backup_existing_files
+  arm_auto_rollback
+  if [[ ! -x "$MIHOMO_BIN" ]]; then
+    install_mihomo_binary
+  fi
+  generate_anytls_password
+  write_anytls_config
+  save_state
+  build_anytls_share_files
+  refresh_subscription_service
+  disarm_auto_rollback
+
+  green "AnyTLS 密码已重置"
+  echo
+  show_anytls_node_info
 }
 
 uninstall_hysteria2() {
@@ -1529,9 +2783,67 @@ uninstall_hysteria2() {
   HY2_PORT_RANGE=""
   HY2_PASSWORD=""
   save_state
-  build_combined_subscription_files || true
+  refresh_subscription_service
 
   green "Hysteria2 已卸载（配置级）"
+}
+
+uninstall_anytls() {
+  require_root
+
+  if ! load_state || [[ "${ANYTLS_ENABLED:-0}" != "1" ]]; then
+    red "未检测到 AnyTLS 安装记录"
+    return
+  fi
+
+  yellow "将停止并清理 AnyTLS / mihomo 服务配置与分享文件"
+  yellow "不会自动卸载 mihomo 二进制: ${MIHOMO_BIN}"
+  read -r -p "确认卸载 AnyTLS？[y/N]: " ans
+  [[ "$ans" =~ ^[Yy]$ ]] || return
+
+  systemctl disable --now "$MIHOMO_ANYTLS_SERVICE" >/dev/null 2>&1 || true
+  rm -rf "$MIHOMO_ANYTLS_DIR"
+  rm -f "/etc/systemd/system/${MIHOMO_ANYTLS_SERVICE}" "$ANYTLS_CLIENT_YAML" "$ANYTLS_SHARE_TXT" "$ANYTLS_SUB_RAW_TXT" "$ANYTLS_SUB_B64_TXT" "$ANYTLS_QR_PNG"
+  systemctl daemon-reload >/dev/null 2>&1 || true
+
+  ANYTLS_ENABLED="0"
+  ANYTLS_PORT=""
+  ANYTLS_PASSWORD=""
+  ANYTLS_SERVER_ADDR=""
+  ANYTLS_TLS_SNI=""
+  save_state
+  refresh_subscription_service
+
+  green "AnyTLS 已卸载（配置级）"
+}
+
+uninstall_argo() {
+  require_root
+
+  if ! load_state || [[ "${ARGO_ENABLED:-0}" != "1" ]]; then
+    red "未检测到 Argo 安装记录"
+    return
+  fi
+
+  yellow "将停止并清理 Argo / Cloudflare Tunnel 配置与分享文件"
+  yellow "不会自动卸载 cloudflared 二进制: ${CLOUDFLARED_BIN}"
+  read -r -p "确认卸载 Argo？[y/N]: " ans
+  [[ "$ans" =~ ^[Yy]$ ]] || return
+
+  systemctl disable --now "$ARGO_SERVICE" >/dev/null 2>&1 || true
+  rm -f "/etc/systemd/system/${ARGO_SERVICE}" "$ARGO_SHARE_TXT" "$ARGO_SUB_RAW_TXT" "$ARGO_SUB_B64_TXT" "$ARGO_QR_PNG"
+  systemctl daemon-reload >/dev/null 2>&1 || true
+
+  ARGO_ENABLED="0"
+  ARGO_LOCAL_PORT=""
+  ARGO_UUID=""
+  ARGO_WS_PATH=""
+  ARGO_DOMAIN=""
+  write_xray_config || true
+  save_state
+  refresh_subscription_service
+
+  green "Argo 已卸载（配置级）"
 }
 
 reset_menu() {
@@ -1549,8 +2861,11 @@ reset_menu() {
   if has_hy2_install; then
     echo "2) 重置 Hysteria2 密码"
   fi
-  if has_vless_install && has_hy2_install; then
-    echo "3) 全部重置"
+  if has_anytls_install; then
+    echo "3) 重置 AnyTLS 密码"
+  fi
+  if has_vless_install || has_hy2_install || has_anytls_install; then
+    echo "4) 重置全部已安装协议"
   fi
   echo "0) 返回"
   read -r -p "请选择: " choice
@@ -1567,11 +2882,19 @@ reset_menu() {
       fi
       ;;
     3)
+      if has_anytls_install; then
+        reset_anytls_password
+      fi
+      ;;
+    4)
       if has_vless_install; then
         reset_node_identity
       fi
       if has_hy2_install; then
         reset_hysteria2_password
+      fi
+      if has_anytls_install; then
+        reset_anytls_password
       fi
       ;;
     *)
@@ -1592,6 +2915,12 @@ uninstall_menu() {
   if has_hy2_install; then
     echo "2) 仅卸载 Hysteria2"
   fi
+  if has_anytls_install; then
+    echo "3) 仅卸载 AnyTLS"
+  fi
+  if has_argo_install; then
+    echo "4) 仅卸载 Argo / Cloudflare Tunnel"
+  fi
   echo "0) 返回"
   read -r -p "请选择: " choice
 
@@ -1602,27 +2931,47 @@ uninstall_menu() {
         uninstall_hysteria2
       fi
       ;;
+    3)
+      if has_anytls_install; then
+        uninstall_anytls
+      fi
+      ;;
+    4)
+      if has_argo_install; then
+        uninstall_argo
+      fi
+      ;;
     *)
       ;;
   esac
 }
 
 show_status() {
-  local xray_status nginx_status hy2_status
+  local xray_status nginx_status hy2_status anytls_status sub_status argo_status tcp_ports
 
   load_state || true
 
   xray_status="$(systemctl is-active xray 2>/dev/null || true)"
   nginx_status="$(systemctl is-active nginx 2>/dev/null || true)"
   hy2_status="$(systemctl is-active "$HY2_SERVICE" 2>/dev/null || true)"
+  anytls_status="$(systemctl is-active "$MIHOMO_ANYTLS_SERVICE" 2>/dev/null || true)"
+  sub_status="$(systemctl is-active "$SUB_SERVICE" 2>/dev/null || true)"
+  argo_status="$(systemctl is-active "$ARGO_SERVICE" 2>/dev/null || true)"
 
   echo "version      : ${APP_VERSION}"
   echo "install_mode : ${INSTALL_MODE:-unknown}"
   echo "target_port  : ${TARGET_PORT:-unknown}"
   echo "hy2_port     : ${HY2_PORT:-unknown}"
+  echo "anytls_port  : ${ANYTLS_PORT:-unknown}"
+  echo "sub_port     : ${SUB_PORT:-unknown}"
+  echo "argo_local   : ${ARGO_LOCAL_PORT:-unknown}"
+  echo "argo_domain  : ${ARGO_DOMAIN:-pending}"
   echo "xray         : ${xray_status:-unknown}"
   echo "nginx        : ${nginx_status:-unknown}"
   echo "hysteria2    : ${hy2_status:-unknown}"
+  echo "anytls       : ${anytls_status:-unknown}"
+  echo "subscription : ${sub_status:-unknown}"
+  echo "argo         : ${argo_status:-unknown}"
   echo
 
   if command -v xray >/dev/null 2>&1; then
@@ -1631,9 +2980,33 @@ show_status() {
     echo
   fi
 
+  if [[ -x "$MIHOMO_BIN" ]]; then
+    echo "mihomo version:"
+    "$MIHOMO_BIN" -v | head -n 1 || true
+    echo
+  fi
+
+  if [[ -x "$CLOUDFLARED_BIN" ]]; then
+    echo "cloudflared version:"
+    "$CLOUDFLARED_BIN" version | head -n 1 || true
+    echo
+  fi
+
   echo "监听端口："
-  ss -ltnp | grep -E "(:|\\])(80|443|${TARGET_PORT:-$DEFAULT_TARGET_PORT})\\b" || true
-  ss -lunp | grep -E "(:|\\])(${HY2_PORT:-443})\\b" || true
+  tcp_ports="80|443|${TARGET_PORT:-$DEFAULT_TARGET_PORT}"
+  if [[ -n "${ANYTLS_PORT:-}" ]]; then
+    tcp_ports="${tcp_ports}|${ANYTLS_PORT}"
+  fi
+  if [[ -n "${SUB_PORT:-}" ]]; then
+    tcp_ports="${tcp_ports}|${SUB_PORT}"
+  fi
+  if [[ -n "${ARGO_LOCAL_PORT:-}" ]]; then
+    tcp_ports="${tcp_ports}|${ARGO_LOCAL_PORT}"
+  fi
+  ss -ltnp | grep -E "(:|\\])(${tcp_ports})\\b" || true
+  if [[ -n "${HY2_PORT:-}" ]]; then
+    ss -lunp | grep -E "(:|\\])(${HY2_PORT})\\b" || true
+  fi
   echo
 
   if [[ -d "$BACKUP_ROOT" ]]; then
@@ -1648,11 +3021,25 @@ restart_services() {
     return
   fi
 
-  systemctl restart nginx
-  systemctl restart xray
-  if [[ "${HY2_ENABLED:-0}" == "1" ]]; then
+  if has_vless_install; then
+    systemctl restart nginx
+  fi
+  if has_vless_install || has_argo_install; then
+    systemctl restart xray
+  fi
+  if has_hy2_install; then
     systemctl restart "$HY2_SERVICE"
   fi
+  if has_anytls_install; then
+    systemctl restart "$MIHOMO_ANYTLS_SERVICE"
+  fi
+  if has_argo_install; then
+    systemctl restart "$ARGO_SERVICE"
+    refresh_argo_domain || true
+    build_argo_share_files || true
+    save_state
+  fi
+  refresh_subscription_service
   green "服务已重启"
 }
 
@@ -1662,38 +3049,76 @@ show_logs() {
     return
   fi
 
-  echo "========== xray 日志（最近 50 行） =========="
-  journalctl -u xray -n 50 --no-pager 2>/dev/null || true
-  echo
-  echo "========== nginx 错误日志（最近 50 行） =========="
-  if [[ -f /var/log/nginx/error.log ]]; then
-    tail -n 50 /var/log/nginx/error.log || true
-  else
-    echo "未找到 /var/log/nginx/error.log"
+  if has_vless_install || has_argo_install; then
+    echo "========== xray 日志（最近 50 行） =========="
+    journalctl -u xray -n 50 --no-pager 2>/dev/null || true
   fi
 
-  if [[ "${HY2_ENABLED:-0}" == "1" ]]; then
+  if has_vless_install; then
+    echo
+    echo "========== nginx 错误日志（最近 50 行） =========="
+    if [[ -f /var/log/nginx/error.log ]]; then
+      tail -n 50 /var/log/nginx/error.log || true
+    else
+      echo "未找到 /var/log/nginx/error.log"
+    fi
+  fi
+
+  if has_hy2_install; then
     echo
     echo "========== Hysteria2 日志（最近 50 行） =========="
     journalctl -u "$HY2_SERVICE" -n 50 --no-pager 2>/dev/null || true
   fi
+
+  if has_anytls_install; then
+    echo
+    echo "========== AnyTLS / mihomo 日志（最近 50 行） =========="
+    journalctl -u "$MIHOMO_ANYTLS_SERVICE" -n 50 --no-pager 2>/dev/null || true
+  fi
+
+  if has_argo_install; then
+    echo
+    echo "========== Argo / cloudflared 日志（最近 50 行） =========="
+    journalctl -u "$ARGO_SERVICE" -n 50 --no-pager 2>/dev/null || true
+  fi
+
+  if has_subscription_service; then
+    echo
+    echo "========== 智能订阅服务日志（最近 50 行） =========="
+    journalctl -u "$SUB_SERVICE" -n 50 --no-pager 2>/dev/null || true
+  fi
 }
 
 prompt_install_profile() {
-  local choice
+  local choice token
   INSTALL_WANT_VLESS="0"
   INSTALL_WANT_HY2="0"
+  INSTALL_WANT_ANYTLS="0"
+  INSTALL_WANT_ARGO="0"
 
   cat <<'EOF'
 请选择本次安装内容：
-1) 仅安装 / 重装 VLESS-XHTTP-REALITY
-2) 仅安装 / 重装 Hysteria2
-3) 同时安装 / 重装 VLESS + Hysteria2
+1) VLESS-XHTTP-REALITY
+2) Hysteria2
+3) AnyTLS（mihomo / Clash 系）
+4) Argo / Cloudflare Quick Tunnel
+5) VLESS + Hysteria2 + AnyTLS
+6) VLESS + Hysteria2 + AnyTLS + Argo
 0) 返回
-EOF
-  read -r -p "请选择 [0-3]: " choice
 
-  case "$choice" in
+可输入单项，也可逗号组合，例如：1,2,4
+EOF
+  read -r -p "请选择 [0-6] 或组合: " choice
+  choice="${choice//，/,}"
+  choice="${choice//,/ }"
+
+  [[ -z "$choice" || "$choice" == "0" ]] && return
+
+  for token in $choice; do
+    token="${token#,}"
+    token="${token%,}"
+    [[ -z "$token" ]] && continue
+    case "$token" in
     1)
       INSTALL_WANT_VLESS="1"
       ;;
@@ -1701,12 +3126,27 @@ EOF
       INSTALL_WANT_HY2="1"
       ;;
     3)
+      INSTALL_WANT_ANYTLS="1"
+      ;;
+    4)
+      INSTALL_WANT_ARGO="1"
+      ;;
+    5)
       INSTALL_WANT_VLESS="1"
       INSTALL_WANT_HY2="1"
+      INSTALL_WANT_ANYTLS="1"
+      ;;
+    6)
+      INSTALL_WANT_VLESS="1"
+      INSTALL_WANT_HY2="1"
+      INSTALL_WANT_ANYTLS="1"
+      INSTALL_WANT_ARGO="1"
       ;;
     *)
+      yellow "忽略无效选项: $token"
       ;;
-  esac
+    esac
+  done
 }
 
 full_install() {
@@ -1728,7 +3168,7 @@ full_install() {
   fi
 
   prompt_install_profile
-  if [[ "$INSTALL_WANT_VLESS" != "1" && "$INSTALL_WANT_HY2" != "1" ]]; then
+  if [[ "$INSTALL_WANT_VLESS" != "1" && "$INSTALL_WANT_HY2" != "1" && "$INSTALL_WANT_ANYTLS" != "1" && "$INSTALL_WANT_ARGO" != "1" ]]; then
     return
   fi
 
@@ -1762,6 +3202,16 @@ full_install() {
   if [[ "$INSTALL_WANT_HY2" == "1" ]]; then
     yellow "将安装 / 重装 Hysteria2（随机高位 UDP 端口）"
     yellow "将按严格证书模式使用域名证书与高位 UDP 端口"
+  fi
+
+  if [[ "$INSTALL_WANT_ANYTLS" == "1" ]]; then
+    yellow "将安装 / 重装 AnyTLS（mihomo 内核，随机高位 TCP 端口）"
+    yellow "AnyTLS 将导出 mihomo / Clash YAML，并写入智能订阅（客户端兼容性以实际内核为准）"
+  fi
+
+  if [[ "$INSTALL_WANT_ARGO" == "1" ]]; then
+    yellow "将安装 / 重装 Argo（Cloudflare Quick Tunnel + VLESS-WS）"
+    yellow "Quick Tunnel 不需要 Cloudflare 账号，但 trycloudflare.com 域名重启后可能变化。"
   fi
 
   backup_existing_files
@@ -1798,6 +3248,14 @@ full_install() {
     install_hysteria2_core
   fi
 
+  if [[ "$INSTALL_WANT_ANYTLS" == "1" ]]; then
+    install_anytls_core
+  fi
+
+  if [[ "$INSTALL_WANT_ARGO" == "1" ]]; then
+    install_argo_core
+  fi
+
   save_state
   if has_vless_install; then
     build_client_files
@@ -1805,6 +3263,14 @@ full_install() {
   if has_hy2_install; then
     build_hysteria2_share_files
   fi
+  if has_anytls_install; then
+    build_anytls_share_files
+  fi
+  if has_argo_install; then
+    build_argo_share_files || true
+  fi
+  install_subscription_service || refresh_subscription_service
+  save_state
   build_combined_subscription_files || true
   disarm_auto_rollback
 
@@ -1834,7 +3300,7 @@ reset_node_identity() {
   write_xray_config
   save_state
   build_client_files
-  build_combined_subscription_files || true
+  refresh_subscription_service
   disarm_auto_rollback
 
   green "身份参数已重置"
@@ -1869,9 +3335,17 @@ renew_cert() {
     --key-file "${SSL_DIR}/private.key" \
     --reloadcmd "systemctl reload nginx || true"
 
-  systemctl restart nginx
-  if [[ "${HY2_ENABLED:-0}" == "1" ]]; then
+  if has_vless_install; then
+    systemctl restart nginx
+  fi
+  if has_hy2_install; then
     systemctl restart "$HY2_SERVICE"
+  fi
+  if has_anytls_install; then
+    systemctl restart "$MIHOMO_ANYTLS_SERVICE"
+  fi
+  if has_subscription_service; then
+    systemctl restart "$SUB_SERVICE"
   fi
   green "证书已续签 / 重装完成"
 }
@@ -1881,8 +3355,8 @@ uninstall_all() {
 
   require_root
 
-  yellow "将删除本脚本生成的 xray/nginx 配置与分享文件"
-  yellow "不会自动卸载 xray/nginx 软件包"
+  yellow "将删除本脚本生成的 xray/nginx/hysteria2/anytls/argo/订阅 配置与分享文件"
+  yellow "不会自动卸载 xray/nginx/hysteria/mihomo/cloudflared 二进制或软件包"
   read -r -p "确认卸载？[y/N]: " ans
   [[ "$ans" =~ ^[Yy]$ ]] || return
 
@@ -1904,13 +3378,20 @@ uninstall_all() {
 
   stop_all_related
   systemctl disable --now "$HY2_SERVICE" >/dev/null 2>&1 || true
+  systemctl disable --now "$MIHOMO_ANYTLS_SERVICE" >/dev/null 2>&1 || true
+  systemctl disable --now "$SUB_SERVICE" >/dev/null 2>&1 || true
+  systemctl disable --now "$ARGO_SERVICE" >/dev/null 2>&1 || true
   clear_hy2_port_hopping_rules
 
   rm -f "$XRAY_CFG" "$NGINX_CFG" "$NGINX_REALIP_CFG" "$CLIENT_JSON" "$SHARE_TXT" "$SUB_RAW_TXT" "$SUB_B64_TXT" "$NODE_QR_PNG" \
-    "$HY2_CLIENT_YAML" "$HY2_CLIENT_OFFICIAL_YAML" "$HY2_CLIENT_SINGBOX_JSON" "$HY2_SHARE_TXT" "$HY2_SUB_RAW_TXT" "$HY2_SUB_B64_TXT" "$HY2_QR_PNG" \
-    "$COMBO_SUB_RAW_TXT" "$COMBO_SUB_B64_TXT"
+    "$HY2_CLIENT_YAML" "$HY2_CLIENT_OFFICIAL_YAML" "$HY2_CLIENT_SINGBOX_JSON" "$HY2_SHARE_TXT" "$HY2_SUB_RAW_TXT" "$HY2_SUB_NOHOP_RAW_TXT" "$HY2_SUB_B64_TXT" "$HY2_QR_PNG" \
+    "$ANYTLS_CLIENT_YAML" "$ANYTLS_SHARE_TXT" "$ANYTLS_SUB_RAW_TXT" "$ANYTLS_SUB_B64_TXT" "$ANYTLS_QR_PNG" \
+    "$ARGO_SHARE_TXT" "$ARGO_SUB_RAW_TXT" "$ARGO_SUB_B64_TXT" "$ARGO_QR_PNG" \
+    "$SUB_SERVER_SCRIPT" "$COMBO_SUB_RAW_TXT" "$COMBO_SUB_B64_TXT"
+  rm -f "/etc/systemd/system/${MIHOMO_ANYTLS_SERVICE}" "/etc/systemd/system/${SUB_SERVICE}" "/etc/systemd/system/${ARGO_SERVICE}"
   rm -rf /etc/hysteria
-  rm -rf "$WEB_ROOT" "$SSL_DIR" "$STATE_DIR"
+  rm -rf "$MIHOMO_ANYTLS_DIR" "$SUBSCRIPTION_DIR" "$WEB_ROOT" "$SSL_DIR" "$STATE_DIR"
+  systemctl daemon-reload >/dev/null 2>&1 || true
 
   green "卸载完成（仅清理本脚本生成内容）"
 }
@@ -1923,7 +3404,7 @@ Usage:
   ./scripts/install.sh --version
 
 This script opens an interactive menu for:
-  1) Install / reinstall (choose VLESS / HY2 / BOTH)
+  1) Install / reinstall (choose VLESS / HY2 / AnyTLS / Argo / combinations)
   2) Renew certificate
   3) Show node info + URL + QR
   4) Show service status
@@ -1940,7 +3421,7 @@ menu() {
     clear
     cat <<EOF
 =============================================
-       VLESS + Hysteria2 一键脚本
+      VLESS + HY2 + AnyTLS + Argo 一键脚本
 =============================================
 1) 全新安装 / 重装
 2) 重签 / 续签证书
