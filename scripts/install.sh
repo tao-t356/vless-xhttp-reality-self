@@ -1429,6 +1429,8 @@ show_node_info() {
     echo "$sub_url"
     echo "${sub_url}?target=clash"
     echo "${sub_url}?target=v2rayn"
+    echo "${sub_url}?target=base64"
+    echo "${sub_url}?target=shadowrocket"
     echo "${sub_url}?target=raw"
     echo "${sub_url}?target=html"
     echo
@@ -2019,11 +2021,13 @@ EOF
     server: $(yaml_quote "$DOMAIN")
     port: 443
     uuid: $(yaml_quote "$UUID")
-    encryption: none
+    encryption: ""
     network: xhttp
     tls: true
     udp: true
-    xudp: true
+    packet-encoding: xudp
+    alpn:
+      - h2
     servername: $(yaml_quote "$DOMAIN")
     client-fingerprint: chrome
     reality-opts:
@@ -2098,7 +2102,7 @@ EOF
     server: $(yaml_quote "$ARGO_DOMAIN")
     port: 443
     uuid: $(yaml_quote "$ARGO_UUID")
-    encryption: none
+    encryption: ""
     network: ws
     tls: true
     udp: true
@@ -2697,6 +2701,8 @@ show_combined_subscription() {
     echo "智能订阅链接: $sub_url"
     echo "Clash/mihomo: ${sub_url}?target=clash"
     echo "v2rayN/Base64: ${sub_url}?target=v2rayn"
+    echo "Base64: ${sub_url}?target=base64"
+    echo "Shadowrocket: ${sub_url}?target=shadowrocket"
     echo "Raw URI: ${sub_url}?target=raw"
   fi
   echo
