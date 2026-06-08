@@ -2188,11 +2188,9 @@ write_uri_subscription_raw() {
   fi
 
   if has_argo_install; then
-    refresh_argo_domain || true
+    resolve_argo_domain "1" || true
     if [[ -n "${ARGO_DOMAIN:-}" ]]; then
-      if [[ ! -f "$ARGO_SUB_RAW_TXT" ]]; then
-        build_argo_share_files || true
-      fi
+      build_argo_share_files || true
       if [[ -f "$ARGO_SUB_RAW_TXT" ]]; then
         sed '/^[[:space:]]*$/d' "$ARGO_SUB_RAW_TXT" >> "$out_file"
       else
@@ -2307,7 +2305,7 @@ EOF
   fi
 
   if has_argo_install; then
-    refresh_argo_domain || true
+    resolve_argo_domain "1" || true
     if [[ -n "${ARGO_DOMAIN:-}" ]]; then
       name="$NODE_NAME_ARGO"
       proxies+=("$name")
@@ -2671,25 +2669,87 @@ WantedBy=multi-user.target
 EOF
 }
 
-refresh_argo_domain() {
-  local active_since found i invocation_id journal_args=() max_attempts="${1:-20}"
-  ARGO_DOMAIN=""
+extract_argo_domain_from_text() {
+  grep -Eo 'https?://[A-Za-z0-9-]+\.trycloudflare\.com|[A-Za-z0-9-]+\.trycloudflare\.com' \
+    | sed -E 's#^https?://##' \
+    | tail -n 1
+}
 
-  invocation_id="$(systemctl show -p InvocationID --value "$ARGO_SERVICE" 2>/dev/null || true)"
-  if [[ -n "$invocation_id" && "$invocation_id" != "n/a" ]]; then
-    journal_args=("_SYSTEMD_INVOCATION_ID=${invocation_id}")
-  else
-    active_since="$(systemctl show -p ActiveEnterTimestamp --value "$ARGO_SERVICE" 2>/dev/null || true)"
-    if [[ -n "$active_since" && "$active_since" != "n/a" ]]; then
-      journal_args=(--since "$active_since")
+read_argo_domain_from_journal() {
+  local found
+  found="$(journalctl "$@" --no-pager 2>/dev/null | extract_argo_domain_from_text || true)"
+  [[ -n "$found" ]] || return 1
+  printf '%s\n' "$found"
+}
+
+read_argo_domain_from_existing_files() {
+  local found
+
+  if [[ -f "$ARGO_SUB_RAW_TXT" ]]; then
+    found="$(extract_argo_domain_from_text < "$ARGO_SUB_RAW_TXT" || true)"
+    if [[ -n "$found" ]]; then
+      printf '%s\n' "$found"
+      return 0
     fi
   fi
 
+  if [[ -f "$ARGO_SHARE_TXT" ]]; then
+    found="$(extract_argo_domain_from_text < "$ARGO_SHARE_TXT" || true)"
+    if [[ -n "$found" ]]; then
+      printf '%s\n' "$found"
+      return 0
+    fi
+  fi
+
+  return 1
+}
+
+resolve_argo_domain() {
+  local allow_existing_fallback="${1:-1}" found max_attempts="${2:-}"
+
+  if [[ -z "$max_attempts" ]]; then
+    if [[ "$allow_existing_fallback" == "1" ]]; then
+      max_attempts="2"
+    else
+      max_attempts="20"
+    fi
+  fi
+
+  refresh_argo_domain "$max_attempts" || true
+  if [[ -z "${ARGO_DOMAIN:-}" && "$allow_existing_fallback" == "1" ]]; then
+    found="$(read_argo_domain_from_existing_files || true)"
+    if [[ -n "$found" ]]; then
+      ARGO_DOMAIN="$found"
+    fi
+  fi
+
+  [[ -n "${ARGO_DOMAIN:-}" ]]
+}
+
+refresh_argo_domain() {
+  local active_since found i invocation_id max_attempts="${1:-20}" previous_domain="${ARGO_DOMAIN:-}"
+
+  invocation_id="$(systemctl show -p InvocationID --value "$ARGO_SERVICE" 2>/dev/null || true)"
+  active_since="$(systemctl show -p ActiveEnterTimestamp --value "$ARGO_SERVICE" 2>/dev/null || true)"
+
   for i in $(seq 1 "$max_attempts"); do
-    found="$(journalctl -u "$ARGO_SERVICE" "${journal_args[@]}" --no-pager 2>/dev/null \
-      | grep -Eo 'https://[A-Za-z0-9.-]+\.trycloudflare\.com' \
-      | tail -n 1 \
-      | sed 's#^https://##' || true)"
+    found=""
+
+    if [[ -n "$invocation_id" && "$invocation_id" != "n/a" ]]; then
+      found="$(read_argo_domain_from_journal -u "$ARGO_SERVICE" "_SYSTEMD_INVOCATION_ID=${invocation_id}" || true)"
+    fi
+
+    if [[ -z "$found" && -n "$active_since" && "$active_since" != "n/a" ]]; then
+      found="$(read_argo_domain_from_journal -u "$ARGO_SERVICE" --since "$active_since" || true)"
+    fi
+
+    if [[ -z "$found" ]]; then
+      found="$(read_argo_domain_from_journal -u "$ARGO_SERVICE" -n 500 || true)"
+    fi
+
+    if [[ -z "$found" ]]; then
+      found="$(systemctl status "$ARGO_SERVICE" -l --no-pager 2>/dev/null | extract_argo_domain_from_text || true)"
+    fi
 
     if [[ -n "$found" ]]; then
       ARGO_DOMAIN="$found"
@@ -2699,6 +2759,7 @@ refresh_argo_domain() {
     sleep 2
   done
 
+  ARGO_DOMAIN="$previous_domain"
   return 1
 }
 
@@ -2740,14 +2801,15 @@ restart_argo_with_tuning() {
 }
 
 build_argo_share_files() {
-  local uri
+  local allow_existing_fallback="${1:-1}" uri
 
-  ARGO_DOMAIN=""
-  refresh_argo_domain || true
+  resolve_argo_domain "$allow_existing_fallback" || true
 
   if [[ -z "${ARGO_DOMAIN:-}" ]]; then
     yellow "暂未从 cloudflared 日志中获取到 Argo 域名。"
-    rm -f "$ARGO_SHARE_TXT" "$ARGO_SUB_RAW_TXT" "$ARGO_SUB_B64_TXT" "$ARGO_QR_PNG"
+    if [[ "$allow_existing_fallback" != "1" ]]; then
+      rm -f "$ARGO_SHARE_TXT" "$ARGO_SUB_RAW_TXT" "$ARGO_SUB_B64_TXT" "$ARGO_QR_PNG"
+    fi
     return 1
   fi
 
@@ -2791,7 +2853,7 @@ install_argo_core() {
     yellow "cloudflared 已启动，但暂未抓到 trycloudflare.com 域名；稍后可在节点信息里刷新查看。"
   fi
 
-  build_argo_share_files || true
+  build_argo_share_files "0" || true
 }
 
 install_argo() {
@@ -2860,7 +2922,7 @@ apply_argo_tuning() {
   if ! restart_argo_with_tuning "$protocol" "$edge_ip_version"; then
     yellow "cloudflared 已重启，但暂未抓到 trycloudflare.com 域名；稍后可再次查看节点信息。"
   fi
-  build_argo_share_files || true
+  build_argo_share_files "0" || true
   save_state
   refresh_subscription_service
 
@@ -2926,7 +2988,7 @@ auto_tune_argo_core() {
   if [[ -z "$best_ms" ]]; then
     red "自动优选失败：所有组合都未测出有效结果，恢复原参数。"
     restart_argo_with_tuning "$old_protocol" "$old_edge" 10 || true
-    build_argo_share_files || true
+    build_argo_share_files "0" || true
     save_state
     if [[ "$refresh_sub" == "1" ]]; then
       refresh_subscription_service
@@ -2945,7 +3007,7 @@ auto_tune_argo_core() {
     yellow "最佳组合已写入，但暂未抓到新域名；稍后可再次刷新节点信息。"
   fi
 
-  build_argo_share_files || true
+  build_argo_share_files "0" || true
   save_state
   if [[ "$refresh_sub" == "1" ]]; then
     refresh_subscription_service
@@ -2976,8 +3038,6 @@ refresh_argo_node() {
     return
   fi
 
-  ARGO_DOMAIN=""
-  refresh_argo_domain || true
   build_argo_share_files || true
   save_state
   refresh_subscription_service
@@ -3540,8 +3600,9 @@ restart_services() {
   fi
   if has_argo_install; then
     systemctl restart "$ARGO_SERVICE"
+    ARGO_DOMAIN=""
     refresh_argo_domain || true
-    build_argo_share_files || true
+    build_argo_share_files "0" || true
     save_state
   fi
   refresh_subscription_service
