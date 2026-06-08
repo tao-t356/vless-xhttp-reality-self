@@ -35,8 +35,8 @@
 - 支持额外启用 **AnyTLS / mihomo / 随机高位 TCP 端口**
 - AnyTLS 复用同一域名和证书
 - AnyTLS 导出 mihomo / Clash YAML，也导出 `anytls://` URI
-- 支持额外启用 **Argo / Cloudflare Quick Tunnel / VLESS-WS**
-- Argo 不需要 Cloudflare 账号，使用 `trycloudflare.com` 临时域名
+- 支持额外启用 **Argo / Cloudflare Tunnel / VLESS-WS**
+- Argo 默认使用 `trycloudflare.com` 临时域名；也支持 Cloudflare Named Tunnel Token 固定域名
 - 自动生成智能订阅 HTTPS 服务：
   - 主链接按客户端 `User-Agent` 尽量自动返回合适格式
   - 支持 Clash / mihomo / Stash YAML
@@ -75,10 +75,11 @@
   - 使用有效域名证书
   - `sni=你的域名`
   - 导出完整 mihomo / Clash YAML 与标准 `anytls://密码@域名:端口/?sni=域名&insecure=0` URI
-- Argo 默认走“临时隧道优先”导出：
+- Argo 默认走“临时隧道优先”导出，也可切换固定域名：
   - cloudflared 独立 systemd 服务
   - 本地 Xray 增加 VLESS-WS 入站
   - Cloudflare Quick Tunnel 转发到本机高位端口
+  - Named Tunnel Token 模式使用你的 Cloudflare 固定域名
   - 导出 VLESS-WS-TLS URI
   - 安装 / 重装时自动优选 `quic/http2` 与 `IPv4/IPv6/auto`，用于测试 VPS 到 Cloudflare 边缘的延迟
 - 自动输出简洁节点信息：
@@ -106,13 +107,13 @@ flowchart TD
   E --> F["Nginx fake site"]
   G["Hysteria2 Client"] --> H["High UDP / Hysteria2"]
   I["mihomo / Clash Client"] --> J["High TCP / AnyTLS"]
-  K["Cloudflare Edge"] --> L["cloudflared Quick Tunnel"]
+  K["Cloudflare Edge"] --> L["cloudflared Tunnel"]
   L --> M["127.0.0.1 High TCP / VLESS-WS"]
   N["Clash / v2rayN / Shadowrocket"] --> O["High HTTPS / Smart Subscription"]
 ```
 
 > AnyTLS 当前不和 REALITY 组合；脚本按 mihomo 支持方式使用证书 TLS，并单独监听随机高位 TCP 端口。
-> Argo 使用 Cloudflare Quick Tunnel，`trycloudflare.com` 域名是临时域名，服务重启后可能变化。
+> Argo 默认使用 Cloudflare Quick Tunnel，`trycloudflare.com` 域名是临时域名，服务重启后可能变化。需要固定域名时，使用 Cloudflare Named Tunnel Token 模式。
 > 默认安装选项 `7` 会通过 XanMod 官方源安装 `linux-xanmod-x64v3`，用于获得 XanMod 内置的 BBRv3。新内核必须重启 VPS 后才会生效；脚本会保留旧内核，并检测 CPU 是否满足 x86-64-v3，避免明显不兼容的机器硬装。
 
 ## 功能菜单
@@ -130,13 +131,36 @@ flowchart TD
 0) 退出
 ```
 
-## Argo 自动优选
+## Argo 模式
 
-Argo 节点里显示的 `443` 是客户端连接 `trycloudflare.com` 的 Cloudflare 入口端口，不占用 VPS 公网 `443`。VPS 上实际监听的是 `127.0.0.1:随机高位端口`，由 cloudflared 转发到本机 Xray VLESS-WS 入站。
+Argo 节点里显示的 `443` 是客户端连接 Cloudflare 入口端口，不占用 VPS 公网 `443`。VPS 上实际监听的是 `127.0.0.1:本地端口`，由 cloudflared 转发到本机 Xray VLESS-WS 入站。
 
-选择安装 Argo 时，脚本会自动依次测试 `quic/http2` 与 `IPv4/IPv6/auto`，然后保留本轮延迟最低的组合，不需要安装后再单独选择。
+默认不提供 Token 时，脚本使用 Cloudflare Quick Tunnel：
 
-每次安装 / 重装 Quick Tunnel 都会生成新的 `trycloudflare.com` 域名，需要使用最终输出的 Argo 节点或订阅。这个优选只影响 VPS 到 Cloudflare 的隧道链路；客户端到 Cloudflare 的入口仍建议在客户端侧另行测速。
+- 不需要 Cloudflare 账号
+- 域名由 Cloudflare 分配为 `trycloudflare.com`
+- 服务重启或重装后域名可能变化
+- 脚本会自动优选 `quic/http2` 与 `IPv4/IPv6/auto`
+
+需要固定域名时，先在 Cloudflare Zero Trust 创建 Named Tunnel，并把 Public Hostname 指向本机服务：
+
+```text
+Public Hostname: argo.example.com
+Service: http://127.0.0.1:8888
+```
+
+然后运行脚本前带上 Token 和固定域名：
+
+```bash
+export ARGO_TOKEN='你的 Cloudflare Tunnel Token'
+export ARGO_FIXED_DOMAIN='argo.example.com'
+export ARGO_LOCAL_PORT=8888
+bash <(curl -fsSL https://raw.githubusercontent.com/tao-t356/vless-xhttp-reality-self/main/scripts/install.sh)
+```
+
+兼容 ArgoX 常见变量名：`ARGO_AUTH` 可替代 `ARGO_TOKEN`，`ARGO_DOMAIN` 可替代 `ARGO_FIXED_DOMAIN`。
+
+Named Tunnel Token 模式不会抓取 `trycloudflare.com`，也不会运行 Quick Tunnel 自动优选；节点和订阅会直接使用 `ARGO_FIXED_DOMAIN`。
 
 ## 智能订阅
 
@@ -199,6 +223,7 @@ bash <(curl -fsSL https://raw.githubusercontent.com/tao-t356/vless-xhttp-reality
 /var/www/vless-xhttp-reality-self
 /etc/ssl/vless-xhttp-reality-self
 /etc/vless-xhttp-reality-self/install.env
+/etc/vless-xhttp-reality-self/argo.env
 /root/vless-xhttp-reality-self-client.json
 /root/vless-xhttp-reality-self-share.txt
 /root/vless-xhttp-reality-self-subscription-raw.txt
@@ -262,7 +287,7 @@ bash <(curl -fsSL https://raw.githubusercontent.com/tao-t356/vless-xhttp-reality
 - mihomo 当前不支持 AnyTLS + REALITY 组合
 - 智能订阅的自动识别基于客户端 `User-Agent`；识别不准时请使用 `?target=...` 强制指定
 - 智能订阅服务监听随机高位 HTTPS 端口，需要手动放行服务器防火墙和云安全组
-- Argo 使用 Cloudflare Quick Tunnel，`trycloudflare.com` 域名不是稳定域名；如需固定域名，后续应改为 Cloudflare Named Tunnel / token 模式
+- Argo 默认 Quick Tunnel 的 `trycloudflare.com` 域名不是稳定域名；固定域名需使用 Cloudflare Named Tunnel Token 模式，并在 Cloudflare 后台把 Public Hostname 指向脚本显示的本地端口
 - 当前节点信息输出偏向 SSH 终端展示
 
 ## 仓库结构
@@ -307,6 +332,7 @@ bash <(curl -fsSL https://raw.githubusercontent.com/tao-t356/vless-xhttp-reality
 - [mihomo AnyTLS proxy](https://github.com/MetaCubeX/Meta-Docs/blob/main/docs/config/proxies/anytls.ru.md)
 - [AnyTLS reference implementation](https://github.com/anytls/anytls-go)
 - [Cloudflare Quick Tunnels](https://developers.cloudflare.com/cloudflare-one/connections/connect-networks/do-more-with-tunnels/trycloudflare/)
+- [Cloudflare Named Tunnel](https://developers.cloudflare.com/cloudflare-one/networks/connectors/cloudflare-tunnel/get-started/create-remote-tunnel/)
 - [cloudflared GitHub](https://github.com/cloudflare/cloudflared)
 
 ## License
