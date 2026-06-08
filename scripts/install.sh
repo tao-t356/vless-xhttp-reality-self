@@ -4,6 +4,11 @@ set -Eeuo pipefail
 APP_NAME="vless-xhttp-reality-self"
 APP_VERSION="0.18.0"
 
+NODE_NAME_VLESS="vless+xhttp-reality"
+NODE_NAME_HY2="hy2"
+NODE_NAME_ANYTLS="anytls"
+NODE_NAME_ARGO="argo"
+
 STATE_DIR="/etc/${APP_NAME}"
 STATE_FILE="${STATE_DIR}/install.env"
 
@@ -1488,7 +1493,7 @@ anytls_uri() {
   local e_pass e_sni e_label
   e_pass="$(urlenc "$ANYTLS_PASSWORD")"
   e_sni="$(urlenc "$ANYTLS_TLS_SNI")"
-  e_label="$(urlenc "${DOMAIN}-anytls")"
+  e_label="$(urlenc "$NODE_NAME_ANYTLS")"
   printf 'anytls://%s@%s:%s/?sni=%s&insecure=0#%s' \
     "$e_pass" "$ANYTLS_SERVER_ADDR" "$ANYTLS_PORT" "$e_sni" "$e_label"
 }
@@ -1498,7 +1503,7 @@ argo_uri() {
   e_sni="$(urlenc "$ARGO_DOMAIN")"
   e_host="$(urlenc "$ARGO_DOMAIN")"
   e_path="$(urlenc "$ARGO_WS_PATH")"
-  e_label="$(urlenc "${DOMAIN}-argo")"
+  e_label="$(urlenc "$NODE_NAME_ARGO")"
   printf 'vless://%s@%s:443?encryption=none&security=tls&sni=%s&fp=chrome&type=ws&host=%s&path=%s#%s' \
     "$ARGO_UUID" "$ARGO_DOMAIN" "$e_sni" "$e_host" "$e_path" "$e_label"
 }
@@ -1525,7 +1530,7 @@ build_client_files() {
   e_sni="$(urlenc "$DOMAIN")"
   e_pbk="$(urlenc "$PUBLIC_KEY")"
   e_sid="$(urlenc "$SHORT_ID")"
-  e_label="$(urlenc "${DOMAIN}-xhttp-self")"
+  e_label="$(urlenc "$NODE_NAME_VLESS")"
 
   cat > "$CLIENT_JSON" <<EOF
 {
@@ -1598,15 +1603,15 @@ show_node_info() {
     return
   fi
 
-  if has_vless_install && [[ ! -f "$CLIENT_JSON" || ! -f "$SHARE_TXT" ]]; then
+  if has_vless_install; then
     build_client_files
   fi
 
-  if has_hy2_install && [[ ! -f "$HY2_SHARE_TXT" || ! -f "$HY2_CLIENT_YAML" ]]; then
+  if has_hy2_install; then
     build_hysteria2_share_files
   fi
 
-  if has_anytls_install && [[ ! -f "$ANYTLS_SHARE_TXT" || ! -f "$ANYTLS_CLIENT_YAML" ]]; then
+  if has_anytls_install; then
     build_anytls_share_files
   fi
 
@@ -1842,7 +1847,7 @@ EOF
 
 build_anytls_share_files() {
   local label
-  label="${DOMAIN}-anytls"
+  label="$NODE_NAME_ANYTLS"
 
   cat > "$ANYTLS_CLIENT_YAML" <<EOF
 mixed-port: 7890
@@ -2014,7 +2019,7 @@ build_hysteria2_share_files() {
   pin_sha256="$(calc_cert_pin_sha256)"
   pubkey_pin_sha256="$(calc_cert_public_key_pin_sha256)"
   e_auth="$(urlenc "$HY2_PASSWORD")"
-  e_label="$(urlenc "${DOMAIN}-hy2")"
+  e_label="$(urlenc "$NODE_NAME_HY2")"
   uri="hysteria2://${e_auth}@${HY2_SERVER_ADDR}:${HY2_PORT},${HY2_PORT_RANGE}/?insecure=1&sni=${HY2_TLS_SNI}"
   nohop_uri="hysteria2://${e_auth}@${HY2_SERVER_ADDR}:${HY2_PORT}/?insecure=1&sni=${HY2_TLS_SNI}"
   if [[ "${HY2_OBFS_ENABLED:-0}" == "1" ]]; then
@@ -2232,7 +2237,7 @@ proxies:
 EOF
 
   if has_vless_install; then
-    name="${DOMAIN}-xhttp-reality"
+    name="$NODE_NAME_VLESS"
     proxies+=("$name")
     cat >> "$SUB_CLASH_YAML" <<EOF
   - name: $(yaml_quote "$name")
@@ -2258,7 +2263,7 @@ EOF
   fi
 
   if has_hy2_install; then
-    name="${DOMAIN}-hy2"
+    name="$NODE_NAME_HY2"
     proxies+=("$name")
     cat >> "$SUB_CLASH_YAML" <<EOF
   - name: $(yaml_quote "$name")
@@ -2283,7 +2288,7 @@ EOF
   fi
 
   if has_anytls_install; then
-    name="${DOMAIN}-anytls"
+    name="$NODE_NAME_ANYTLS"
     proxies+=("$name")
     cat >> "$SUB_CLASH_YAML" <<EOF
   - name: $(yaml_quote "$name")
@@ -2304,7 +2309,7 @@ EOF
   if has_argo_install; then
     refresh_argo_domain || true
     if [[ -n "${ARGO_DOMAIN:-}" ]]; then
-      name="${DOMAIN}-argo"
+      name="$NODE_NAME_ARGO"
       proxies+=("$name")
       cat >> "$SUB_CLASH_YAML" <<EOF
   - name: $(yaml_quote "$name")
@@ -3151,15 +3156,15 @@ show_combined_subscription() {
     return
   fi
 
-  if has_vless_install && [[ ! -f "$CLIENT_JSON" || ! -f "$SHARE_TXT" || ! -f "$SUB_RAW_TXT" || ! -f "$SUB_B64_TXT" ]]; then
+  if has_vless_install; then
     build_client_files
   fi
 
-  if has_hy2_install && [[ ! -f "$HY2_SHARE_TXT" || ! -f "$HY2_SUB_RAW_TXT" || ! -f "$HY2_SUB_B64_TXT" ]]; then
+  if has_hy2_install; then
     build_hysteria2_share_files
   fi
 
-  if has_anytls_install && [[ ! -f "$ANYTLS_SHARE_TXT" || ! -f "$ANYTLS_CLIENT_YAML" ]]; then
+  if has_anytls_install; then
     build_anytls_share_files
   fi
 
