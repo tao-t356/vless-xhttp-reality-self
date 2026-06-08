@@ -68,6 +68,7 @@ ARGO_SUB_B64_TXT="/root/${APP_NAME}-argo-subscription-base64.txt"
 ARGO_QR_PNG="/root/${APP_NAME}-argo-node-qr.png"
 
 BACKUP_ROOT="/root/${APP_NAME}-backup"
+BBR_SYSCTL="/etc/sysctl.d/99-${APP_NAME}-bbr.conf"
 
 DEFAULT_TARGET_PORT="8443"
 TARGET_PORT="$DEFAULT_TARGET_PORT"
@@ -766,10 +767,43 @@ check_ports_before_install() {
 install_packages() {
   export DEBIAN_FRONTEND=noninteractive
   apt-get update
-  apt-get install -y curl socat openssl nginx jq ca-certificates python3 qrencode iptables nftables gzip cron || \
-    apt-get install -y curl socat openssl nginx jq ca-certificates python3 qrencode iptables nftables gzip
+  apt-get install -y curl socat openssl nginx jq ca-certificates python3 qrencode iptables nftables gzip cron kmod procps || \
+    apt-get install -y curl socat openssl nginx jq ca-certificates python3 qrencode iptables nftables gzip kmod procps
   if command -v systemctl >/dev/null 2>&1; then
     systemctl enable --now cron >/dev/null 2>&1 || systemctl enable --now crond >/dev/null 2>&1 || true
+  fi
+  enable_bbr
+}
+
+enable_bbr() {
+  local cc qdisc available
+
+  if ! command -v sysctl >/dev/null 2>&1; then
+    yellow "未找到 sysctl，已跳过 BBR 启用。"
+    return 0
+  fi
+
+  modprobe tcp_bbr >/dev/null 2>&1 || true
+  available="$(sysctl -n net.ipv4.tcp_available_congestion_control 2>/dev/null || true)"
+  if ! printf '%s\n' "$available" | grep -qw bbr; then
+    yellow "当前内核未提供 BBR，已跳过。可用拥塞控制: ${available:-unknown}"
+    return 0
+  fi
+
+  cat > "$BBR_SYSCTL" <<EOF
+net.core.default_qdisc = fq
+net.ipv4.tcp_congestion_control = bbr
+EOF
+
+  sysctl -w net.core.default_qdisc=fq >/dev/null 2>&1 || true
+  sysctl -w net.ipv4.tcp_congestion_control=bbr >/dev/null 2>&1 || true
+
+  cc="$(sysctl -n net.ipv4.tcp_congestion_control 2>/dev/null || true)"
+  qdisc="$(sysctl -n net.core.default_qdisc 2>/dev/null || true)"
+  if [[ "$cc" == "bbr" ]]; then
+    green "BBR 已启用：tcp_congestion_control=${cc}, default_qdisc=${qdisc:-unknown}"
+  else
+    yellow "BBR 配置已写入，但当前生效值为: ${cc:-unknown}"
   fi
 }
 
@@ -1114,6 +1148,7 @@ write_xray_config() {
       "streamSettings": {
         "network": "xhttp",
         "xhttpSettings": {
+          "mode": "stream-one",
           "path": "$XHTTP_PATH"
         }
       },
@@ -1314,6 +1349,7 @@ build_client_files() {
         "network": "xhttp",
         "security": "reality",
         "xhttpSettings": {
+          "mode": "stream-one",
           "path": "$XHTTP_PATH"
         },
         "realitySettings": {
@@ -1329,7 +1365,7 @@ build_client_files() {
 }
 EOF
 
-  uri="vless://${UUID}@${DOMAIN}:443?encryption=none&security=reality&sni=${e_sni}&fp=chrome&pbk=${e_pbk}&sid=${e_sid}&type=xhttp&path=${e_path}#${e_label}"
+  uri="vless://${UUID}@${DOMAIN}:443?encryption=none&security=reality&sni=${e_sni}&fp=chrome&pbk=${e_pbk}&sid=${e_sid}&type=xhttp&mode=stream-one&path=${e_path}#${e_label}"
 
   cat > "$SHARE_TXT" <<EOF
 domain: $DOMAIN
@@ -1386,22 +1422,12 @@ show_node_info() {
     echo "[VLESS URL]"
     sed -n '/^=== VLESS URI ===$/ {n;p;}' "$SHARE_TXT"
     echo
-    if command -v qrencode >/dev/null 2>&1 && [[ -f "$SUB_RAW_TXT" ]]; then
-      echo "----- VLESS 二维码 -----"
-      qrencode -t ANSIUTF8 < "$SUB_RAW_TXT" || true
-      echo
-    fi
   fi
 
   if has_hy2_install; then
     echo "[Hysteria2 URL]"
     sed -n '/^=== Hysteria2 URI ===$/ {n;p;}' "$HY2_SHARE_TXT"
     echo
-    if command -v qrencode >/dev/null 2>&1 && [[ -f "$HY2_SUB_RAW_TXT" ]]; then
-      echo "----- Hysteria2 二维码 -----"
-      qrencode -t ANSIUTF8 < "$HY2_SUB_RAW_TXT" || true
-      echo
-    fi
   fi
 
   if has_anytls_install; then
@@ -1409,10 +1435,6 @@ show_node_info() {
     if [[ -f "$ANYTLS_SUB_RAW_TXT" ]]; then
       sed -n '1p' "$ANYTLS_SUB_RAW_TXT"
     fi
-    echo "server: ${ANYTLS_SERVER_ADDR}:${ANYTLS_PORT}"
-    echo "sni: ${ANYTLS_TLS_SNI}"
-    echo "client yaml: ${ANYTLS_CLIENT_YAML}"
-    echo "note: 需要放行 TCP ${ANYTLS_PORT}，域名应直连服务器 IP（Cloudflare DNS-only/灰云）"
     echo
   fi
 
@@ -1423,9 +1445,6 @@ show_node_info() {
     else
       yellow "暂未获取到 trycloudflare.com 域名，请查看 cloudflared 日志。"
     fi
-    echo "tunnel: ${ARGO_DOMAIN:-pending}"
-    echo "local: 127.0.0.1:${ARGO_LOCAL_PORT}"
-    echo "path: ${ARGO_WS_PATH}"
     echo
   fi
 
@@ -1434,15 +1453,12 @@ show_node_info() {
     sub_url="$(subscription_url)"
     echo "[智能订阅链接]"
     echo "$sub_url"
-    echo "${sub_url}?target=clash"
-    echo "${sub_url}?target=v2rayn"
-    echo "${sub_url}?target=base64"
-    echo "${sub_url}?target=shadowrocket"
-    echo "${sub_url}?target=raw"
-    echo "${sub_url}?target=html"
     echo
-    echo "订阅文件: ${SUBSCRIPTION_DIR}"
-    echo
+    if command -v qrencode >/dev/null 2>&1 && [[ -n "$sub_url" ]]; then
+      echo "----- 智能订阅二维码 -----"
+      printf '%s' "$sub_url" | qrencode -t ANSIUTF8 || true
+      echo
+    fi
   elif [[ -f "$COMBO_SUB_RAW_TXT" || -f "$COMBO_SUB_B64_TXT" ]]; then
     echo "[本地合并订阅文件]"
     echo "raw: $COMBO_SUB_RAW_TXT"
@@ -1742,17 +1758,10 @@ show_anytls_node_info() {
   fi
 
   cyan "============== AnyTLS 节点信息 =============="
-  cat "$ANYTLS_SHARE_TXT"
-  echo
-  echo "订阅 URI 文件: $ANYTLS_SUB_RAW_TXT"
-  echo "订阅 Base64 文件: $ANYTLS_SUB_B64_TXT"
-  echo "节点二维码 PNG: $ANYTLS_QR_PNG"
-  echo
-  echo "----- AnyTLS URI Base64 -----"
-  cat "$ANYTLS_SUB_B64_TXT"
-  echo
-  echo
-  yellow "提示：完整 mihomo / Clash YAML 见: $ANYTLS_CLIENT_YAML"
+  echo "[AnyTLS URL / mihomo YAML]"
+  if [[ -f "$ANYTLS_SUB_RAW_TXT" ]]; then
+    sed -n '1p' "$ANYTLS_SUB_RAW_TXT"
+  fi
   cyan "============================================="
 }
 
@@ -2041,6 +2050,7 @@ EOF
       short-id: $(yaml_quote "$SHORT_ID")
     xhttp-opts:
       path: $(yaml_quote "$XHTTP_PATH")
+      mode: stream-one
       host: $(yaml_quote "$DOMAIN")
 EOF
   fi
@@ -2619,15 +2629,12 @@ show_argo_node_info() {
   save_state
 
   cyan "============== Argo 节点信息 =============="
-  if [[ -f "$ARGO_SHARE_TXT" ]]; then
-    cat "$ARGO_SHARE_TXT"
+  echo "[Argo / Cloudflare Tunnel URL]"
+  if [[ -f "$ARGO_SUB_RAW_TXT" ]]; then
+    sed -n '1p' "$ARGO_SUB_RAW_TXT"
   else
     yellow "暂未获取到 trycloudflare.com 域名，请查看 cloudflared 日志。"
   fi
-  echo
-  echo "订阅原文文件: $ARGO_SUB_RAW_TXT"
-  echo "订阅 Base64 文件: $ARGO_SUB_B64_TXT"
-  echo "节点二维码 PNG: $ARGO_QR_PNG"
   cyan "==========================================="
 }
 
@@ -2906,9 +2913,8 @@ show_hysteria2_node_info() {
   fi
 
   cyan "============== Hysteria2 节点信息 =============="
-  cat "$HY2_SHARE_TXT"
-  echo
-  cyan "二维码/订阅：请在菜单选择 3 查看（含全部节点与智能订阅）"
+  echo "[Hysteria2 URL]"
+  sed -n '/^=== Hysteria2 URI ===$/ {n;p;}' "$HY2_SHARE_TXT"
   cyan "==============================================="
 }
 
@@ -3234,7 +3240,7 @@ uninstall_menu() {
 }
 
 show_status() {
-  local xray_status nginx_status hy2_status anytls_status sub_status argo_status tcp_ports
+  local bbr_cc bbr_qdisc xray_status nginx_status hy2_status anytls_status sub_status argo_status tcp_ports
 
   load_state || true
 
@@ -3244,6 +3250,8 @@ show_status() {
   anytls_status="$(systemctl is-active "$MIHOMO_ANYTLS_SERVICE" 2>/dev/null || true)"
   sub_status="$(systemctl is-active "$SUB_SERVICE" 2>/dev/null || true)"
   argo_status="$(systemctl is-active "$ARGO_SERVICE" 2>/dev/null || true)"
+  bbr_cc="$(sysctl -n net.ipv4.tcp_congestion_control 2>/dev/null || true)"
+  bbr_qdisc="$(sysctl -n net.core.default_qdisc 2>/dev/null || true)"
 
   echo "version      : ${APP_VERSION}"
   echo "install_mode : ${INSTALL_MODE:-unknown}"
@@ -3261,6 +3269,8 @@ show_status() {
   echo "anytls       : ${anytls_status:-unknown}"
   echo "subscription : ${sub_status:-unknown}"
   echo "argo         : ${argo_status:-unknown}"
+  echo "tcp_cc       : ${bbr_cc:-unknown}"
+  echo "qdisc        : ${bbr_qdisc:-unknown}"
   echo
 
   if command -v xray >/dev/null 2>&1; then
@@ -3680,7 +3690,7 @@ uninstall_all() {
     "$HY2_CLIENT_YAML" "$HY2_CLIENT_OFFICIAL_YAML" "$HY2_CLIENT_SINGBOX_JSON" "$HY2_SHARE_TXT" "$HY2_SUB_RAW_TXT" "$HY2_SUB_NOHOP_RAW_TXT" "$HY2_SUB_B64_TXT" "$HY2_QR_PNG" \
     "$ANYTLS_CLIENT_YAML" "$ANYTLS_SHARE_TXT" "$ANYTLS_SUB_RAW_TXT" "$ANYTLS_SUB_B64_TXT" "$ANYTLS_QR_PNG" \
     "$ARGO_SHARE_TXT" "$ARGO_SUB_RAW_TXT" "$ARGO_SUB_B64_TXT" "$ARGO_QR_PNG" \
-    "$SUB_SERVER_SCRIPT" "$COMBO_SUB_RAW_TXT" "$COMBO_SUB_B64_TXT"
+    "$SUB_SERVER_SCRIPT" "$COMBO_SUB_RAW_TXT" "$COMBO_SUB_B64_TXT" "$BBR_SYSCTL"
   rm -f "/etc/systemd/system/${MIHOMO_ANYTLS_SERVICE}" "/etc/systemd/system/${SUB_SERVICE}" "/etc/systemd/system/${ARGO_SERVICE}"
   rm -rf /etc/hysteria
   rm -rf "$MIHOMO_ANYTLS_DIR" "$SUBSCRIPTION_DIR" "$WEB_ROOT" "$SSL_DIR" "$STATE_DIR"

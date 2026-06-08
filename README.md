@@ -26,8 +26,9 @@
 - 自动部署本机伪装站
 - 安装前自动备份旧配置
 - 自动检测并迁移现有 **Nginx 443 网站** 到 `127.0.0.1:8443`
+- 安装时自动启用当前内核支持的 **BBR + fq**
 - `443` 使用 REALITY
-- 内部通过 `fallback -> @xhttp`
+- 内部通过 `fallback -> @xhttp`，XHTTP 显式使用 `stream-one`
 - 支持额外启用 **Hysteria2 / 随机高位 UDP 端口**
 - Hysteria2 复用同一域名和证书
 - Hysteria2 支持可选 **obfs(salamander)**
@@ -78,15 +79,14 @@
   - Cloudflare Quick Tunnel 转发到本机高位端口
   - 导出 VLESS-WS-TLS URI
   - 安装 / 重装时自动优选 `quic/http2` 与 `IPv4/IPv6/auto`，用于测试 VPS 到 Cloudflare 边缘的延迟
-- 自动输出节点 URL
-- 在同一个“节点信息”页面同时展示：
+- 自动输出简洁节点信息：
   - VLESS URL
   - Hysteria2 URL
-  - AnyTLS URL / mihomo YAML 路径
+  - AnyTLS URL
   - Argo URL
   - 智能订阅链接
-  - 对应二维码
-- 自动生成节点二维码 PNG，并支持终端显示二维码
+  - 智能订阅二维码
+- 自动生成各节点二维码 PNG，终端默认只显示智能订阅二维码
 - 同域名重装优先复用现有证书，避免重复申请触发限流
 - 提供重启服务与查看日志菜单
 - 维护操作失败时自动回滚到最近备份
@@ -111,6 +111,7 @@ flowchart TD
 
 > AnyTLS 当前不和 REALITY 组合；脚本按 mihomo 支持方式使用证书 TLS，并单独监听随机高位 TCP 端口。
 > Argo 使用 Cloudflare Quick Tunnel，`trycloudflare.com` 域名是临时域名，服务重启后可能变化。
+> BBR 会启用当前内核支持的 `bbr + fq`；脚本不会自动替换第三方 BBRv3 内核，避免 VPS 重启后失联。
 
 ## 功能菜单
 
