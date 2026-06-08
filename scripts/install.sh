@@ -2266,12 +2266,6 @@ EOF
     server: $(yaml_quote "$HY2_SERVER_ADDR")
     port: ${HY2_PORT}
 EOF
-    if [[ -n "${HY2_PORT_RANGE:-}" ]]; then
-      cat >> "$SUB_CLASH_YAML" <<EOF
-    ports: $(yaml_quote "$HY2_PORT_RANGE")
-    hop-interval: 30
-EOF
-    fi
     cat >> "$SUB_CLASH_YAML" <<EOF
     password: $(yaml_quote "$HY2_PASSWORD")
     sni: $(yaml_quote "$HY2_TLS_SNI")

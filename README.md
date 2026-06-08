@@ -59,7 +59,8 @@
   - 有效域名证书
   - `sni=你的域名`
   - `URI / YAML 默认使用 insecure=true`
-  - 随机高位 UDP 端口范围（真端口跳跃）
+  - 官方 / 高级客户端配置保留随机高位 UDP 端口范围（真端口跳跃）
+  - 智能订阅里的 Clash / mihomo YAML 默认使用单端口兼容模式
   - 适合严格证书校验
   - 额外输出 `No Hop / v2rayN Import` 兼容链接
 - Hysteria2 服务端默认补充：
@@ -253,7 +254,7 @@ bash <(curl -fsSL https://raw.githubusercontent.com/tao-t356/vless-xhttp-reality
 - Hysteria2 当前使用 **password auth**
 - Hysteria2 现支持可选 `obfs: salamander`
 - Hysteria2 现额外导出 `pinSHA256` 与桌面端友好配置
-- Hysteria2 当前默认更偏向桌面客户端兼容模式
+- Hysteria2 当前默认更偏向桌面客户端兼容模式；Clash / mihomo 智能订阅默认不启用端口跳跃
 - AnyTLS 当前使用 mihomo 作为服务端内核
 - AnyTLS 已导出 `anytls://` URI，但不同客户端对 AnyTLS URI 的支持程度不同；Clash / mihomo YAML 仍是优先推荐方式
 - AnyTLS 是客户端直连随机高位 TCP 端口，云安全组/系统防火墙必须放行该端口
