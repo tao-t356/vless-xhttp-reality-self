@@ -2461,7 +2461,7 @@ EOF
 }
 
 refresh_argo_domain() {
-  local active_since found i invocation_id journal_args=()
+  local active_since found i invocation_id journal_args=() max_attempts="${1:-20}"
   ARGO_DOMAIN=""
 
   invocation_id="$(systemctl show -p InvocationID --value "$ARGO_SERVICE" 2>/dev/null || true)"
@@ -2474,7 +2474,7 @@ refresh_argo_domain() {
     fi
   fi
 
-  for i in $(seq 1 20); do
+  for i in $(seq 1 "$max_attempts"); do
     found="$(journalctl -u "$ARGO_SERVICE" "${journal_args[@]}" --no-pager 2>/dev/null \
       | grep -Eo 'https://[A-Za-z0-9.-]+\.trycloudflare\.com' \
       | tail -n 1 \
@@ -2489,6 +2489,43 @@ refresh_argo_domain() {
   done
 
   return 1
+}
+
+measure_argo_latency_ms() {
+  local samples="${1:-2}" i seconds ms best=""
+
+  if [[ -z "${ARGO_DOMAIN:-}" || -z "${ARGO_WS_PATH:-}" ]]; then
+    return 1
+  fi
+
+  for i in $(seq 1 "$samples"); do
+    seconds="$(curl -k -o /dev/null -sS --connect-timeout 3 --max-time 8 \
+      -w '%{time_total}' "https://${ARGO_DOMAIN}${ARGO_WS_PATH}" 2>/dev/null || true)"
+    if [[ "$seconds" =~ ^[0-9]+([.][0-9]+)?$ ]]; then
+      ms="$(awk -v t="$seconds" 'BEGIN { printf "%d", (t * 1000) + 0.5 }')"
+      if [[ -z "$best" || "$ms" -lt "$best" ]]; then
+        best="$ms"
+      fi
+    fi
+    sleep 1
+  done
+
+  [[ -n "$best" ]] || return 1
+  printf '%s\n' "$best"
+}
+
+restart_argo_with_tuning() {
+  local protocol="$1" edge_ip_version="$2" domain_attempts="${3:-20}"
+
+  ARGO_PROTOCOL="$protocol"
+  ARGO_EDGE_IP_VERSION="$edge_ip_version"
+  normalize_argo_tuning
+  ARGO_DOMAIN=""
+
+  write_argo_service
+  systemctl daemon-reload
+  systemctl restart "$ARGO_SERVICE"
+  refresh_argo_domain "$domain_attempts"
 }
 
 build_argo_share_files() {
@@ -2612,10 +2649,7 @@ apply_argo_tuning() {
   yellow "将切换 Argo: protocol=${ARGO_PROTOCOL}, edge-ip-version=${ARGO_EDGE_IP_VERSION}"
   yellow "Quick Tunnel 重启后会换 trycloudflare.com 域名，客户端需要重新导入新节点。"
 
-  write_argo_service
-  systemctl daemon-reload
-  systemctl restart "$ARGO_SERVICE"
-  if ! refresh_argo_domain; then
+  if ! restart_argo_with_tuning "$protocol" "$edge_ip_version"; then
     yellow "cloudflared 已重启，但暂未抓到 trycloudflare.com 域名；稍后可再次查看节点信息。"
   fi
   build_argo_share_files || true
@@ -2623,6 +2657,91 @@ apply_argo_tuning() {
   refresh_subscription_service
 
   green "Argo 优选参数已切换"
+  echo
+  show_argo_node_info
+}
+
+auto_tune_argo() {
+  local best_edge="" best_ms="" best_protocol="" combo edge ip_label ms old_edge old_protocol protocol
+  local combos=(
+    "quic auto"
+    "quic 4"
+    "quic 6"
+    "http2 auto"
+    "http2 4"
+    "http2 6"
+  )
+
+  require_root
+
+  if ! load_state || ! has_argo_install; then
+    red "未检测到 Argo 安装记录"
+    return
+  fi
+
+  normalize_argo_tuning
+  old_protocol="$ARGO_PROTOCOL"
+  old_edge="$ARGO_EDGE_IP_VERSION"
+
+  yellow "开始自动优选 Argo。"
+  yellow "脚本会逐个重启 Quick Tunnel 测速，完成后自动保留最低延迟组合。"
+  yellow "测速只代表 VPS 到 Cloudflare Tunnel 这一段；客户端本地线路仍可能有差异。"
+  echo
+
+  for combo in "${combos[@]}"; do
+    read -r protocol edge <<< "$combo"
+    case "$edge" in
+      4) ip_label="IPv4" ;;
+      6) ip_label="IPv6" ;;
+      *) ip_label="auto" ;;
+    esac
+
+    yellow "测试 ${protocol} + ${ip_label} ..."
+    if ! restart_argo_with_tuning "$protocol" "$edge" 10; then
+      yellow "  跳过：未获取到 trycloudflare.com 域名。"
+      continue
+    fi
+
+    ms="$(measure_argo_latency_ms 2 || true)"
+    if [[ -z "$ms" ]]; then
+      yellow "  跳过：测速失败。"
+      continue
+    fi
+
+    echo "  测得延迟：${ms} ms"
+    if [[ -z "$best_ms" || "$ms" -lt "$best_ms" ]]; then
+      best_ms="$ms"
+      best_protocol="$protocol"
+      best_edge="$edge"
+    fi
+  done
+
+  echo
+  if [[ -z "$best_ms" ]]; then
+    red "自动优选失败：所有组合都未测出有效结果，恢复原参数。"
+    restart_argo_with_tuning "$old_protocol" "$old_edge" 10 || true
+    build_argo_share_files || true
+    save_state
+    refresh_subscription_service
+    return
+  fi
+
+  case "$best_edge" in
+    4) ip_label="IPv4" ;;
+    6) ip_label="IPv6" ;;
+    *) ip_label="auto" ;;
+  esac
+
+  yellow "最佳组合：${best_protocol} + ${ip_label}，本轮最低 ${best_ms} ms。"
+  if ! restart_argo_with_tuning "$best_protocol" "$best_edge"; then
+    yellow "最佳组合已写入，但暂未抓到新域名；稍后可再次刷新节点信息。"
+  fi
+
+  build_argo_share_files || true
+  save_state
+  refresh_subscription_service
+
+  green "Argo 自动优选完成"
   echo
   show_argo_node_info
 }
@@ -2643,7 +2762,7 @@ refresh_argo_node() {
   show_argo_node_info
 }
 
-argo_tuning_menu() {
+argo_manual_tuning_menu() {
   local choice
 
   if ! load_state || ! has_argo_install; then
@@ -2655,7 +2774,7 @@ argo_tuning_menu() {
 
   echo "当前 Argo 参数：protocol=${ARGO_PROTOCOL}, edge-ip-version=${ARGO_EDGE_IP_VERSION}"
   echo
-  echo "请选择 Argo 优选组合："
+  echo "高级手动切换："
   echo "1) quic  + auto"
   echo "2) quic  + IPv4"
   echo "3) quic  + IPv6"
@@ -2674,6 +2793,32 @@ argo_tuning_menu() {
     5) apply_argo_tuning "http2" "4" ;;
     6) apply_argo_tuning "http2" "6" ;;
     7) refresh_argo_node ;;
+    *) ;;
+  esac
+}
+
+argo_tuning_menu() {
+  local choice
+
+  if ! load_state || ! has_argo_install; then
+    red "未检测到 Argo 安装记录"
+    return
+  fi
+
+  normalize_argo_tuning
+
+  echo "当前 Argo 参数：protocol=${ARGO_PROTOCOL}, edge-ip-version=${ARGO_EDGE_IP_VERSION}"
+  echo
+  echo "1) 自动优选并应用（推荐）"
+  echo "2) 仅刷新 Argo 域名 / 分享 / 订阅"
+  echo "3) 高级手动切换"
+  echo "0) 返回"
+  read -r -p "请选择 [0-3]: " choice
+
+  case "$choice" in
+    1) auto_tune_argo ;;
+    2) refresh_argo_node ;;
+    3) argo_manual_tuning_menu ;;
     *) ;;
   esac
 }
