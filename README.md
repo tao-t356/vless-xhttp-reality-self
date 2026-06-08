@@ -26,7 +26,7 @@
 - 自动部署本机伪装站
 - 安装前自动备份旧配置
 - 自动检测并迁移现有 **Nginx 443 网站** 到 `127.0.0.1:8443`
-- 默认一键安装会尝试强制安装 **XanMod x64v3 / BBRv3** 内核，并启用 `bbr + fq`
+- 默认一键安装会尝试强制安装 **XanMod x64v3 / BBRv3** 内核，并自动应用 TCP/BBR 调优
 - `443` 使用 REALITY
 - 内部通过 `fallback -> @xhttp`，XHTTP 显式使用 `stream-one`
 - 支持额外启用 **Hysteria2 / 随机高位 UDP 端口**
