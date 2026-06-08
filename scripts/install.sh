@@ -116,6 +116,8 @@ ARGO_LOCAL_PORT=""
 ARGO_UUID=""
 ARGO_WS_PATH=""
 ARGO_DOMAIN=""
+ARGO_PROTOCOL="quic"
+ARGO_EDGE_IP_VERSION="auto"
 AUTO_ROLLBACK_ARMED="0"
 ROLLBACK_IN_PROGRESS="0"
 
@@ -240,6 +242,8 @@ save_state() {
       printf 'ARGO_UUID=%q\n' "$ARGO_UUID"
       printf 'ARGO_WS_PATH=%q\n' "$ARGO_WS_PATH"
       printf 'ARGO_DOMAIN=%q\n' "$ARGO_DOMAIN"
+      printf 'ARGO_PROTOCOL=%q\n' "$ARGO_PROTOCOL"
+      printf 'ARGO_EDGE_IP_VERSION=%q\n' "$ARGO_EDGE_IP_VERSION"
     } > "$STATE_FILE"
   chmod 600 "$STATE_FILE"
 }
@@ -2415,9 +2419,30 @@ generate_argo_identity() {
   ARGO_WS_PATH="/argo-$(openssl rand -hex 8)"
   pick_argo_local_port
   ARGO_DOMAIN=""
+  ARGO_PROTOCOL="${ARGO_PROTOCOL:-quic}"
+  ARGO_EDGE_IP_VERSION="${ARGO_EDGE_IP_VERSION:-auto}"
+}
+
+normalize_argo_tuning() {
+  case "${ARGO_PROTOCOL:-quic}" in
+    quic|http2|auto) ;;
+    *) ARGO_PROTOCOL="quic" ;;
+  esac
+
+  case "${ARGO_EDGE_IP_VERSION:-auto}" in
+    4|6|auto) ;;
+    *) ARGO_EDGE_IP_VERSION="auto" ;;
+  esac
 }
 
 write_argo_service() {
+  local edge_arg=""
+  normalize_argo_tuning
+
+  if [[ "${ARGO_EDGE_IP_VERSION:-auto}" != "auto" ]]; then
+    edge_arg=" --edge-ip-version ${ARGO_EDGE_IP_VERSION}"
+  fi
+
   cat > "/etc/systemd/system/${ARGO_SERVICE}" <<EOF
 [Unit]
 Description=${APP_NAME} Cloudflare Quick Tunnel
@@ -2426,7 +2451,7 @@ Wants=network-online.target
 
 [Service]
 Type=simple
-ExecStart=${CLOUDFLARED_BIN} tunnel --no-autoupdate --url http://127.0.0.1:${ARGO_LOCAL_PORT}
+ExecStart=${CLOUDFLARED_BIN} tunnel --no-autoupdate --protocol ${ARGO_PROTOCOL:-quic}${edge_arg} --url http://127.0.0.1:${ARGO_LOCAL_PORT}
 Restart=always
 RestartSec=5s
 
@@ -2436,10 +2461,21 @@ EOF
 }
 
 refresh_argo_domain() {
-  local i found
+  local active_since found i invocation_id journal_args=()
+  ARGO_DOMAIN=""
+
+  invocation_id="$(systemctl show -p InvocationID --value "$ARGO_SERVICE" 2>/dev/null || true)"
+  if [[ -n "$invocation_id" && "$invocation_id" != "n/a" ]]; then
+    journal_args=("_SYSTEMD_INVOCATION_ID=${invocation_id}")
+  else
+    active_since="$(systemctl show -p ActiveEnterTimestamp --value "$ARGO_SERVICE" 2>/dev/null || true)"
+    if [[ -n "$active_since" && "$active_since" != "n/a" ]]; then
+      journal_args=(--since "$active_since")
+    fi
+  fi
 
   for i in $(seq 1 20); do
-    found="$(journalctl -u "$ARGO_SERVICE" -n 120 --no-pager 2>/dev/null \
+    found="$(journalctl -u "$ARGO_SERVICE" "${journal_args[@]}" --no-pager 2>/dev/null \
       | grep -Eo 'https://[A-Za-z0-9.-]+\.trycloudflare\.com' \
       | tail -n 1 \
       | sed 's#^https://##' || true)"
@@ -2458,10 +2494,12 @@ refresh_argo_domain() {
 build_argo_share_files() {
   local uri
 
+  ARGO_DOMAIN=""
   refresh_argo_domain || true
 
   if [[ -z "${ARGO_DOMAIN:-}" ]]; then
     yellow "暂未从 cloudflared 日志中获取到 Argo 域名。"
+    rm -f "$ARGO_SHARE_TXT" "$ARGO_SUB_RAW_TXT" "$ARGO_SUB_B64_TXT" "$ARGO_QR_PNG"
     return 1
   fi
 
@@ -2471,6 +2509,8 @@ build_argo_share_files() {
 domain: $DOMAIN
 cloudflareTunnel: ${ARGO_DOMAIN}
 localPort: ${ARGO_LOCAL_PORT}
+protocol: ${ARGO_PROTOCOL:-quic}
+edgeIpVersion: ${ARGO_EDGE_IP_VERSION:-auto}
 uuid: ${ARGO_UUID}
 wsPath: ${ARGO_WS_PATH}
 client: VLESS over WebSocket + TLS
@@ -2538,10 +2578,8 @@ show_argo_node_info() {
     return
   fi
 
-  if [[ -z "${ARGO_DOMAIN:-}" || ! -f "$ARGO_SHARE_TXT" || ! -f "$ARGO_SUB_RAW_TXT" ]]; then
-    build_argo_share_files || true
-    save_state
-  fi
+  build_argo_share_files || true
+  save_state
 
   cyan "============== Argo 节点信息 =============="
   if [[ -f "$ARGO_SHARE_TXT" ]]; then
@@ -2554,6 +2592,90 @@ show_argo_node_info() {
   echo "订阅 Base64 文件: $ARGO_SUB_B64_TXT"
   echo "节点二维码 PNG: $ARGO_QR_PNG"
   cyan "==========================================="
+}
+
+apply_argo_tuning() {
+  local protocol="$1" edge_ip_version="$2"
+
+  require_root
+
+  if ! load_state || ! has_argo_install; then
+    red "未检测到 Argo 安装记录"
+    return
+  fi
+
+  ARGO_PROTOCOL="$protocol"
+  ARGO_EDGE_IP_VERSION="$edge_ip_version"
+  normalize_argo_tuning
+  ARGO_DOMAIN=""
+
+  yellow "将切换 Argo: protocol=${ARGO_PROTOCOL}, edge-ip-version=${ARGO_EDGE_IP_VERSION}"
+  yellow "Quick Tunnel 重启后会换 trycloudflare.com 域名，客户端需要重新导入新节点。"
+
+  write_argo_service
+  systemctl daemon-reload
+  systemctl restart "$ARGO_SERVICE"
+  if ! refresh_argo_domain; then
+    yellow "cloudflared 已重启，但暂未抓到 trycloudflare.com 域名；稍后可再次查看节点信息。"
+  fi
+  build_argo_share_files || true
+  save_state
+  refresh_subscription_service
+
+  green "Argo 优选参数已切换"
+  echo
+  show_argo_node_info
+}
+
+refresh_argo_node() {
+  require_root
+
+  if ! load_state || ! has_argo_install; then
+    red "未检测到 Argo 安装记录"
+    return
+  fi
+
+  ARGO_DOMAIN=""
+  refresh_argo_domain || true
+  build_argo_share_files || true
+  save_state
+  refresh_subscription_service
+  show_argo_node_info
+}
+
+argo_tuning_menu() {
+  local choice
+
+  if ! load_state || ! has_argo_install; then
+    red "未检测到 Argo 安装记录"
+    return
+  fi
+
+  normalize_argo_tuning
+
+  echo "当前 Argo 参数：protocol=${ARGO_PROTOCOL}, edge-ip-version=${ARGO_EDGE_IP_VERSION}"
+  echo
+  echo "请选择 Argo 优选组合："
+  echo "1) quic  + auto"
+  echo "2) quic  + IPv4"
+  echo "3) quic  + IPv6"
+  echo "4) http2 + auto"
+  echo "5) http2 + IPv4"
+  echo "6) http2 + IPv6"
+  echo "7) 仅刷新 Argo 域名 / 分享 / 订阅"
+  echo "0) 返回"
+  read -r -p "请选择 [0-7]: " choice
+
+  case "$choice" in
+    1) apply_argo_tuning "quic" "auto" ;;
+    2) apply_argo_tuning "quic" "4" ;;
+    3) apply_argo_tuning "quic" "6" ;;
+    4) apply_argo_tuning "http2" "auto" ;;
+    5) apply_argo_tuning "http2" "4" ;;
+    6) apply_argo_tuning "http2" "6" ;;
+    7) refresh_argo_node ;;
+    *) ;;
+  esac
 }
 
 build_combined_subscription_files() {
@@ -2843,6 +2965,8 @@ uninstall_argo() {
   ARGO_UUID=""
   ARGO_WS_PATH=""
   ARGO_DOMAIN=""
+  ARGO_PROTOCOL="quic"
+  ARGO_EDGE_IP_VERSION="auto"
   write_xray_config || true
   save_state
   refresh_subscription_service
@@ -2970,6 +3094,8 @@ show_status() {
   echo "sub_port     : ${SUB_PORT:-unknown}"
   echo "argo_local   : ${ARGO_LOCAL_PORT:-unknown}"
   echo "argo_domain  : ${ARGO_DOMAIN:-pending}"
+  echo "argo_proto   : ${ARGO_PROTOCOL:-quic}"
+  echo "argo_edge_ip : ${ARGO_EDGE_IP_VERSION:-auto}"
   echo "xray         : ${xray_status:-unknown}"
   echo "nginx        : ${nginx_status:-unknown}"
   echo "hysteria2    : ${hy2_status:-unknown}"
@@ -3417,6 +3543,7 @@ This script opens an interactive menu for:
   7) Reset parameters
   8) Restore latest backup
   9) Uninstall
+  10) Argo tuning / refresh
 EOF
 }
 
@@ -3436,10 +3563,11 @@ menu() {
 7) 重置参数
 8) 恢复最近备份
 9) 卸载
+10) Argo 优选 / 刷新
 0) 退出
 =============================================
 EOF
-    read -r -p "请选择 [0-9]: " choice
+    read -r -p "请选择 [0-10]: " choice
     case "$choice" in
       1) full_install; pause ;;
       2) renew_cert; pause ;;
@@ -3450,6 +3578,7 @@ EOF
       7) reset_menu; pause ;;
       8) restore_latest_backup; pause ;;
       9) uninstall_menu; pause ;;
+      10) argo_tuning_menu; pause ;;
       0) exit 0 ;;
       *) yellow "无效选项"; pause ;;
     esac
