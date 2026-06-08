@@ -2,7 +2,7 @@
 set -Eeuo pipefail
 
 APP_NAME="vless-xhttp-reality-self"
-APP_VERSION="0.16.0"
+APP_VERSION="0.17.0"
 
 STATE_DIR="/etc/${APP_NAME}"
 STATE_FILE="${STATE_DIR}/install.env"
@@ -69,6 +69,9 @@ ARGO_QR_PNG="/root/${APP_NAME}-argo-node-qr.png"
 
 BACKUP_ROOT="/root/${APP_NAME}-backup"
 BBR_SYSCTL="/etc/sysctl.d/99-${APP_NAME}-bbr.conf"
+XANMOD_KEYRING="/etc/apt/keyrings/xanmod-archive-keyring.gpg"
+XANMOD_APT_LIST="/etc/apt/sources.list.d/xanmod-release.list"
+XANMOD_BBRV3_PACKAGE="linux-xanmod-x64v3"
 
 DEFAULT_TARGET_PORT="8443"
 TARGET_PORT="$DEFAULT_TARGET_PORT"
@@ -119,6 +122,7 @@ ARGO_WS_PATH=""
 ARGO_DOMAIN=""
 ARGO_PROTOCOL="quic"
 ARGO_EDGE_IP_VERSION="auto"
+BBRV3_REBOOT_REQUIRED="0"
 AUTO_ROLLBACK_ARMED="0"
 ROLLBACK_IN_PROGRESS="0"
 
@@ -767,12 +771,124 @@ check_ports_before_install() {
 install_packages() {
   export DEBIAN_FRONTEND=noninteractive
   apt-get update
-  apt-get install -y curl socat openssl nginx jq ca-certificates python3 qrencode iptables nftables gzip cron kmod procps || \
-    apt-get install -y curl socat openssl nginx jq ca-certificates python3 qrencode iptables nftables gzip kmod procps
+  apt-get install -y curl socat openssl nginx jq ca-certificates python3 qrencode iptables nftables gzip cron kmod procps gnupg lsb-release || \
+    apt-get install -y curl socat openssl nginx jq ca-certificates python3 qrencode iptables nftables gzip kmod procps gnupg lsb-release
   if command -v systemctl >/dev/null 2>&1; then
     systemctl enable --now cron >/dev/null 2>&1 || systemctl enable --now crond >/dev/null 2>&1 || true
   fi
+  if [[ "${1:-1}" == "1" ]]; then
+    enable_bbr
+  fi
+}
+
+detect_apt_codename() {
+  local codename=""
+
+  if command -v lsb_release >/dev/null 2>&1; then
+    codename="$(lsb_release -sc 2>/dev/null || true)"
+  fi
+
+  if [[ -z "$codename" && -r /etc/os-release ]]; then
+    # shellcheck disable=SC1091
+    source /etc/os-release
+    codename="${VERSION_CODENAME:-${UBUNTU_CODENAME:-}}"
+  fi
+
+  printf '%s' "$codename"
+}
+
+cpu_supports_x86_64_v3() {
+  local flags flag
+  local required_flags=(cx16 lahf_lm popcnt sse4_1 sse4_2 ssse3 avx avx2 bmi1 bmi2 f16c fma abm movbe xsave osxsave)
+
+  [[ "$(uname -m)" == "x86_64" ]] || return 1
+
+  if [[ -x /lib64/ld-linux-x86-64.so.2 ]] && /lib64/ld-linux-x86-64.so.2 --help 2>/dev/null | grep -q 'x86-64-v3 (supported'; then
+    return 0
+  fi
+
+  flags="$(awk -F: '/^flags[[:space:]]*:/ {print " " $2 " "; exit}' /proc/cpuinfo 2>/dev/null || true)"
+  [[ -n "$flags" ]] || return 1
+
+  for flag in "${required_flags[@]}"; do
+    [[ "$flags" == *" $flag "* ]] || return 1
+  done
+}
+
+set_grub_default_first_entry() {
+  local grub_file="/etc/default/grub"
+  local backup_file
+
+  [[ -f "$grub_file" ]] || return 0
+
+  backup_file="${grub_file}.${APP_NAME}.bak.$(date +%Y%m%d%H%M%S)"
+  cp -a "$grub_file" "$backup_file" 2>/dev/null || true
+
+  if grep -q '^GRUB_DEFAULT=' "$grub_file"; then
+    sed -i 's/^GRUB_DEFAULT=.*/GRUB_DEFAULT=0/' "$grub_file"
+  else
+    printf '\nGRUB_DEFAULT=0\n' >> "$grub_file"
+  fi
+
+  if grep -q '^GRUB_SAVEDEFAULT=' "$grub_file"; then
+    sed -i 's/^GRUB_SAVEDEFAULT=.*/GRUB_SAVEDEFAULT=false/' "$grub_file"
+  fi
+}
+
+refresh_grub_config() {
+  if command -v update-grub >/dev/null 2>&1; then
+    update-grub
+  elif command -v grub-mkconfig >/dev/null 2>&1 && [[ -d /boot/grub ]]; then
+    grub-mkconfig -o /boot/grub/grub.cfg
+  else
+    yellow "未找到 update-grub / grub-mkconfig，请确认重启后默认进入新内核。"
+  fi
+}
+
+install_bbrv3_kernel() {
+  local codename current_kernel key_tmp
+
+  current_kernel="$(uname -r 2>/dev/null || true)"
+  if [[ "$current_kernel" == *xanmod* ]] && dpkg-query -W -f='${Status}' "$XANMOD_BBRV3_PACKAGE" 2>/dev/null | grep -q 'install ok installed'; then
+    green "当前已运行 XanMod 内核：${current_kernel}"
+    enable_bbr
+    return 0
+  fi
+
+  if ! cpu_supports_x86_64_v3; then
+    red "当前 CPU / 虚拟化环境不满足 x86-64-v3，不能强制安装 ${XANMOD_BBRV3_PACKAGE}。"
+    red "为避免 VPS 重启后无法启动，本次默认一键安装已停止。"
+    return 1
+  fi
+
+  codename="$(detect_apt_codename)"
+  if [[ -z "$codename" ]]; then
+    red "无法识别 Debian / Ubuntu 发行版代号，不能添加 XanMod 源。"
+    return 1
+  fi
+
+  yellow "正在添加 XanMod 官方源并安装 BBRv3 内核：${XANMOD_BBRV3_PACKAGE}"
+  mkdir -p "$(dirname "$XANMOD_KEYRING")"
+  key_tmp="$(mktemp)"
+  curl -fsSL https://dl.xanmod.org/archive.key -o "$key_tmp"
+  gpg --dearmor --yes -o "$XANMOD_KEYRING" "$key_tmp"
+  rm -f "$key_tmp"
+  chmod 0644 "$XANMOD_KEYRING"
+  printf 'deb [signed-by=%s] http://deb.xanmod.org %s main\n' "$XANMOD_KEYRING" "$codename" > "$XANMOD_APT_LIST"
+
+  apt-get update
+  apt-get install -y "$XANMOD_BBRV3_PACKAGE"
+  set_grub_default_first_entry
+  refresh_grub_config
   enable_bbr
+
+  if [[ "$(uname -r 2>/dev/null || true)" == *xanmod* ]]; then
+    green "BBRv3 / XanMod 内核已生效：$(uname -r)"
+  else
+    BBRV3_REBOOT_REQUIRED="1"
+    yellow "BBRv3 / XanMod 内核已安装，重启 VPS 后才会真正生效。"
+    yellow "建议安装完成、保存节点后执行: reboot"
+  fi
 }
 
 enable_bbr() {
@@ -3240,10 +3356,11 @@ uninstall_menu() {
 }
 
 show_status() {
-  local bbr_cc bbr_qdisc xray_status nginx_status hy2_status anytls_status sub_status argo_status tcp_ports
+  local bbr_cc bbr_qdisc kernel xray_status nginx_status hy2_status anytls_status sub_status argo_status tcp_ports
 
   load_state || true
 
+  kernel="$(uname -r 2>/dev/null || true)"
   xray_status="$(systemctl is-active xray 2>/dev/null || true)"
   nginx_status="$(systemctl is-active nginx 2>/dev/null || true)"
   hy2_status="$(systemctl is-active "$HY2_SERVICE" 2>/dev/null || true)"
@@ -3263,6 +3380,7 @@ show_status() {
   echo "argo_domain  : ${ARGO_DOMAIN:-pending}"
   echo "argo_proto   : ${ARGO_PROTOCOL:-quic}"
   echo "argo_edge_ip : ${ARGO_EDGE_IP_VERSION:-auto}"
+  echo "kernel       : ${kernel:-unknown}"
   echo "xray         : ${xray_status:-unknown}"
   echo "nginx        : ${nginx_status:-unknown}"
   echo "hysteria2    : ${hy2_status:-unknown}"
@@ -3394,6 +3512,7 @@ prompt_install_profile() {
   INSTALL_WANT_HY2="0"
   INSTALL_WANT_ANYTLS="0"
   INSTALL_WANT_ARGO="0"
+  INSTALL_WANT_BBRV3="0"
 
   cat <<'EOF'
 请选择本次安装内容：
@@ -3402,13 +3521,14 @@ prompt_install_profile() {
 3) AnyTLS（mihomo / Clash 系）
 4) Argo / Cloudflare Quick Tunnel
 5) VLESS + Hysteria2 + AnyTLS
-6) VLESS + Hysteria2 + AnyTLS + Argo（推荐，回车默认）
+6) VLESS + Hysteria2 + AnyTLS + Argo（不强制换内核）
+7) VLESS + Hysteria2 + AnyTLS + Argo + BBRv3（推荐，回车默认）
 0) 返回
 
 可输入单项，也可逗号组合，例如：1,2,4
 EOF
-  read -r -p "请选择 [默认: 6] 或组合: " choice
-  choice="${choice:-6}"
+  read -r -p "请选择 [默认: 7] 或组合: " choice
+  choice="${choice:-7}"
   choice="${choice//，/,}"
   choice="${choice//,/ }"
 
@@ -3441,6 +3561,13 @@ EOF
       INSTALL_WANT_HY2="1"
       INSTALL_WANT_ANYTLS="1"
       INSTALL_WANT_ARGO="1"
+      ;;
+    7)
+      INSTALL_WANT_VLESS="1"
+      INSTALL_WANT_HY2="1"
+      INSTALL_WANT_ANYTLS="1"
+      INSTALL_WANT_ARGO="1"
+      INSTALL_WANT_BBRV3="1"
       ;;
     *)
       yellow "忽略无效选项: $token"
@@ -3514,9 +3641,19 @@ full_install() {
     yellow "Quick Tunnel 不需要 Cloudflare 账号，但 trycloudflare.com 域名重启后可能变化。"
   fi
 
+  if [[ "${INSTALL_WANT_BBRV3:-0}" == "1" ]]; then
+    yellow "将强制安装 XanMod x64v3 / BBRv3 内核。"
+    yellow "新内核需要重启 VPS 后才会真正生效，旧内核会保留用于回退。"
+  fi
+
   backup_existing_files
   arm_auto_rollback
-  install_packages
+  if [[ "${INSTALL_WANT_BBRV3:-0}" == "1" ]]; then
+    install_packages "0"
+    install_bbrv3_kernel
+  else
+    install_packages
+  fi
   if [[ "$need_cert_work" == "1" ]]; then
     install_acme
     issue_cert
@@ -3580,6 +3717,10 @@ full_install() {
   green "安装完成"
   echo
   show_node_info
+  if [[ "${BBRV3_REBOOT_REQUIRED:-0}" == "1" ]]; then
+    echo
+    yellow "BBRv3 内核已安装。请保存节点后执行 reboot，重启后菜单 4 可查看 kernel / tcp_cc。"
+  fi
 }
 
 reset_node_identity() {
@@ -3690,7 +3831,7 @@ uninstall_all() {
     "$HY2_CLIENT_YAML" "$HY2_CLIENT_OFFICIAL_YAML" "$HY2_CLIENT_SINGBOX_JSON" "$HY2_SHARE_TXT" "$HY2_SUB_RAW_TXT" "$HY2_SUB_NOHOP_RAW_TXT" "$HY2_SUB_B64_TXT" "$HY2_QR_PNG" \
     "$ANYTLS_CLIENT_YAML" "$ANYTLS_SHARE_TXT" "$ANYTLS_SUB_RAW_TXT" "$ANYTLS_SUB_B64_TXT" "$ANYTLS_QR_PNG" \
     "$ARGO_SHARE_TXT" "$ARGO_SUB_RAW_TXT" "$ARGO_SUB_B64_TXT" "$ARGO_QR_PNG" \
-    "$SUB_SERVER_SCRIPT" "$COMBO_SUB_RAW_TXT" "$COMBO_SUB_B64_TXT" "$BBR_SYSCTL"
+    "$SUB_SERVER_SCRIPT" "$COMBO_SUB_RAW_TXT" "$COMBO_SUB_B64_TXT" "$BBR_SYSCTL" "$XANMOD_APT_LIST" "$XANMOD_KEYRING"
   rm -f "/etc/systemd/system/${MIHOMO_ANYTLS_SERVICE}" "/etc/systemd/system/${SUB_SERVICE}" "/etc/systemd/system/${ARGO_SERVICE}"
   rm -rf /etc/hysteria
   rm -rf "$MIHOMO_ANYTLS_DIR" "$SUBSCRIPTION_DIR" "$WEB_ROOT" "$SSL_DIR" "$STATE_DIR"
