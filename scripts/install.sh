@@ -2,7 +2,7 @@
 set -Eeuo pipefail
 
 APP_NAME="vless-xhttp-reality-self"
-APP_VERSION="0.18.0"
+APP_VERSION="0.18.1"
 
 NODE_NAME_VLESS="vless+xhttp-reality"
 NODE_NAME_HY2="hy2"
@@ -1616,7 +1616,8 @@ show_node_info() {
   fi
 
   if has_argo_install; then
-    build_argo_share_files || true
+    ensure_argo_quick_service
+    build_argo_share_files "0" || true
     save_state
   fi
 
@@ -2188,9 +2189,10 @@ write_uri_subscription_raw() {
   fi
 
   if has_argo_install; then
-    resolve_argo_domain "1" || true
+    ensure_argo_quick_service
+    resolve_argo_domain "0" || true
     if [[ -n "${ARGO_DOMAIN:-}" ]]; then
-      build_argo_share_files || true
+      build_argo_share_files "0" || true
       if [[ -f "$ARGO_SUB_RAW_TXT" ]]; then
         sed '/^[[:space:]]*$/d' "$ARGO_SUB_RAW_TXT" >> "$out_file"
       else
@@ -2305,7 +2307,8 @@ EOF
   fi
 
   if has_argo_install; then
-    resolve_argo_domain "1" || true
+    ensure_argo_quick_service
+    resolve_argo_domain "0" || true
     if [[ -n "${ARGO_DOMAIN:-}" ]]; then
       name="$NODE_NAME_ARGO"
       proxies+=("$name")
@@ -2647,6 +2650,7 @@ normalize_argo_tuning() {
 write_argo_service() {
   local edge_arg=""
   normalize_argo_tuning
+  rm -f "${STATE_DIR}/argo.env"
 
   if [[ "${ARGO_EDGE_IP_VERSION:-auto}" != "auto" ]]; then
     edge_arg=" --edge-ip-version ${ARGO_EDGE_IP_VERSION}"
@@ -2667,6 +2671,31 @@ RestartSec=5s
 [Install]
 WantedBy=multi-user.target
 EOF
+}
+
+argo_service_needs_rewrite() {
+  local service_file="/etc/systemd/system/${ARGO_SERVICE}"
+
+  [[ -f "$service_file" ]] || return 0
+  systemctl is-active --quiet "$ARGO_SERVICE" || return 0
+  grep -Fq -- "--url http://127.0.0.1:${ARGO_LOCAL_PORT}" "$service_file" || return 0
+  grep -Fq -- "--protocol ${ARGO_PROTOCOL:-quic}" "$service_file" || return 0
+  if [[ "${ARGO_EDGE_IP_VERSION:-auto}" != "auto" ]]; then
+    grep -Fq -- "--edge-ip-version ${ARGO_EDGE_IP_VERSION}" "$service_file" || return 0
+  fi
+  return 1
+}
+
+ensure_argo_quick_service() {
+  if argo_service_needs_rewrite; then
+    yellow "检测到 Argo 服务配置需要刷新，正在切回 Quick Tunnel。"
+    write_argo_service
+    systemctl daemon-reload
+    systemctl enable "$ARGO_SERVICE" >/dev/null 2>&1 || true
+    systemctl restart "$ARGO_SERVICE"
+    ARGO_DOMAIN=""
+    refresh_argo_domain || true
+  fi
 }
 
 extract_argo_domain_from_text() {
@@ -2727,7 +2756,7 @@ resolve_argo_domain() {
 }
 
 refresh_argo_domain() {
-  local active_since found i invocation_id max_attempts="${1:-20}" previous_domain="${ARGO_DOMAIN:-}"
+  local active_since found i invocation_id max_attempts="${1:-20}"
 
   invocation_id="$(systemctl show -p InvocationID --value "$ARGO_SERVICE" 2>/dev/null || true)"
   active_since="$(systemctl show -p ActiveEnterTimestamp --value "$ARGO_SERVICE" 2>/dev/null || true)"
@@ -2759,7 +2788,7 @@ refresh_argo_domain() {
     sleep 2
   done
 
-  ARGO_DOMAIN="$previous_domain"
+  ARGO_DOMAIN=""
   return 1
 }
 
@@ -2888,7 +2917,8 @@ show_argo_node_info() {
     return
   fi
 
-  build_argo_share_files || true
+  ensure_argo_quick_service
+  build_argo_share_files "0" || true
   save_state
 
   cyan "============== Argo 节点信息 =============="
@@ -3038,7 +3068,11 @@ refresh_argo_node() {
     return
   fi
 
-  build_argo_share_files || true
+  yellow "正在重启 Quick Tunnel 并刷新 Argo 临时域名。"
+  if ! restart_argo_with_tuning "${ARGO_PROTOCOL:-quic}" "${ARGO_EDGE_IP_VERSION:-auto}"; then
+    yellow "cloudflared 已重启，但暂未抓到 trycloudflare.com 域名；稍后可再次刷新。"
+  fi
+  build_argo_share_files "0" || true
   save_state
   refresh_subscription_service
   show_argo_node_info
@@ -3599,6 +3633,9 @@ restart_services() {
     write_anytls_config
   fi
   if has_argo_install; then
+    write_argo_service
+    systemctl daemon-reload
+    systemctl enable "$ARGO_SERVICE" >/dev/null 2>&1 || true
     systemctl restart "$ARGO_SERVICE"
     ARGO_DOMAIN=""
     refresh_argo_domain || true
