@@ -1247,7 +1247,7 @@ anytls_uri() {
   e_pass="$(urlenc "$ANYTLS_PASSWORD")"
   e_sni="$(urlenc "$ANYTLS_TLS_SNI")"
   e_label="$(urlenc "${DOMAIN}-anytls")"
-  printf 'anytls://%s@%s:%s?security=tls&sni=%s&fp=chrome&type=tcp#%s' \
+  printf 'anytls://%s@%s:%s/?sni=%s&insecure=0#%s' \
     "$e_pass" "$ANYTLS_SERVER_ADDR" "$ANYTLS_PORT" "$e_sni" "$e_label"
 }
 
@@ -1406,6 +1406,7 @@ show_node_info() {
     echo "server: ${ANYTLS_SERVER_ADDR}:${ANYTLS_PORT}"
     echo "sni: ${ANYTLS_TLS_SNI}"
     echo "client yaml: ${ANYTLS_CLIENT_YAML}"
+    echo "note: 需要放行 TCP ${ANYTLS_PORT}，域名应直连服务器 IP（Cloudflare DNS-only/灰云）"
     echo
   fi
 
@@ -1668,6 +1669,7 @@ sni: ${ANYTLS_TLS_SNI}
 password: ${ANYTLS_PASSWORD}
 client: mihomo / Clash Meta compatible
 uri: $(anytls_uri)
+note: 需要放行 TCP ${ANYTLS_PORT}，域名应直连服务器 IP（Cloudflare DNS-only/灰云），不能走橙云代理。
 
 === AnyTLS mihomo Client YAML ===
 $ANYTLS_CLIENT_YAML

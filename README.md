@@ -71,7 +71,7 @@
   - 随机高位 TCP 端口，避免占用 `443`
   - 使用有效域名证书
   - `sni=你的域名`
-  - 导出完整 mihomo / Clash YAML 与 `anytls://` URI
+  - 导出完整 mihomo / Clash YAML 与标准 `anytls://密码@域名:端口/?sni=域名&insecure=0` URI
 - Argo 默认走“临时隧道优先”导出：
   - cloudflared 独立 systemd 服务
   - 本地 Xray 增加 VLESS-WS 入站
@@ -243,6 +243,8 @@ bash <(curl -fsSL https://raw.githubusercontent.com/tao-t356/vless-xhttp-reality
 - Hysteria2 当前默认更偏向桌面客户端兼容模式
 - AnyTLS 当前使用 mihomo 作为服务端内核
 - AnyTLS 已导出 `anytls://` URI，但不同客户端对 AnyTLS URI 的支持程度不同；Clash / mihomo YAML 仍是优先推荐方式
+- AnyTLS 是客户端直连随机高位 TCP 端口，云安全组/系统防火墙必须放行该端口
+- 如果域名使用 Cloudflare，AnyTLS 这类直连节点应使用 **DNS-only / 灰云**，不能走橙云代理；Argo 通不代表 AnyTLS 高位端口可达
 - mihomo 当前不支持 AnyTLS + REALITY 组合
 - 智能订阅的自动识别基于客户端 `User-Agent`；识别不准时请使用 `?target=...` 强制指定
 - 智能订阅服务监听随机高位 HTTPS 端口，需要手动放行服务器防火墙和云安全组
