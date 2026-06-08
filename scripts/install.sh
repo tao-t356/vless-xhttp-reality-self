@@ -2,7 +2,7 @@
 set -Eeuo pipefail
 
 APP_NAME="vless-xhttp-reality-self"
-APP_VERSION="0.19.0"
+APP_VERSION="0.18.0"
 
 NODE_NAME_VLESS="vless+xhttp-reality"
 NODE_NAME_HY2="hy2"
@@ -67,8 +67,6 @@ SUB_SERVICE="${APP_NAME}-subscription.service"
 CLOUDFLARED_BIN="/usr/local/bin/cloudflared"
 CLOUDFLARED_GITHUB_API="https://api.github.com/repos/cloudflare/cloudflared/releases/latest"
 ARGO_SERVICE="${APP_NAME}-argo.service"
-ARGO_ENV_FILE="${STATE_DIR}/argo.env"
-ARGO_NAMED_DEFAULT_PORT="8888"
 ARGO_SHARE_TXT="/root/${APP_NAME}-argo-share.txt"
 ARGO_SUB_RAW_TXT="/root/${APP_NAME}-argo-subscription-raw.txt"
 ARGO_SUB_B64_TXT="/root/${APP_NAME}-argo-subscription-base64.txt"
@@ -127,18 +125,9 @@ SUB_ENABLED="0"
 SUB_PORT=""
 SUB_PATH=""
 ARGO_ENABLED="0"
-ARGO_INPUT_TOKEN="${ARGO_TOKEN:-${CF_TUNNEL_TOKEN:-${TUNNEL_TOKEN:-${ARGO_AUTH:-}}}}"
-ARGO_INPUT_FIXED_DOMAIN="${ARGO_FIXED_DOMAIN:-${CF_TUNNEL_DOMAIN:-}}"
-if [[ -n "${ARGO_INPUT_TOKEN:-}" && -z "${ARGO_INPUT_FIXED_DOMAIN:-}" && -n "${ARGO_DOMAIN:-}" ]]; then
-  ARGO_INPUT_FIXED_DOMAIN="$ARGO_DOMAIN"
-fi
-ARGO_INPUT_LOCAL_PORT="${ARGO_LOCAL_PORT:-}"
 ARGO_LOCAL_PORT=""
 ARGO_UUID=""
 ARGO_WS_PATH=""
-ARGO_MODE="${ARGO_MODE:-quick}"
-ARGO_TOKEN="${ARGO_INPUT_TOKEN:-}"
-ARGO_FIXED_DOMAIN="${ARGO_INPUT_FIXED_DOMAIN:-}"
 ARGO_DOMAIN=""
 ARGO_PROTOCOL="quic"
 ARGO_EDGE_IP_VERSION="auto"
@@ -266,9 +255,6 @@ save_state() {
       printf 'ARGO_LOCAL_PORT=%q\n' "$ARGO_LOCAL_PORT"
       printf 'ARGO_UUID=%q\n' "$ARGO_UUID"
       printf 'ARGO_WS_PATH=%q\n' "$ARGO_WS_PATH"
-      printf 'ARGO_MODE=%q\n' "$ARGO_MODE"
-      printf 'ARGO_TOKEN=%q\n' "$ARGO_TOKEN"
-      printf 'ARGO_FIXED_DOMAIN=%q\n' "$ARGO_FIXED_DOMAIN"
       printf 'ARGO_DOMAIN=%q\n' "$ARGO_DOMAIN"
       printf 'ARGO_PROTOCOL=%q\n' "$ARGO_PROTOCOL"
       printf 'ARGO_EDGE_IP_VERSION=%q\n' "$ARGO_EDGE_IP_VERSION"
@@ -310,11 +296,6 @@ port_in_use() {
 port_in_use_udp() {
   local port="$1"
   ss -lun | awk '{print $5}' | grep -Eq "(:|\\])${port}$"
-}
-
-valid_tcp_port() {
-  local port="$1"
-  [[ "$port" =~ ^[0-9]+$ && "$port" -ge 1 && "$port" -le 65535 ]]
 }
 
 show_port_usage() {
@@ -377,30 +358,6 @@ pick_subscription_port() {
 
 pick_argo_local_port() {
   local candidate
-
-  if [[ -n "${ARGO_INPUT_LOCAL_PORT:-}" ]]; then
-    if ! valid_tcp_port "$ARGO_INPUT_LOCAL_PORT"; then
-      red "ARGO_LOCAL_PORT 必须是 1-65535 的数字"
-      return 1
-    fi
-    if port_in_use "$ARGO_INPUT_LOCAL_PORT" && [[ "$ARGO_INPUT_LOCAL_PORT" != "${ARGO_LOCAL_PORT:-}" ]]; then
-      red "ARGO_LOCAL_PORT=${ARGO_INPUT_LOCAL_PORT} 已被占用"
-      show_port_usage "$ARGO_INPUT_LOCAL_PORT"
-      return 1
-    fi
-    ARGO_LOCAL_PORT="$ARGO_INPUT_LOCAL_PORT"
-    return 0
-  fi
-
-  if [[ "${ARGO_MODE:-quick}" == "named" && -n "${ARGO_LOCAL_PORT:-}" ]] && valid_tcp_port "$ARGO_LOCAL_PORT"; then
-    return 0
-  fi
-
-  if [[ "${ARGO_MODE:-quick}" == "named" && -z "${ARGO_LOCAL_PORT:-}" ]] && ! port_in_use "$ARGO_NAMED_DEFAULT_PORT"; then
-    ARGO_LOCAL_PORT="$ARGO_NAMED_DEFAULT_PORT"
-    return 0
-  fi
-
   while :; do
     candidate="$(shuf -i 2000-65000 -n 1)"
     if ! port_in_use "$candidate"; then
@@ -569,12 +526,6 @@ backup_existing_files() {
     copied=1
   fi
 
-  if [[ -f "$ARGO_ENV_FILE" ]]; then
-    mkdir -p "$LAST_BACKUP_DIR$(dirname "$ARGO_ENV_FILE")"
-    cp -a "$ARGO_ENV_FILE" "$LAST_BACKUP_DIR$ARGO_ENV_FILE"
-    copied=1
-  fi
-
   if [[ -d /etc/hysteria ]]; then
     mkdir -p "$LAST_BACKUP_DIR/etc"
     cp -a /etc/hysteria "$LAST_BACKUP_DIR/etc/"
@@ -647,7 +598,7 @@ restore_backup_dir() {
     "$HY2_CLIENT_YAML" "$HY2_CLIENT_OFFICIAL_YAML" "$HY2_CLIENT_SINGBOX_JSON" "$HY2_SHARE_TXT" "$HY2_SUB_RAW_TXT" "$HY2_SUB_NOHOP_RAW_TXT" "$HY2_SUB_B64_TXT" "$HY2_QR_PNG" \
     "$ANYTLS_CLIENT_YAML" "$ANYTLS_SHARE_TXT" "$ANYTLS_SUB_RAW_TXT" "$ANYTLS_SUB_B64_TXT" "$ANYTLS_QR_PNG" \
     "$SUB_SERVER_SCRIPT" "$ARGO_SHARE_TXT" "$ARGO_SUB_RAW_TXT" "$ARGO_SUB_B64_TXT" "$ARGO_QR_PNG" \
-    "$COMBO_SUB_RAW_TXT" "$COMBO_SUB_B64_TXT" "$ARGO_ENV_FILE"
+    "$COMBO_SUB_RAW_TXT" "$COMBO_SUB_B64_TXT"
   rm -f "/etc/systemd/system/${SUB_SERVICE}" "/etc/systemd/system/${ARGO_SERVICE}"
   rm -rf "$WEB_ROOT" "$SSL_DIR" "$MIHOMO_ANYTLS_DIR" "$SUBSCRIPTION_DIR"
 
@@ -679,14 +630,6 @@ restore_backup_dir() {
     cp -a "$backup_dir$STATE_FILE" "$STATE_FILE"
   else
     rm -rf "$STATE_DIR"
-  fi
-
-  if [[ -f "$backup_dir$ARGO_ENV_FILE" ]]; then
-    mkdir -p "$STATE_DIR"
-    cp -a "$backup_dir$ARGO_ENV_FILE" "$ARGO_ENV_FILE"
-    chmod 600 "$ARGO_ENV_FILE" 2>/dev/null || true
-  else
-    rm -f "$ARGO_ENV_FILE"
   fi
 
   if [[ -d "$backup_dir$SUBSCRIPTION_DIR" ]]; then
@@ -1705,8 +1648,6 @@ show_node_info() {
     echo "[Argo / Cloudflare Tunnel URL]"
     if [[ -f "$ARGO_SUB_RAW_TXT" ]]; then
       sed -n '1p' "$ARGO_SUB_RAW_TXT"
-    elif argo_named_mode; then
-      yellow "固定 Argo 域名未生成节点，请检查 ARGO_FIXED_DOMAIN 与 Cloudflare Public Hostname。"
     else
       yellow "暂未获取到 trycloudflare.com 域名，请查看 cloudflared 日志。"
     fi
@@ -2682,66 +2623,11 @@ install_cloudflared_binary() {
   "$CLOUDFLARED_BIN" version | head -n 1 || true
 }
 
-normalize_argo_domain_value() {
-  local value="$1"
-
-  value="${value#"${value%%[![:space:]]*}"}"
-  value="${value%"${value##*[![:space:]]}"}"
-  value="${value#http://}"
-  value="${value#https://}"
-  value="${value%%/*}"
-  value="${value%%\?*}"
-  value="${value%%#*}"
-  value="${value%.}"
-  if [[ "$value" != \[*\] && "$value" == *:* ]]; then
-    value="${value%%:*}"
-  fi
-
-  printf '%s' "$value"
-}
-
-configure_argo_mode_from_inputs() {
-  if [[ -n "${ARGO_INPUT_TOKEN:-}" ]]; then
-    ARGO_TOKEN="$ARGO_INPUT_TOKEN"
-  fi
-
-  if [[ -n "${ARGO_INPUT_FIXED_DOMAIN:-}" ]]; then
-    ARGO_FIXED_DOMAIN="$(normalize_argo_domain_value "$ARGO_INPUT_FIXED_DOMAIN")"
-  elif [[ -n "${ARGO_FIXED_DOMAIN:-}" ]]; then
-    ARGO_FIXED_DOMAIN="$(normalize_argo_domain_value "$ARGO_FIXED_DOMAIN")"
-  fi
-
-  if [[ -n "${ARGO_TOKEN:-}" || -n "${ARGO_FIXED_DOMAIN:-}" || "${ARGO_MODE:-quick}" == "named" ]]; then
-    if [[ -z "${ARGO_TOKEN:-}" || -z "${ARGO_FIXED_DOMAIN:-}" ]]; then
-      red "固定 Argo 域名模式需要同时提供 ARGO_TOKEN 和 ARGO_FIXED_DOMAIN"
-      red "例如: ARGO_TOKEN='...' ARGO_FIXED_DOMAIN='argo.example.com' ARGO_LOCAL_PORT=8888 bash ./scripts/install.sh"
-      return 1
-    fi
-    ARGO_MODE="named"
-    ARGO_DOMAIN="$ARGO_FIXED_DOMAIN"
-    ARGO_PROTOCOL="auto"
-    ARGO_EDGE_IP_VERSION="auto"
-  else
-    ARGO_MODE="quick"
-    ARGO_FIXED_DOMAIN=""
-    ARGO_TOKEN=""
-  fi
-}
-
-argo_named_mode() {
-  [[ "${ARGO_MODE:-quick}" == "named" && -n "${ARGO_TOKEN:-}" && -n "${ARGO_FIXED_DOMAIN:-}" ]]
-}
-
 generate_argo_identity() {
-  configure_argo_mode_from_inputs
   ARGO_UUID="$(cat /proc/sys/kernel/random/uuid)"
   ARGO_WS_PATH="/argo-$(openssl rand -hex 8)"
   pick_argo_local_port
-  if argo_named_mode; then
-    ARGO_DOMAIN="$ARGO_FIXED_DOMAIN"
-  else
-    ARGO_DOMAIN=""
-  fi
+  ARGO_DOMAIN=""
   ARGO_PROTOCOL="${ARGO_PROTOCOL:-quic}"
   ARGO_EDGE_IP_VERSION="${ARGO_EDGE_IP_VERSION:-auto}"
 }
@@ -2760,33 +2646,7 @@ normalize_argo_tuning() {
 
 write_argo_service() {
   local edge_arg=""
-  mkdir -p "$STATE_DIR"
   normalize_argo_tuning
-
-  if argo_named_mode; then
-    printf 'TUNNEL_TOKEN=%s\n' "$ARGO_TOKEN" > "$ARGO_ENV_FILE"
-    chmod 600 "$ARGO_ENV_FILE"
-
-    cat > "/etc/systemd/system/${ARGO_SERVICE}" <<EOF
-[Unit]
-Description=${APP_NAME} Cloudflare Named Tunnel
-After=network-online.target xray.service
-Wants=network-online.target
-
-[Service]
-Type=simple
-EnvironmentFile=${ARGO_ENV_FILE}
-ExecStart=${CLOUDFLARED_BIN} tunnel --no-autoupdate run --token \${TUNNEL_TOKEN}
-Restart=always
-RestartSec=5s
-
-[Install]
-WantedBy=multi-user.target
-EOF
-    return 0
-  fi
-
-  rm -f "$ARGO_ENV_FILE"
 
   if [[ "${ARGO_EDGE_IP_VERSION:-auto}" != "auto" ]]; then
     edge_arg=" --edge-ip-version ${ARGO_EDGE_IP_VERSION}"
@@ -2847,12 +2707,6 @@ read_argo_domain_from_existing_files() {
 resolve_argo_domain() {
   local allow_existing_fallback="${1:-1}" found max_attempts="${2:-}"
 
-  configure_argo_mode_from_inputs || return 1
-  if argo_named_mode; then
-    ARGO_DOMAIN="$ARGO_FIXED_DOMAIN"
-    return 0
-  fi
-
   if [[ -z "$max_attempts" ]]; then
     if [[ "$allow_existing_fallback" == "1" ]]; then
       max_attempts="2"
@@ -2874,12 +2728,6 @@ resolve_argo_domain() {
 
 refresh_argo_domain() {
   local active_since found i invocation_id max_attempts="${1:-20}" previous_domain="${ARGO_DOMAIN:-}"
-
-  configure_argo_mode_from_inputs || return 1
-  if argo_named_mode; then
-    ARGO_DOMAIN="$ARGO_FIXED_DOMAIN"
-    return 0
-  fi
 
   invocation_id="$(systemctl show -p InvocationID --value "$ARGO_SERVICE" 2>/dev/null || true)"
   active_since="$(systemctl show -p ActiveEnterTimestamp --value "$ARGO_SERVICE" 2>/dev/null || true)"
@@ -2941,16 +2789,6 @@ measure_argo_latency_ms() {
 restart_argo_with_tuning() {
   local protocol="$1" edge_ip_version="$2" domain_attempts="${3:-20}"
 
-  configure_argo_mode_from_inputs || return 1
-  if argo_named_mode; then
-    yellow "固定 Argo 域名模式由 Cloudflare 后台管理，不使用 Quick Tunnel 优选参数。"
-    ARGO_DOMAIN="$ARGO_FIXED_DOMAIN"
-    write_argo_service
-    systemctl daemon-reload
-    systemctl restart "$ARGO_SERVICE"
-    return 0
-  fi
-
   ARGO_PROTOCOL="$protocol"
   ARGO_EDGE_IP_VERSION="$edge_ip_version"
   normalize_argo_tuning
@@ -2963,16 +2801,12 @@ restart_argo_with_tuning() {
 }
 
 build_argo_share_files() {
-  local allow_existing_fallback="${1:-1}" mode_label note uri
+  local allow_existing_fallback="${1:-1}" uri
 
   resolve_argo_domain "$allow_existing_fallback" || true
 
   if [[ -z "${ARGO_DOMAIN:-}" ]]; then
-    if argo_named_mode; then
-      yellow "固定 Argo 域名为空，请检查 ARGO_FIXED_DOMAIN。"
-    else
-      yellow "暂未从 cloudflared 日志中获取到 Argo 域名。"
-    fi
+    yellow "暂未从 cloudflared 日志中获取到 Argo 域名。"
     if [[ "$allow_existing_fallback" != "1" ]]; then
       rm -f "$ARGO_SHARE_TXT" "$ARGO_SUB_RAW_TXT" "$ARGO_SUB_B64_TXT" "$ARGO_QR_PNG"
     fi
@@ -2980,17 +2814,9 @@ build_argo_share_files() {
   fi
 
   uri="$(argo_uri)"
-  if argo_named_mode; then
-    mode_label="named"
-    note="Named Tunnel 固定域名；请确认 Cloudflare Public Hostname 已转发到 http://127.0.0.1:${ARGO_LOCAL_PORT}。"
-  else
-    mode_label="quick"
-    note="Quick Tunnel 域名是临时域名，cloudflared 重启后可能变化。"
-  fi
 
   cat > "$ARGO_SHARE_TXT" <<EOF
 domain: $DOMAIN
-mode: ${mode_label}
 cloudflareTunnel: ${ARGO_DOMAIN}
 localPort: ${ARGO_LOCAL_PORT}
 protocol: ${ARGO_PROTOCOL:-quic}
@@ -2998,7 +2824,7 @@ edgeIpVersion: ${ARGO_EDGE_IP_VERSION:-auto}
 uuid: ${ARGO_UUID}
 wsPath: ${ARGO_WS_PATH}
 client: VLESS over WebSocket + TLS
-note: ${note}
+note: Quick Tunnel 域名是临时域名，cloudflared 重启后可能变化。
 
 === Argo VLESS-WS URI ===
 $uri
@@ -3023,11 +2849,7 @@ install_argo_core() {
   systemctl enable "$ARGO_SERVICE" >/dev/null 2>&1 || true
   systemctl restart "$ARGO_SERVICE"
 
-  if argo_named_mode; then
-    ARGO_DOMAIN="$ARGO_FIXED_DOMAIN"
-    green "Argo 固定域名模式已启用: ${ARGO_DOMAIN}"
-    yellow "请确认 Cloudflare Public Hostname 指向 http://127.0.0.1:${ARGO_LOCAL_PORT}"
-  elif ! refresh_argo_domain; then
+  if ! refresh_argo_domain; then
     yellow "cloudflared 已启动，但暂未抓到 trycloudflare.com 域名；稍后可在节点信息里刷新查看。"
   fi
 
@@ -3042,22 +2864,14 @@ install_argo() {
     return
   fi
 
-  configure_argo_mode_from_inputs || return
-  if argo_named_mode; then
-    yellow "将安装 / 重装 Argo（Cloudflare Named Tunnel 固定域名 + VLESS-WS）"
-    yellow "固定域名: ${ARGO_FIXED_DOMAIN}，本地转发端口: ${ARGO_LOCAL_PORT:-${ARGO_INPUT_LOCAL_PORT:-$ARGO_NAMED_DEFAULT_PORT}}"
-  else
-    yellow "将安装 / 重装 Argo（Cloudflare Quick Tunnel + VLESS-WS）"
-    yellow "Quick Tunnel 不需要 Cloudflare 账号，但 trycloudflare.com 域名重启后可能变化。"
-  fi
+  yellow "将安装 / 重装 Argo（Cloudflare Quick Tunnel + VLESS-WS）"
+  yellow "Quick Tunnel 不需要 Cloudflare 账号，但 trycloudflare.com 域名重启后可能变化。"
   backup_existing_files
   arm_auto_rollback
   install_packages
   install_argo_core
   save_state
-  if ! argo_named_mode; then
-    auto_tune_argo_core "0" || true
-  fi
+  auto_tune_argo_core "0" || true
   install_subscription_service || refresh_subscription_service
   save_state
   build_combined_subscription_files || true
@@ -3081,8 +2895,6 @@ show_argo_node_info() {
   echo "[Argo / Cloudflare Tunnel URL]"
   if [[ -f "$ARGO_SUB_RAW_TXT" ]]; then
     sed -n '1p' "$ARGO_SUB_RAW_TXT"
-  elif argo_named_mode; then
-    yellow "固定 Argo 域名未生成节点，请检查 ARGO_FIXED_DOMAIN 与 Cloudflare Public Hostname。"
   else
     yellow "暂未获取到 trycloudflare.com 域名，请查看 cloudflared 日志。"
   fi
@@ -3096,16 +2908,6 @@ apply_argo_tuning() {
 
   if ! load_state || ! has_argo_install; then
     red "未检测到 Argo 安装记录"
-    return
-  fi
-
-  configure_argo_mode_from_inputs || return
-  if argo_named_mode; then
-    yellow "当前是固定 Argo 域名模式，不使用 Quick Tunnel 参数切换。"
-    build_argo_share_files "0" || true
-    save_state
-    refresh_subscription_service
-    show_argo_node_info
     return
   fi
 
@@ -3143,17 +2945,6 @@ auto_tune_argo_core() {
   if ! has_argo_install; then
     red "未检测到 Argo 安装记录"
     return 1
-  fi
-
-  configure_argo_mode_from_inputs || return 1
-  if argo_named_mode; then
-    yellow "当前是固定 Argo 域名模式，跳过 Quick Tunnel 自动优选。"
-    build_argo_share_files "0" || true
-    save_state
-    if [[ "$refresh_sub" == "1" ]]; then
-      refresh_subscription_service
-    fi
-    return 0
   fi
 
   normalize_argo_tuning
@@ -3592,16 +3383,13 @@ uninstall_argo() {
   [[ "$ans" =~ ^[Yy]$ ]] || return
 
   systemctl disable --now "$ARGO_SERVICE" >/dev/null 2>&1 || true
-  rm -f "/etc/systemd/system/${ARGO_SERVICE}" "$ARGO_SHARE_TXT" "$ARGO_SUB_RAW_TXT" "$ARGO_SUB_B64_TXT" "$ARGO_QR_PNG" "$ARGO_ENV_FILE"
+  rm -f "/etc/systemd/system/${ARGO_SERVICE}" "$ARGO_SHARE_TXT" "$ARGO_SUB_RAW_TXT" "$ARGO_SUB_B64_TXT" "$ARGO_QR_PNG"
   systemctl daemon-reload >/dev/null 2>&1 || true
 
   ARGO_ENABLED="0"
   ARGO_LOCAL_PORT=""
   ARGO_UUID=""
   ARGO_WS_PATH=""
-  ARGO_MODE="quick"
-  ARGO_TOKEN=""
-  ARGO_FIXED_DOMAIN=""
   ARGO_DOMAIN=""
   ARGO_PROTOCOL="quic"
   ARGO_EDGE_IP_VERSION="auto"
@@ -3733,7 +3521,6 @@ show_status() {
   echo "hy2_port     : ${HY2_PORT:-unknown}"
   echo "anytls_port  : ${ANYTLS_PORT:-unknown}"
   echo "sub_port     : ${SUB_PORT:-unknown}"
-  echo "argo_mode    : ${ARGO_MODE:-quick}"
   echo "argo_local   : ${ARGO_LOCAL_PORT:-unknown}"
   echo "argo_domain  : ${ARGO_DOMAIN:-pending}"
   echo "argo_proto   : ${ARGO_PROTOCOL:-quic}"
@@ -3813,12 +3600,7 @@ restart_services() {
   fi
   if has_argo_install; then
     systemctl restart "$ARGO_SERVICE"
-    configure_argo_mode_from_inputs || true
-    if argo_named_mode; then
-      ARGO_DOMAIN="$ARGO_FIXED_DOMAIN"
-    else
-      ARGO_DOMAIN=""
-    fi
+    ARGO_DOMAIN=""
     refresh_argo_domain || true
     build_argo_share_files "0" || true
     save_state
@@ -3966,10 +3748,6 @@ full_install() {
     return
   fi
 
-  if [[ "$INSTALL_WANT_ARGO" == "1" ]]; then
-    configure_argo_mode_from_inputs || return
-  fi
-
   if ! cert_matches_domain || ! cert_is_currently_valid; then
     need_cert_work=1
   fi
@@ -4008,13 +3786,8 @@ full_install() {
   fi
 
   if [[ "$INSTALL_WANT_ARGO" == "1" ]]; then
-    if argo_named_mode; then
-      yellow "将安装 / 重装 Argo（Cloudflare Named Tunnel 固定域名 + VLESS-WS）"
-      yellow "固定域名: ${ARGO_FIXED_DOMAIN}，本地转发端口: ${ARGO_LOCAL_PORT:-${ARGO_INPUT_LOCAL_PORT:-$ARGO_NAMED_DEFAULT_PORT}}"
-    else
-      yellow "将安装 / 重装 Argo（Cloudflare Quick Tunnel + VLESS-WS）"
-      yellow "Quick Tunnel 不需要 Cloudflare 账号，但 trycloudflare.com 域名重启后可能变化。"
-    fi
+    yellow "将安装 / 重装 Argo（Cloudflare Quick Tunnel + VLESS-WS）"
+    yellow "Quick Tunnel 不需要 Cloudflare 账号，但 trycloudflare.com 域名重启后可能变化。"
   fi
 
   if [[ "${INSTALL_WANT_BBRV3:-0}" == "1" ]]; then
@@ -4070,7 +3843,7 @@ full_install() {
   fi
 
   save_state
-  if [[ "$INSTALL_WANT_ARGO" == "1" && "${ARGO_ENABLED:-0}" == "1" && ! argo_named_mode ]]; then
+  if [[ "$INSTALL_WANT_ARGO" == "1" && "${ARGO_ENABLED:-0}" == "1" ]]; then
     auto_tune_argo_core "0" || true
   fi
   if has_vless_install; then
