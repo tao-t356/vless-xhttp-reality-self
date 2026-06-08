@@ -2023,13 +2023,11 @@ EOF
     server: $(yaml_quote "$DOMAIN")
     port: 443
     uuid: $(yaml_quote "$UUID")
-    encryption: ""
+    encryption: none
     network: xhttp
     tls: true
     udp: true
-    packet-encoding: xudp
-    alpn:
-      - h2
+    xudp: true
     servername: $(yaml_quote "$DOMAIN")
     client-fingerprint: chrome
     reality-opts:
@@ -2104,7 +2102,7 @@ EOF
     server: $(yaml_quote "$ARGO_DOMAIN")
     port: 443
     uuid: $(yaml_quote "$ARGO_UUID")
-    encryption: ""
+    encryption: none
     network: ws
     tls: true
     udp: true
