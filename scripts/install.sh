@@ -2598,7 +2598,7 @@ install_argo() {
   install_packages
   install_argo_core
   save_state
-  build_argo_share_files || true
+  auto_tune_argo_core "0" || true
   install_subscription_service || refresh_subscription_service
   save_state
   build_combined_subscription_files || true
@@ -2661,8 +2661,8 @@ apply_argo_tuning() {
   show_argo_node_info
 }
 
-auto_tune_argo() {
-  local best_edge="" best_ms="" best_protocol="" combo edge ip_label ms old_edge old_protocol protocol
+auto_tune_argo_core() {
+  local refresh_sub="${1:-0}" best_edge="" best_ms="" best_protocol="" combo edge ip_label ms old_edge old_protocol protocol
   local combos=(
     "quic auto"
     "quic 4"
@@ -2672,11 +2672,9 @@ auto_tune_argo() {
     "http2 6"
   )
 
-  require_root
-
-  if ! load_state || ! has_argo_install; then
+  if ! has_argo_install; then
     red "未检测到 Argo 安装记录"
-    return
+    return 1
   fi
 
   normalize_argo_tuning
@@ -2722,8 +2720,10 @@ auto_tune_argo() {
     restart_argo_with_tuning "$old_protocol" "$old_edge" 10 || true
     build_argo_share_files || true
     save_state
-    refresh_subscription_service
-    return
+    if [[ "$refresh_sub" == "1" ]]; then
+      refresh_subscription_service
+    fi
+    return 1
   fi
 
   case "$best_edge" in
@@ -2739,9 +2739,23 @@ auto_tune_argo() {
 
   build_argo_share_files || true
   save_state
-  refresh_subscription_service
+  if [[ "$refresh_sub" == "1" ]]; then
+    refresh_subscription_service
+  fi
 
   green "Argo 自动优选完成"
+  return 0
+}
+
+auto_tune_argo() {
+  require_root
+
+  if ! load_state || ! has_argo_install; then
+    red "未检测到 Argo 安装记录"
+    return
+  fi
+
+  auto_tune_argo_core "1" || true
   echo
   show_argo_node_info
 }
@@ -3378,16 +3392,17 @@ prompt_install_profile() {
 3) AnyTLS（mihomo / Clash 系）
 4) Argo / Cloudflare Quick Tunnel
 5) VLESS + Hysteria2 + AnyTLS
-6) VLESS + Hysteria2 + AnyTLS + Argo
+6) VLESS + Hysteria2 + AnyTLS + Argo（推荐，回车默认）
 0) 返回
 
 可输入单项，也可逗号组合，例如：1,2,4
 EOF
-  read -r -p "请选择 [0-6] 或组合: " choice
+  read -r -p "请选择 [默认: 6] 或组合: " choice
+  choice="${choice:-6}"
   choice="${choice//，/,}"
   choice="${choice//,/ }"
 
-  [[ -z "$choice" || "$choice" == "0" ]] && return
+  [[ "$choice" == "0" ]] && return
 
   for token in $choice; do
     token="${token#,}"
@@ -3532,6 +3547,9 @@ full_install() {
   fi
 
   save_state
+  if [[ "$INSTALL_WANT_ARGO" == "1" && "${ARGO_ENABLED:-0}" == "1" ]]; then
+    auto_tune_argo_core "0" || true
+  fi
   if has_vless_install; then
     build_client_files
   fi
@@ -3688,7 +3706,6 @@ This script opens an interactive menu for:
   7) Reset parameters
   8) Restore latest backup
   9) Uninstall
-  10) Argo tuning / refresh
 EOF
 }
 
@@ -3708,11 +3725,10 @@ menu() {
 7) 重置参数
 8) 恢复最近备份
 9) 卸载
-10) Argo 优选 / 刷新
 0) 退出
 =============================================
 EOF
-    read -r -p "请选择 [0-10]: " choice
+    read -r -p "请选择 [0-9]: " choice
     case "$choice" in
       1) full_install; pause ;;
       2) renew_cert; pause ;;
@@ -3723,7 +3739,6 @@ EOF
       7) reset_menu; pause ;;
       8) restore_latest_backup; pause ;;
       9) uninstall_menu; pause ;;
-      10) argo_tuning_menu; pause ;;
       0) exit 0 ;;
       *) yellow "无效选项"; pause ;;
     esac
