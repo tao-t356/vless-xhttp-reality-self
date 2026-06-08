@@ -771,14 +771,48 @@ check_ports_before_install() {
 install_packages() {
   export DEBIAN_FRONTEND=noninteractive
   apt-get update
-  apt-get install -y curl socat openssl nginx jq ca-certificates python3 qrencode iptables nftables gzip cron kmod procps gnupg lsb-release || \
-    apt-get install -y curl socat openssl nginx jq ca-certificates python3 qrencode iptables nftables gzip kmod procps gnupg lsb-release
+  apt-get install -y curl wget socat openssl nginx jq ca-certificates python3 qrencode iptables nftables gzip cron kmod procps gnupg lsb-release || \
+    apt-get install -y curl wget socat openssl nginx jq ca-certificates python3 qrencode iptables nftables gzip kmod procps gnupg lsb-release
   if command -v systemctl >/dev/null 2>&1; then
     systemctl enable --now cron >/dev/null 2>&1 || systemctl enable --now crond >/dev/null 2>&1 || true
   fi
   if [[ "${1:-1}" == "1" ]]; then
     enable_bbr
   fi
+}
+
+download_xanmod_key() {
+  local output="$1"
+  local url tmp
+  local urls=(
+    "https://dl.xanmod.org/archive.key"
+    "https://gitlab.com/afrd.gpg"
+  )
+
+  for url in "${urls[@]}"; do
+    tmp="$(mktemp)"
+    yellow "尝试下载 XanMod GPG key: ${url}"
+
+    if curl -fsSL --retry 2 --connect-timeout 10 --max-time 30 -A "Mozilla/5.0" "$url" -o "$tmp" 2>/dev/null \
+      && grep -q "BEGIN PGP PUBLIC KEY BLOCK" "$tmp"; then
+      mv "$tmp" "$output"
+      return 0
+    fi
+
+    rm -f "$tmp"
+    if command -v wget >/dev/null 2>&1; then
+      tmp="$(mktemp)"
+      if wget -q --tries=2 --timeout=30 --user-agent="Mozilla/5.0" -O "$tmp" "$url" \
+        && grep -q "BEGIN PGP PUBLIC KEY BLOCK" "$tmp"; then
+        mv "$tmp" "$output"
+        return 0
+      fi
+      rm -f "$tmp"
+    fi
+  done
+
+  red "XanMod GPG key 下载失败，可能是当前 VPS 到 dl.xanmod.org / gitlab.com 被阻断。"
+  return 1
 }
 
 detect_apt_codename() {
@@ -870,7 +904,7 @@ install_bbrv3_kernel() {
   yellow "正在添加 XanMod 官方源并安装 BBRv3 内核：${XANMOD_BBRV3_PACKAGE}"
   mkdir -p "$(dirname "$XANMOD_KEYRING")"
   key_tmp="$(mktemp)"
-  curl -fsSL https://dl.xanmod.org/archive.key -o "$key_tmp"
+  download_xanmod_key "$key_tmp"
   gpg --dearmor --yes -o "$XANMOD_KEYRING" "$key_tmp"
   rm -f "$key_tmp"
   chmod 0644 "$XANMOD_KEYRING"
