@@ -205,6 +205,8 @@ bash <(curl -fsSL https://raw.githubusercontent.com/tao-t356/vless-xhttp-reality
 /root/vless-xhttp-reality-self-hy2-node-qr.png
 /usr/local/bin/mihomo
 /etc/mihomo-anytls/config.yaml
+/etc/mihomo-anytls/fullchain.cer
+/etc/mihomo-anytls/private.key
 /etc/systemd/system/mihomo-anytls.service
 /root/vless-xhttp-reality-self-anytls-mihomo-client.yaml
 /root/vless-xhttp-reality-self-anytls-share.txt

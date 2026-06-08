@@ -41,6 +41,8 @@ HY2_KEY_FILE="/etc/hysteria/private.key"
 MIHOMO_BIN="/usr/local/bin/mihomo"
 MIHOMO_ANYTLS_DIR="/etc/mihomo-anytls"
 MIHOMO_ANYTLS_CFG="${MIHOMO_ANYTLS_DIR}/config.yaml"
+MIHOMO_ANYTLS_CERT="${MIHOMO_ANYTLS_DIR}/fullchain.cer"
+MIHOMO_ANYTLS_KEY="${MIHOMO_ANYTLS_DIR}/private.key"
 MIHOMO_ANYTLS_SERVICE="mihomo-anytls.service"
 MIHOMO_GITHUB_API="https://api.github.com/repos/MetaCubeX/mihomo/releases/latest"
 ANYTLS_CLIENT_YAML="/root/${APP_NAME}-anytls-mihomo-client.yaml"
@@ -1367,7 +1369,7 @@ show_node_info() {
     build_anytls_share_files
   fi
 
-  if has_argo_install && [[ -z "${ARGO_DOMAIN:-}" || ! -f "$ARGO_SHARE_TXT" || ! -f "$ARGO_SUB_RAW_TXT" ]]; then
+  if has_argo_install; then
     build_argo_share_files || true
     save_state
   fi
@@ -1567,6 +1569,8 @@ install_mihomo_binary() {
 
 write_anytls_config() {
   mkdir -p "$MIHOMO_ANYTLS_DIR"
+  install -m 0644 "$SSL_DIR/fullchain.cer" "$MIHOMO_ANYTLS_CERT"
+  install -m 0600 "$SSL_DIR/private.key" "$MIHOMO_ANYTLS_KEY"
 
   cat > "$MIHOMO_ANYTLS_CFG" <<EOF
 mode: rule
@@ -1580,8 +1584,8 @@ listeners:
     port: ${ANYTLS_PORT}
     users:
       user: "${ANYTLS_PASSWORD}"
-    certificate: ${SSL_DIR}/fullchain.cer
-    private-key: ${SSL_DIR}/private.key
+    certificate: ${MIHOMO_ANYTLS_CERT}
+    private-key: ${MIHOMO_ANYTLS_KEY}
     padding-scheme: ""
 
 rules:
@@ -1964,9 +1968,7 @@ write_uri_subscription_raw() {
   fi
 
   if has_argo_install; then
-    if [[ -z "${ARGO_DOMAIN:-}" ]]; then
-      refresh_argo_domain || true
-    fi
+    refresh_argo_domain || true
     if [[ -n "${ARGO_DOMAIN:-}" ]]; then
       if [[ ! -f "$ARGO_SUB_RAW_TXT" ]]; then
         build_argo_share_files || true
@@ -2090,9 +2092,7 @@ EOF
   fi
 
   if has_argo_install; then
-    if [[ -z "${ARGO_DOMAIN:-}" ]]; then
-      refresh_argo_domain || true
-    fi
+    refresh_argo_domain || true
     if [[ -n "${ARGO_DOMAIN:-}" ]]; then
       name="${DOMAIN}-argo"
       proxies+=("$name")
@@ -2458,9 +2458,7 @@ refresh_argo_domain() {
 build_argo_share_files() {
   local uri
 
-  if [[ -z "${ARGO_DOMAIN:-}" ]]; then
-    refresh_argo_domain || true
-  fi
+  refresh_argo_domain || true
 
   if [[ -z "${ARGO_DOMAIN:-}" ]]; then
     yellow "暂未从 cloudflared 日志中获取到 Argo 域名。"
@@ -2682,7 +2680,7 @@ show_combined_subscription() {
     build_anytls_share_files
   fi
 
-  if has_argo_install && [[ -z "${ARGO_DOMAIN:-}" || ! -f "$ARGO_SHARE_TXT" || ! -f "$ARGO_SUB_RAW_TXT" ]]; then
+  if has_argo_install; then
     build_argo_share_files || true
     save_state
   fi
@@ -3037,7 +3035,7 @@ restart_services() {
     systemctl restart "$HY2_SERVICE"
   fi
   if has_anytls_install; then
-    systemctl restart "$MIHOMO_ANYTLS_SERVICE"
+    write_anytls_config
   fi
   if has_argo_install; then
     systemctl restart "$ARGO_SERVICE"
@@ -3348,7 +3346,7 @@ renew_cert() {
     systemctl restart "$HY2_SERVICE"
   fi
   if has_anytls_install; then
-    systemctl restart "$MIHOMO_ANYTLS_SERVICE"
+    write_anytls_config
   fi
   if has_subscription_service; then
     systemctl restart "$SUB_SERVICE"
