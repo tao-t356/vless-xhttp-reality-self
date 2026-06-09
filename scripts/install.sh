@@ -2,12 +2,13 @@
 set -Eeuo pipefail
 
 APP_NAME="vless-xhttp-reality-self"
-APP_VERSION="0.18.4"
+APP_VERSION="0.18.5"
 
 NODE_NAME_VLESS="vless+xhttp-reality"
 NODE_NAME_HY2="hy2"
 NODE_NAME_ANYTLS="anytls"
 NODE_NAME_ARGO="argo"
+NODE_NAME_SS2022="ss2022"
 
 STATE_DIR="/etc/${APP_NAME}"
 STATE_FILE="${STATE_DIR}/install.env"
@@ -56,6 +57,16 @@ ANYTLS_SUB_RAW_TXT="/root/${APP_NAME}-anytls-subscription-raw.txt"
 ANYTLS_SUB_B64_TXT="/root/${APP_NAME}-anytls-subscription-base64.txt"
 ANYTLS_QR_PNG="/root/${APP_NAME}-anytls-node-qr.png"
 
+MIHOMO_SS2022_DIR="/etc/mihomo-ss2022"
+MIHOMO_SS2022_CFG="${MIHOMO_SS2022_DIR}/config.yaml"
+MIHOMO_SS2022_SERVICE="mihomo-ss2022.service"
+SS2022_CIPHER="2022-blake3-aes-256-gcm"
+SS2022_CLIENT_YAML="/root/${APP_NAME}-ss2022-mihomo-client.yaml"
+SS2022_SHARE_TXT="/root/${APP_NAME}-ss2022-share.txt"
+SS2022_SUB_RAW_TXT="/root/${APP_NAME}-ss2022-subscription-raw.txt"
+SS2022_SUB_B64_TXT="/root/${APP_NAME}-ss2022-subscription-base64.txt"
+SS2022_QR_PNG="/root/${APP_NAME}-ss2022-node-qr.png"
+
 SUBSCRIPTION_DIR="${STATE_DIR}/subscription"
 SUB_URI_RAW_TXT="${SUBSCRIPTION_DIR}/raw.txt"
 SUB_URI_B64_TXT="${SUBSCRIPTION_DIR}/base64.txt"
@@ -82,6 +93,8 @@ XRAY_SERVICE_TUNING_DIR="/etc/systemd/system/xray.service.d"
 XRAY_SERVICE_TUNING="${XRAY_SERVICE_TUNING_DIR}/10-${APP_NAME}-limits.conf"
 MIHOMO_ANYTLS_SERVICE_TUNING_DIR="/etc/systemd/system/${MIHOMO_ANYTLS_SERVICE}.d"
 MIHOMO_ANYTLS_SERVICE_TUNING="${MIHOMO_ANYTLS_SERVICE_TUNING_DIR}/10-${APP_NAME}-limits.conf"
+MIHOMO_SS2022_SERVICE_TUNING_DIR="/etc/systemd/system/${MIHOMO_SS2022_SERVICE}.d"
+MIHOMO_SS2022_SERVICE_TUNING="${MIHOMO_SS2022_SERVICE_TUNING_DIR}/10-${APP_NAME}-limits.conf"
 
 DEFAULT_TARGET_PORT="8443"
 TARGET_PORT="$DEFAULT_TARGET_PORT"
@@ -122,6 +135,10 @@ ANYTLS_PORT=""
 ANYTLS_PASSWORD=""
 ANYTLS_SERVER_ADDR=""
 ANYTLS_TLS_SNI=""
+SS2022_ENABLED="0"
+SS2022_PORT=""
+SS2022_PASSWORD=""
+SS2022_SERVER_ADDR=""
 SUB_ENABLED="0"
 SUB_PORT=""
 SUB_PATH=""
@@ -236,6 +253,10 @@ has_anytls_install() {
   [[ "${ANYTLS_ENABLED:-0}" == "1" && -n "${ANYTLS_PASSWORD:-}" && -f "$MIHOMO_ANYTLS_CFG" ]]
 }
 
+has_ss2022_install() {
+  [[ "${SS2022_ENABLED:-0}" == "1" && -n "${SS2022_PASSWORD:-}" && -f "$MIHOMO_SS2022_CFG" ]]
+}
+
 has_subscription_service() {
   [[ "${SUB_ENABLED:-0}" == "1" && -n "${SUB_PORT:-}" && -n "${SUB_PATH:-}" ]]
 }
@@ -270,6 +291,10 @@ save_state() {
       printf 'ANYTLS_PASSWORD=%q\n' "$ANYTLS_PASSWORD"
       printf 'ANYTLS_SERVER_ADDR=%q\n' "$ANYTLS_SERVER_ADDR"
       printf 'ANYTLS_TLS_SNI=%q\n' "$ANYTLS_TLS_SNI"
+      printf 'SS2022_ENABLED=%q\n' "$SS2022_ENABLED"
+      printf 'SS2022_PORT=%q\n' "$SS2022_PORT"
+      printf 'SS2022_PASSWORD=%q\n' "$SS2022_PASSWORD"
+      printf 'SS2022_SERVER_ADDR=%q\n' "$SS2022_SERVER_ADDR"
       printf 'SUB_ENABLED=%q\n' "$SUB_ENABLED"
       printf 'SUB_PORT=%q\n' "$SUB_PORT"
       printf 'SUB_PATH=%q\n' "$SUB_PATH"
@@ -305,6 +330,7 @@ stop_all_related() {
   systemctl stop xray 2>/dev/null || true
   systemctl stop "$HY2_SERVICE" 2>/dev/null || true
   systemctl stop "$MIHOMO_ANYTLS_SERVICE" 2>/dev/null || true
+  systemctl stop "$MIHOMO_SS2022_SERVICE" 2>/dev/null || true
   systemctl stop "$SUB_SERVICE" 2>/dev/null || true
   systemctl stop "$ARGO_SERVICE" 2>/dev/null || true
   stop_common_services
@@ -362,6 +388,17 @@ pick_anytls_port() {
     candidate="$(shuf -i 2000-65000 -n 1)"
     if ! port_in_use "$candidate"; then
       ANYTLS_PORT="$candidate"
+      return 0
+    fi
+  done
+}
+
+pick_ss2022_port() {
+  local candidate
+  while :; do
+    candidate="$(shuf -i 2000-65000 -n 1)"
+    if ! port_in_use "$candidate" && ! port_in_use_udp "$candidate"; then
+      SS2022_PORT="$candidate"
       return 0
     fi
   done
@@ -560,9 +597,21 @@ backup_existing_files() {
     copied=1
   fi
 
+  if [[ -d "$MIHOMO_SS2022_DIR" ]]; then
+    mkdir -p "$LAST_BACKUP_DIR$(dirname "$MIHOMO_SS2022_DIR")"
+    cp -a "$MIHOMO_SS2022_DIR" "$LAST_BACKUP_DIR$MIHOMO_SS2022_DIR"
+    copied=1
+  fi
+
   if [[ -f "/etc/systemd/system/${MIHOMO_ANYTLS_SERVICE}" ]]; then
     mkdir -p "$LAST_BACKUP_DIR/etc/systemd/system"
     cp -a "/etc/systemd/system/${MIHOMO_ANYTLS_SERVICE}" "$LAST_BACKUP_DIR/etc/systemd/system/"
+    copied=1
+  fi
+
+  if [[ -f "/etc/systemd/system/${MIHOMO_SS2022_SERVICE}" ]]; then
+    mkdir -p "$LAST_BACKUP_DIR/etc/systemd/system"
+    cp -a "/etc/systemd/system/${MIHOMO_SS2022_SERVICE}" "$LAST_BACKUP_DIR/etc/systemd/system/"
     copied=1
   fi
 
@@ -588,6 +637,7 @@ backup_existing_files() {
 
   for share_file in "$HY2_CLIENT_YAML" "$HY2_CLIENT_OFFICIAL_YAML" "$HY2_CLIENT_SINGBOX_JSON" "$HY2_SHARE_TXT" "$HY2_SUB_RAW_TXT" "$HY2_SUB_NOHOP_RAW_TXT" "$HY2_SUB_B64_TXT" "$HY2_QR_PNG" \
     "$ANYTLS_CLIENT_YAML" "$ANYTLS_SHARE_TXT" "$ANYTLS_SUB_RAW_TXT" "$ANYTLS_SUB_B64_TXT" "$ANYTLS_QR_PNG" \
+    "$SS2022_CLIENT_YAML" "$SS2022_SHARE_TXT" "$SS2022_SUB_RAW_TXT" "$SS2022_SUB_B64_TXT" "$SS2022_QR_PNG" \
     "$ARGO_SHARE_TXT" "$ARGO_SUB_RAW_TXT" "$ARGO_SUB_B64_TXT" "$ARGO_QR_PNG" \
     "$COMBO_SUB_RAW_TXT" "$COMBO_SUB_B64_TXT"; do
     if [[ -f "$share_file" ]]; then
@@ -619,10 +669,11 @@ restore_backup_dir() {
   rm -f "$NGINX_CFG" "$NGINX_REALIP_CFG" "$CLIENT_JSON" "$SHARE_TXT" "$SUB_RAW_TXT" "$SUB_B64_TXT" "$NODE_QR_PNG" \
     "$HY2_CLIENT_YAML" "$HY2_CLIENT_OFFICIAL_YAML" "$HY2_CLIENT_SINGBOX_JSON" "$HY2_SHARE_TXT" "$HY2_SUB_RAW_TXT" "$HY2_SUB_NOHOP_RAW_TXT" "$HY2_SUB_B64_TXT" "$HY2_QR_PNG" \
     "$ANYTLS_CLIENT_YAML" "$ANYTLS_SHARE_TXT" "$ANYTLS_SUB_RAW_TXT" "$ANYTLS_SUB_B64_TXT" "$ANYTLS_QR_PNG" \
+    "$SS2022_CLIENT_YAML" "$SS2022_SHARE_TXT" "$SS2022_SUB_RAW_TXT" "$SS2022_SUB_B64_TXT" "$SS2022_QR_PNG" \
     "$SUB_SERVER_SCRIPT" "$ARGO_SHARE_TXT" "$ARGO_SUB_RAW_TXT" "$ARGO_SUB_B64_TXT" "$ARGO_QR_PNG" \
     "$COMBO_SUB_RAW_TXT" "$COMBO_SUB_B64_TXT"
-  rm -f "/etc/systemd/system/${SUB_SERVICE}" "/etc/systemd/system/${ARGO_SERVICE}"
-  rm -rf "$WEB_ROOT" "$SSL_DIR" "$MIHOMO_ANYTLS_DIR" "$SUBSCRIPTION_DIR"
+  rm -f "/etc/systemd/system/${SUB_SERVICE}" "/etc/systemd/system/${ARGO_SERVICE}" "/etc/systemd/system/${MIHOMO_SS2022_SERVICE}"
+  rm -rf "$WEB_ROOT" "$SSL_DIR" "$MIHOMO_ANYTLS_DIR" "$MIHOMO_SS2022_DIR" "$SUBSCRIPTION_DIR"
 
   if [[ -d "$backup_dir/etc/nginx" ]]; then
     rm -rf /etc/nginx
@@ -672,11 +723,23 @@ restore_backup_dir() {
     cp -a "$backup_dir$MIHOMO_ANYTLS_DIR" "$MIHOMO_ANYTLS_DIR"
   fi
 
+  if [[ -d "$backup_dir$MIHOMO_SS2022_DIR" ]]; then
+    mkdir -p "$(dirname "$MIHOMO_SS2022_DIR")"
+    cp -a "$backup_dir$MIHOMO_SS2022_DIR" "$MIHOMO_SS2022_DIR"
+  fi
+
   if [[ -f "$backup_dir/etc/systemd/system/${MIHOMO_ANYTLS_SERVICE}" ]]; then
     mkdir -p /etc/systemd/system
     cp -a "$backup_dir/etc/systemd/system/${MIHOMO_ANYTLS_SERVICE}" "/etc/systemd/system/${MIHOMO_ANYTLS_SERVICE}"
   else
     rm -f "/etc/systemd/system/${MIHOMO_ANYTLS_SERVICE}"
+  fi
+
+  if [[ -f "$backup_dir/etc/systemd/system/${MIHOMO_SS2022_SERVICE}" ]]; then
+    mkdir -p /etc/systemd/system
+    cp -a "$backup_dir/etc/systemd/system/${MIHOMO_SS2022_SERVICE}" "/etc/systemd/system/${MIHOMO_SS2022_SERVICE}"
+  else
+    rm -f "/etc/systemd/system/${MIHOMO_SS2022_SERVICE}"
   fi
 
   if [[ -f "$backup_dir$SUB_SERVER_SCRIPT" ]]; then
@@ -695,6 +758,7 @@ restore_backup_dir() {
 
   for share_file in "$HY2_CLIENT_YAML" "$HY2_CLIENT_OFFICIAL_YAML" "$HY2_CLIENT_SINGBOX_JSON" "$HY2_SHARE_TXT" "$HY2_SUB_RAW_TXT" "$HY2_SUB_NOHOP_RAW_TXT" "$HY2_SUB_B64_TXT" "$HY2_QR_PNG" \
     "$ANYTLS_CLIENT_YAML" "$ANYTLS_SHARE_TXT" "$ANYTLS_SUB_RAW_TXT" "$ANYTLS_SUB_B64_TXT" "$ANYTLS_QR_PNG" \
+    "$SS2022_CLIENT_YAML" "$SS2022_SHARE_TXT" "$SS2022_SUB_RAW_TXT" "$SS2022_SUB_B64_TXT" "$SS2022_QR_PNG" \
     "$ARGO_SHARE_TXT" "$ARGO_SUB_RAW_TXT" "$ARGO_SUB_B64_TXT" "$ARGO_QR_PNG" \
     "$COMBO_SUB_RAW_TXT" "$COMBO_SUB_B64_TXT"; do
     if [[ -f "$backup_dir$share_file" ]]; then
@@ -731,6 +795,13 @@ restore_backup_dir() {
     systemctl restart "$MIHOMO_ANYTLS_SERVICE"
   else
     systemctl disable --now "$MIHOMO_ANYTLS_SERVICE" >/dev/null 2>&1 || true
+  fi
+
+  if [[ -f "$MIHOMO_SS2022_CFG" && -x "$MIHOMO_BIN" ]]; then
+    systemctl enable "$MIHOMO_SS2022_SERVICE" >/dev/null 2>&1 || true
+    systemctl restart "$MIHOMO_SS2022_SERVICE"
+  else
+    systemctl disable --now "$MIHOMO_SS2022_SERVICE" >/dev/null 2>&1 || true
   fi
 
   if [[ -f "/etc/systemd/system/${SUB_SERVICE}" && -x "$SUB_SERVER_SCRIPT" && -d "$SUBSCRIPTION_DIR" && -s "$SSL_DIR/fullchain.cer" && -s "$SSL_DIR/private.key" ]]; then
@@ -1069,6 +1140,10 @@ write_xray_service_tuning() {
 
 write_anytls_service_tuning() {
   write_service_limit_dropin "$MIHOMO_ANYTLS_SERVICE_TUNING_DIR" "$MIHOMO_ANYTLS_SERVICE_TUNING"
+}
+
+write_ss2022_service_tuning() {
+  write_service_limit_dropin "$MIHOMO_SS2022_SERVICE_TUNING_DIR" "$MIHOMO_SS2022_SERVICE_TUNING"
 }
 
 install_xray() {
@@ -1562,6 +1637,13 @@ anytls_uri() {
     "$e_pass" "$ANYTLS_SERVER_ADDR" "$ANYTLS_PORT" "$e_sni" "$e_label"
 }
 
+ss2022_uri() {
+  local e_label userinfo
+  e_label="$(urlenc "$NODE_NAME_SS2022")"
+  userinfo="$(printf '%s' "${SS2022_CIPHER}:${SS2022_PASSWORD}" | base64 -w 0 | tr '+/' '-_' | tr -d '=')"
+  printf 'ss://%s@%s:%s#%s' "$userinfo" "$SS2022_SERVER_ADDR" "$SS2022_PORT" "$e_label"
+}
+
 argo_uri() {
   local e_sni e_host e_path e_label
   e_sni="$(urlenc "$ARGO_DOMAIN")"
@@ -1679,6 +1761,10 @@ show_node_info() {
     build_anytls_share_files
   fi
 
+  if has_ss2022_install; then
+    build_ss2022_share_files
+  fi
+
   if has_argo_install; then
     ensure_argo_quick_service
     build_argo_share_files "0" || true
@@ -1705,6 +1791,14 @@ show_node_info() {
     echo "[AnyTLS URL / mihomo YAML]"
     if [[ -f "$ANYTLS_SUB_RAW_TXT" ]]; then
       sed -n '1p' "$ANYTLS_SUB_RAW_TXT"
+    fi
+    echo
+  fi
+
+  if has_ss2022_install; then
+    echo "[Shadowsocks-2022 URL]"
+    if [[ -f "$SS2022_SUB_RAW_TXT" ]]; then
+      sed -n '1p' "$SS2022_SUB_RAW_TXT"
     fi
     echo
   fi
@@ -1737,7 +1831,7 @@ show_node_info() {
     echo
   fi
 
-  if ! has_vless_install && ! has_hy2_install && ! has_anytls_install && ! has_argo_install; then
+  if ! has_vless_install && ! has_hy2_install && ! has_anytls_install && ! has_ss2022_install && ! has_argo_install; then
     yellow "未检测到可展示的协议配置"
   fi
 
@@ -1783,9 +1877,17 @@ generate_anytls_password() {
   ANYTLS_PASSWORD="$(generate_alnum_secret 24)"
 }
 
+generate_ss2022_password() {
+  SS2022_PASSWORD="$(openssl rand -base64 32)"
+}
+
 resolve_anytls_server_addr() {
   ANYTLS_SERVER_ADDR="$DOMAIN"
   ANYTLS_TLS_SNI="$DOMAIN"
+}
+
+resolve_ss2022_server_addr() {
+  SS2022_SERVER_ADDR="$DOMAIN"
 }
 
 detect_mihomo_asset() {
@@ -2037,6 +2139,174 @@ show_anytls_node_info() {
   cyan "============================================="
 }
 
+write_ss2022_config() {
+  mkdir -p "$MIHOMO_SS2022_DIR"
+
+  cat > "$MIHOMO_SS2022_CFG" <<EOF
+mode: rule
+log-level: info
+ipv6: true
+
+listeners:
+  - name: ss2022-in
+    type: shadowsocks
+    listen: 0.0.0.0
+    port: ${SS2022_PORT}
+    cipher: ${SS2022_CIPHER}
+    password: "${SS2022_PASSWORD}"
+    udp: true
+
+rules:
+  - MATCH,DIRECT
+EOF
+
+  chmod 600 "$MIHOMO_SS2022_CFG"
+
+  cat > "/etc/systemd/system/${MIHOMO_SS2022_SERVICE}" <<EOF
+[Unit]
+Description=mihomo Shadowsocks-2022 service
+Documentation=https://github.com/MetaCubeX/mihomo
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+ExecStart=${MIHOMO_BIN} -d ${MIHOMO_SS2022_DIR}
+Restart=on-failure
+RestartSec=5s
+LimitNOFILE=1048576
+
+[Install]
+WantedBy=multi-user.target
+EOF
+
+  write_ss2022_service_tuning
+  systemctl daemon-reload
+  "$MIHOMO_BIN" -t -d "$MIHOMO_SS2022_DIR"
+  systemctl enable "$MIHOMO_SS2022_SERVICE" >/dev/null 2>&1 || true
+  systemctl restart "$MIHOMO_SS2022_SERVICE"
+}
+
+build_ss2022_share_files() {
+  local label
+  label="$NODE_NAME_SS2022"
+
+  cat > "$SS2022_CLIENT_YAML" <<EOF
+mixed-port: 7890
+allow-lan: false
+mode: rule
+log-level: info
+ipv6: true
+
+dns:
+  enable: true
+  ipv6: true
+  enhanced-mode: fake-ip
+  nameserver:
+    - https://1.1.1.1/dns-query
+    - https://8.8.8.8/dns-query
+
+proxies:
+  - name: "${label}"
+    type: ss
+    server: "${SS2022_SERVER_ADDR}"
+    port: ${SS2022_PORT}
+    cipher: "${SS2022_CIPHER}"
+    password: "${SS2022_PASSWORD}"
+    udp: true
+
+proxy-groups:
+  - name: PROXY
+    type: select
+    proxies:
+      - "${label}"
+      - DIRECT
+
+rules:
+  - GEOIP,CN,DIRECT
+  - MATCH,PROXY
+EOF
+
+  chmod 600 "$SS2022_CLIENT_YAML"
+
+  cat > "$SS2022_SHARE_TXT" <<EOF
+domain: $DOMAIN
+serverAddress: ${SS2022_SERVER_ADDR}
+serverPort: ${SS2022_PORT}
+cipher: ${SS2022_CIPHER}
+password: ${SS2022_PASSWORD}
+client: mihomo / Clash Meta compatible
+uri: $(ss2022_uri)
+note: 需要放行 TCP/UDP ${SS2022_PORT}，域名应直连服务器 IP（Cloudflare DNS-only/灰云），不能走橙云代理。
+
+=== Shadowsocks-2022 URI ===
+$(ss2022_uri)
+
+=== Shadowsocks-2022 mihomo Client YAML ===
+$SS2022_CLIENT_YAML
+EOF
+
+  ss2022_uri > "$SS2022_SUB_RAW_TXT"
+  printf '\n' >> "$SS2022_SUB_RAW_TXT"
+  base64 -w 0 < "$SS2022_SUB_RAW_TXT" > "$SS2022_SUB_B64_TXT"
+
+  if command -v qrencode >/dev/null 2>&1; then
+    qrencode -o "$SS2022_QR_PNG" -t PNG -s 8 -m 2 < "$SS2022_SUB_RAW_TXT" >/dev/null 2>&1 || true
+  fi
+}
+
+install_ss2022_core() {
+  install_mihomo_binary
+  resolve_ss2022_server_addr
+  pick_ss2022_port
+  generate_ss2022_password
+  write_ss2022_config
+  SS2022_ENABLED="1"
+  build_ss2022_share_files
+  return 0
+}
+
+install_ss2022() {
+  require_root
+
+  if ! load_state; then
+    red "请先完成菜单 1 的主安装，以便写入域名和订阅服务。"
+    return
+  fi
+
+  yellow "将为当前域名 ${DOMAIN} 安装/重装 Shadowsocks-2022（mihomo 内核，随机高位 TCP/UDP 端口）"
+  backup_existing_files
+  arm_auto_rollback
+  install_packages
+  install_ss2022_core
+  save_state
+  install_subscription_service || refresh_subscription_service
+  save_state
+  disarm_auto_rollback
+
+  green "Shadowsocks-2022 安装完成"
+  echo
+  show_ss2022_node_info
+}
+
+show_ss2022_node_info() {
+  if ! load_state || [[ "${SS2022_ENABLED:-0}" != "1" ]]; then
+    red "未检测到 Shadowsocks-2022 安装记录"
+    return
+  fi
+
+  if [[ ! -f "$SS2022_SHARE_TXT" || ! -f "$SS2022_CLIENT_YAML" || ! -f "$SS2022_SUB_B64_TXT" ]]; then
+    build_ss2022_share_files
+  fi
+
+  cyan "============== Shadowsocks-2022 节点信息 =============="
+  echo "[Shadowsocks-2022 URL]"
+  if [[ -f "$SS2022_SUB_RAW_TXT" ]]; then
+    sed -n '1p' "$SS2022_SUB_RAW_TXT"
+  fi
+  cyan "======================================================="
+}
+
 write_hysteria2_config() {
   mkdir -p /etc/hysteria
 
@@ -2252,6 +2522,18 @@ write_uri_subscription_raw() {
     fi
   fi
 
+  if has_ss2022_install; then
+    if [[ ! -f "$SS2022_SUB_RAW_TXT" ]]; then
+      build_ss2022_share_files
+    fi
+    if [[ -f "$SS2022_SUB_RAW_TXT" ]]; then
+      sed '/^[[:space:]]*$/d' "$SS2022_SUB_RAW_TXT" >> "$out_file"
+    else
+      ss2022_uri >> "$out_file"
+      printf '\n' >> "$out_file"
+    fi
+  fi
+
   if has_argo_install; then
     ensure_argo_quick_service
     resolve_argo_domain "0" || true
@@ -2367,6 +2649,20 @@ EOF
       - h2
       - http/1.1
     skip-cert-verify: false
+EOF
+  fi
+
+  if has_ss2022_install; then
+    name="$NODE_NAME_SS2022"
+    proxies+=("$name")
+    cat >> "$SUB_CLASH_YAML" <<EOF
+  - name: $(yaml_quote "$name")
+    type: ss
+    server: $(yaml_quote "$SS2022_SERVER_ADDR")
+    port: ${SS2022_PORT}
+    cipher: $(yaml_quote "$SS2022_CIPHER")
+    password: $(yaml_quote "$SS2022_PASSWORD")
+    udp: true
 EOF
   fi
 
@@ -3326,6 +3622,10 @@ show_combined_subscription() {
     build_anytls_share_files
   fi
 
+  if has_ss2022_install; then
+    build_ss2022_share_files
+  fi
+
   if has_argo_install; then
     build_argo_share_files || true
     save_state
@@ -3336,7 +3636,7 @@ show_combined_subscription() {
     return
   fi
 
-  cyan "========= 合并 URI 订阅（VLESS / HY2 / AnyTLS / Argo） ========="
+  cyan "========= 合并 URI 订阅（VLESS / HY2 / AnyTLS / SS2022 / Argo） ========="
   echo "订阅原文文件: $COMBO_SUB_RAW_TXT"
   echo "订阅 Base64 文件: $COMBO_SUB_B64_TXT"
   if has_subscription_service; then
@@ -3411,6 +3711,32 @@ reset_anytls_password() {
   show_anytls_node_info
 }
 
+reset_ss2022_password() {
+  require_root
+
+  if ! load_state || [[ "${SS2022_ENABLED:-0}" != "1" ]]; then
+    red "未检测到 Shadowsocks-2022 安装记录"
+    return
+  fi
+
+  yellow "此操作将重置 Shadowsocks-2022 密码，并重新生成 mihomo / Clash YAML。"
+  backup_existing_files
+  arm_auto_rollback
+  if [[ ! -x "$MIHOMO_BIN" ]]; then
+    install_mihomo_binary
+  fi
+  generate_ss2022_password
+  write_ss2022_config
+  save_state
+  build_ss2022_share_files
+  refresh_subscription_service
+  disarm_auto_rollback
+
+  green "Shadowsocks-2022 密码已重置"
+  echo
+  show_ss2022_node_info
+}
+
 uninstall_hysteria2() {
   require_root
 
@@ -3467,6 +3793,34 @@ uninstall_anytls() {
   green "AnyTLS 已卸载（配置级）"
 }
 
+uninstall_ss2022() {
+  require_root
+
+  if ! load_state || [[ "${SS2022_ENABLED:-0}" != "1" ]]; then
+    red "未检测到 Shadowsocks-2022 安装记录"
+    return
+  fi
+
+  yellow "将停止并清理 Shadowsocks-2022 / mihomo 服务配置与分享文件"
+  yellow "不会自动卸载 mihomo 二进制: ${MIHOMO_BIN}"
+  read -r -p "确认卸载 Shadowsocks-2022？[y/N]: " ans
+  [[ "$ans" =~ ^[Yy]$ ]] || return
+
+  systemctl disable --now "$MIHOMO_SS2022_SERVICE" >/dev/null 2>&1 || true
+  rm -rf "$MIHOMO_SS2022_DIR"
+  rm -f "/etc/systemd/system/${MIHOMO_SS2022_SERVICE}" "$SS2022_CLIENT_YAML" "$SS2022_SHARE_TXT" "$SS2022_SUB_RAW_TXT" "$SS2022_SUB_B64_TXT" "$SS2022_QR_PNG"
+  systemctl daemon-reload >/dev/null 2>&1 || true
+
+  SS2022_ENABLED="0"
+  SS2022_PORT=""
+  SS2022_PASSWORD=""
+  SS2022_SERVER_ADDR=""
+  save_state
+  refresh_subscription_service
+
+  green "Shadowsocks-2022 已卸载（配置级）"
+}
+
 uninstall_argo() {
   require_root
 
@@ -3516,8 +3870,11 @@ reset_menu() {
   if has_anytls_install; then
     echo "3) 重置 AnyTLS 密码"
   fi
-  if has_vless_install || has_hy2_install || has_anytls_install; then
-    echo "4) 重置全部已安装协议"
+  if has_ss2022_install; then
+    echo "4) 重置 Shadowsocks-2022 密码"
+  fi
+  if has_vless_install || has_hy2_install || has_anytls_install || has_ss2022_install; then
+    echo "5) 重置全部已安装协议"
   fi
   echo "0) 返回"
   read -r -p "请选择: " choice
@@ -3539,6 +3896,11 @@ reset_menu() {
       fi
       ;;
     4)
+      if has_ss2022_install; then
+        reset_ss2022_password
+      fi
+      ;;
+    5)
       if has_vless_install; then
         reset_node_identity
       fi
@@ -3547,6 +3909,9 @@ reset_menu() {
       fi
       if has_anytls_install; then
         reset_anytls_password
+      fi
+      if has_ss2022_install; then
+        reset_ss2022_password
       fi
       ;;
     *)
@@ -3570,8 +3935,11 @@ uninstall_menu() {
   if has_anytls_install; then
     echo "3) 仅卸载 AnyTLS"
   fi
+  if has_ss2022_install; then
+    echo "4) 仅卸载 Shadowsocks-2022"
+  fi
   if has_argo_install; then
-    echo "4) 仅卸载 Argo / Cloudflare Tunnel"
+    echo "5) 仅卸载 Argo / Cloudflare Tunnel"
   fi
   echo "0) 返回"
   read -r -p "请选择: " choice
@@ -3589,6 +3957,11 @@ uninstall_menu() {
       fi
       ;;
     4)
+      if has_ss2022_install; then
+        uninstall_ss2022
+      fi
+      ;;
+    5)
       if has_argo_install; then
         uninstall_argo
       fi
@@ -3599,7 +3972,7 @@ uninstall_menu() {
 }
 
 show_status() {
-  local bbr_cc bbr_qdisc kernel xray_status nginx_status hy2_status anytls_status sub_status argo_status tcp_ports
+  local bbr_cc bbr_qdisc kernel xray_status nginx_status hy2_status anytls_status ss2022_status sub_status argo_status tcp_ports udp_ports
 
   load_state || true
 
@@ -3608,6 +3981,7 @@ show_status() {
   nginx_status="$(systemctl is-active nginx 2>/dev/null || true)"
   hy2_status="$(systemctl is-active "$HY2_SERVICE" 2>/dev/null || true)"
   anytls_status="$(systemctl is-active "$MIHOMO_ANYTLS_SERVICE" 2>/dev/null || true)"
+  ss2022_status="$(systemctl is-active "$MIHOMO_SS2022_SERVICE" 2>/dev/null || true)"
   sub_status="$(systemctl is-active "$SUB_SERVICE" 2>/dev/null || true)"
   argo_status="$(systemctl is-active "$ARGO_SERVICE" 2>/dev/null || true)"
   bbr_cc="$(sysctl -n net.ipv4.tcp_congestion_control 2>/dev/null || true)"
@@ -3618,6 +3992,7 @@ show_status() {
   echo "target_port  : ${TARGET_PORT:-unknown}"
   echo "hy2_port     : ${HY2_PORT:-unknown}"
   echo "anytls_port  : ${ANYTLS_PORT:-unknown}"
+  echo "ss2022_port  : ${SS2022_PORT:-unknown}"
   echo "sub_port     : ${SUB_PORT:-unknown}"
   echo "argo_local   : ${ARGO_LOCAL_PORT:-unknown}"
   echo "argo_domain  : ${ARGO_DOMAIN:-pending}"
@@ -3628,6 +4003,7 @@ show_status() {
   echo "nginx        : ${nginx_status:-unknown}"
   echo "hysteria2    : ${hy2_status:-unknown}"
   echo "anytls       : ${anytls_status:-unknown}"
+  echo "ss2022       : ${ss2022_status:-unknown}"
   echo "subscription : ${sub_status:-unknown}"
   echo "argo         : ${argo_status:-unknown}"
   echo "tcp_cc       : ${bbr_cc:-unknown}"
@@ -3657,6 +4033,9 @@ show_status() {
   if [[ -n "${ANYTLS_PORT:-}" ]]; then
     tcp_ports="${tcp_ports}|${ANYTLS_PORT}"
   fi
+  if [[ -n "${SS2022_PORT:-}" ]]; then
+    tcp_ports="${tcp_ports}|${SS2022_PORT}"
+  fi
   if [[ -n "${SUB_PORT:-}" ]]; then
     tcp_ports="${tcp_ports}|${SUB_PORT}"
   fi
@@ -3664,8 +4043,15 @@ show_status() {
     tcp_ports="${tcp_ports}|${ARGO_LOCAL_PORT}"
   fi
   ss -ltnp | grep -E "(:|\\])(${tcp_ports})\\b" || true
+  udp_ports=""
   if [[ -n "${HY2_PORT:-}" ]]; then
-    ss -lunp | grep -E "(:|\\])(${HY2_PORT})\\b" || true
+    udp_ports="${HY2_PORT}"
+  fi
+  if [[ -n "${SS2022_PORT:-}" ]]; then
+    udp_ports="${udp_ports:+${udp_ports}|}${SS2022_PORT}"
+  fi
+  if [[ -n "$udp_ports" ]]; then
+    ss -lunp | grep -E "(:|\\])(${udp_ports})\\b" || true
   fi
   echo
 
@@ -3695,6 +4081,9 @@ restart_services() {
   fi
   if has_anytls_install; then
     write_anytls_config
+  fi
+  if has_ss2022_install; then
+    write_ss2022_config
   fi
   if has_argo_install; then
     write_argo_service
@@ -3743,6 +4132,12 @@ show_logs() {
     journalctl -u "$MIHOMO_ANYTLS_SERVICE" -n 50 --no-pager 2>/dev/null || true
   fi
 
+  if has_ss2022_install; then
+    echo
+    echo "========== Shadowsocks-2022 / mihomo 日志（最近 50 行） =========="
+    journalctl -u "$MIHOMO_SS2022_SERVICE" -n 50 --no-pager 2>/dev/null || true
+  fi
+
   if has_argo_install; then
     echo
     echo "========== Argo / cloudflared 日志（最近 50 行） =========="
@@ -3762,6 +4157,7 @@ prompt_install_profile() {
   INSTALL_WANT_HY2="0"
   INSTALL_WANT_ANYTLS="0"
   INSTALL_WANT_ARGO="0"
+  INSTALL_WANT_SS2022="0"
   INSTALL_WANT_BBRV3="0"
 
   cat <<'EOF'
@@ -3770,12 +4166,12 @@ prompt_install_profile() {
 2) Hysteria2
 3) AnyTLS（mihomo / Clash 系）
 4) Argo / Cloudflare Quick Tunnel
-5) VLESS + Hysteria2 + AnyTLS
-6) VLESS + Hysteria2 + AnyTLS + Argo（不强制换内核）
-7) VLESS + Hysteria2 + AnyTLS + Argo + BBRv3（推荐，回车默认）
+5) Shadowsocks-2022（mihomo / TCP+UDP）
+6) VLESS + Hysteria2 + AnyTLS + Argo + Shadowsocks-2022（不强制换内核）
+7) VLESS + Hysteria2 + AnyTLS + Argo + Shadowsocks-2022 + BBRv3（推荐，回车默认）
 0) 返回
 
-可输入单项，也可逗号组合，例如：1,2,4
+可输入单项，也可逗号组合，例如：1,2,5
 EOF
   read -r -p "请选择 [默认: 7] 或组合: " choice
   choice="${choice:-7}"
@@ -3802,21 +4198,21 @@ EOF
       INSTALL_WANT_ARGO="1"
       ;;
     5)
-      INSTALL_WANT_VLESS="1"
-      INSTALL_WANT_HY2="1"
-      INSTALL_WANT_ANYTLS="1"
+      INSTALL_WANT_SS2022="1"
       ;;
     6)
       INSTALL_WANT_VLESS="1"
       INSTALL_WANT_HY2="1"
       INSTALL_WANT_ANYTLS="1"
       INSTALL_WANT_ARGO="1"
+      INSTALL_WANT_SS2022="1"
       ;;
     7)
       INSTALL_WANT_VLESS="1"
       INSTALL_WANT_HY2="1"
       INSTALL_WANT_ANYTLS="1"
       INSTALL_WANT_ARGO="1"
+      INSTALL_WANT_SS2022="1"
       INSTALL_WANT_BBRV3="1"
       ;;
     *)
@@ -3844,7 +4240,7 @@ full_install() {
   fi
 
   prompt_install_profile
-  if [[ "$INSTALL_WANT_VLESS" != "1" && "$INSTALL_WANT_HY2" != "1" && "$INSTALL_WANT_ANYTLS" != "1" && "$INSTALL_WANT_ARGO" != "1" ]]; then
+  if [[ "$INSTALL_WANT_VLESS" != "1" && "$INSTALL_WANT_HY2" != "1" && "$INSTALL_WANT_ANYTLS" != "1" && "$INSTALL_WANT_ARGO" != "1" && "$INSTALL_WANT_SS2022" != "1" ]]; then
     return
   fi
 
@@ -3884,6 +4280,11 @@ full_install() {
   if [[ "$INSTALL_WANT_ARGO" == "1" ]]; then
     yellow "将安装 / 重装 Argo（Cloudflare Quick Tunnel + VLESS-WS）"
     yellow "Quick Tunnel 不需要 Cloudflare 账号，但 trycloudflare.com 域名重启后可能变化。"
+  fi
+
+  if [[ "$INSTALL_WANT_SS2022" == "1" ]]; then
+    yellow "将安装 / 重装 Shadowsocks-2022（mihomo 内核，随机高位 TCP/UDP 端口）"
+    yellow "Shadowsocks-2022 将导出 ss:// 链接与 mihomo / Clash YAML，并写入智能订阅。"
   fi
 
   if [[ "${INSTALL_WANT_BBRV3:-0}" == "1" ]]; then
@@ -3938,6 +4339,10 @@ full_install() {
     install_argo_core
   fi
 
+  if [[ "$INSTALL_WANT_SS2022" == "1" ]]; then
+    install_ss2022_core
+  fi
+
   save_state
   if [[ "$INSTALL_WANT_ARGO" == "1" && "${ARGO_ENABLED:-0}" == "1" ]]; then
     auto_tune_argo_core "0" || true
@@ -3950,6 +4355,9 @@ full_install() {
   fi
   if has_anytls_install; then
     build_anytls_share_files
+  fi
+  if has_ss2022_install; then
+    build_ss2022_share_files
   fi
   if has_argo_install; then
     build_argo_share_files || true
@@ -4043,7 +4451,7 @@ uninstall_all() {
 
   require_root
 
-  yellow "将删除本脚本生成的 xray/nginx/hysteria2/anytls/argo/订阅 配置与分享文件"
+  yellow "将删除本脚本生成的 xray/nginx/hysteria2/anytls/ss2022/argo/订阅 配置与分享文件"
   yellow "不会自动卸载 xray/nginx/hysteria/mihomo/cloudflared 二进制或软件包"
   read -r -p "确认卸载？[y/N]: " ans
   [[ "$ans" =~ ^[Yy]$ ]] || return
@@ -4067,6 +4475,7 @@ uninstall_all() {
   stop_all_related
   systemctl disable --now "$HY2_SERVICE" >/dev/null 2>&1 || true
   systemctl disable --now "$MIHOMO_ANYTLS_SERVICE" >/dev/null 2>&1 || true
+  systemctl disable --now "$MIHOMO_SS2022_SERVICE" >/dev/null 2>&1 || true
   systemctl disable --now "$SUB_SERVICE" >/dev/null 2>&1 || true
   systemctl disable --now "$ARGO_SERVICE" >/dev/null 2>&1 || true
   clear_hy2_port_hopping_rules
@@ -4074,13 +4483,14 @@ uninstall_all() {
   rm -f "$XRAY_CFG" "$NGINX_CFG" "$NGINX_REALIP_CFG" "$CLIENT_JSON" "$SHARE_TXT" "$SUB_RAW_TXT" "$SUB_B64_TXT" "$NODE_QR_PNG" \
     "$HY2_CLIENT_YAML" "$HY2_CLIENT_OFFICIAL_YAML" "$HY2_CLIENT_SINGBOX_JSON" "$HY2_SHARE_TXT" "$HY2_SUB_RAW_TXT" "$HY2_SUB_NOHOP_RAW_TXT" "$HY2_SUB_B64_TXT" "$HY2_QR_PNG" \
     "$ANYTLS_CLIENT_YAML" "$ANYTLS_SHARE_TXT" "$ANYTLS_SUB_RAW_TXT" "$ANYTLS_SUB_B64_TXT" "$ANYTLS_QR_PNG" \
+    "$SS2022_CLIENT_YAML" "$SS2022_SHARE_TXT" "$SS2022_SUB_RAW_TXT" "$SS2022_SUB_B64_TXT" "$SS2022_QR_PNG" \
     "$ARGO_SHARE_TXT" "$ARGO_SUB_RAW_TXT" "$ARGO_SUB_B64_TXT" "$ARGO_QR_PNG" \
     "$SUB_SERVER_SCRIPT" "$COMBO_SUB_RAW_TXT" "$COMBO_SUB_B64_TXT" "$BBR_SYSCTL" "$XANMOD_APT_LIST" "$XANMOD_KEYRING" \
-    "$XRAY_SERVICE_TUNING" "$MIHOMO_ANYTLS_SERVICE_TUNING"
-  rmdir "$XRAY_SERVICE_TUNING_DIR" "$MIHOMO_ANYTLS_SERVICE_TUNING_DIR" >/dev/null 2>&1 || true
-  rm -f "/etc/systemd/system/${MIHOMO_ANYTLS_SERVICE}" "/etc/systemd/system/${SUB_SERVICE}" "/etc/systemd/system/${ARGO_SERVICE}"
+    "$XRAY_SERVICE_TUNING" "$MIHOMO_ANYTLS_SERVICE_TUNING" "$MIHOMO_SS2022_SERVICE_TUNING"
+  rmdir "$XRAY_SERVICE_TUNING_DIR" "$MIHOMO_ANYTLS_SERVICE_TUNING_DIR" "$MIHOMO_SS2022_SERVICE_TUNING_DIR" >/dev/null 2>&1 || true
+  rm -f "/etc/systemd/system/${MIHOMO_ANYTLS_SERVICE}" "/etc/systemd/system/${MIHOMO_SS2022_SERVICE}" "/etc/systemd/system/${SUB_SERVICE}" "/etc/systemd/system/${ARGO_SERVICE}"
   rm -rf /etc/hysteria
-  rm -rf "$MIHOMO_ANYTLS_DIR" "$SUBSCRIPTION_DIR" "$WEB_ROOT" "$SSL_DIR" "$STATE_DIR"
+  rm -rf "$MIHOMO_ANYTLS_DIR" "$MIHOMO_SS2022_DIR" "$SUBSCRIPTION_DIR" "$WEB_ROOT" "$SSL_DIR" "$STATE_DIR"
   systemctl daemon-reload >/dev/null 2>&1 || true
 
   green "卸载完成（仅清理本脚本生成内容）"
@@ -4094,7 +4504,7 @@ Usage:
   ./scripts/install.sh --version
 
 This script opens an interactive menu for:
-  1) Install / reinstall (choose VLESS / HY2 / AnyTLS / Argo / combinations)
+  1) Install / reinstall (choose VLESS / HY2 / AnyTLS / SS2022 / Argo / combinations)
   2) Renew certificate
   3) Show node info + URL + QR
   4) Show service status
@@ -4111,7 +4521,7 @@ menu() {
     clear
     cat <<EOF
 =============================================
-      VLESS + HY2 + AnyTLS + Argo 一键脚本
+      VLESS + HY2 + AnyTLS + SS2022 + Argo 一键脚本
 =============================================
 1) 全新安装 / 重装
 2) 重签 / 续签证书

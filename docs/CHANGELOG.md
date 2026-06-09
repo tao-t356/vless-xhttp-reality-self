@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.18.5 - 2026-06-10
+
+- 新增 Shadowsocks-2022（`2022-blake3-aes-256-gcm`）
+- 使用 mihomo 独立服务监听随机高位 TCP+UDP 端口
+- 默认安装选项 `7` 变为 VLESS + Hysteria2 + AnyTLS + Argo + Shadowsocks-2022 + BBRv3
+- 智能订阅新增 `ss://` URI 与 Clash / mihomo YAML 节点
+- 状态、日志、重启、重置密码、卸载、备份/恢复流程纳入 Shadowsocks-2022
+
 ## 0.12.8 - 2026-04-27
 
 - HY2 默认输出 URL / 二维码 改为 `No Hop / v2rayN Import`

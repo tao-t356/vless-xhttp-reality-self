@@ -10,6 +10,7 @@
 - REALITY
 - Hysteria2
 - AnyTLS（mihomo / Clash 系）
+- Shadowsocks-2022（mihomo / Clash 系）
 - Argo / Cloudflare Quick Tunnel
 - 智能订阅
 - 偷自己域名（steal oneself）
@@ -35,6 +36,9 @@
 - 支持额外启用 **AnyTLS / mihomo / 随机高位 TCP 端口**
 - AnyTLS 复用同一域名和证书
 - AnyTLS 导出 mihomo / Clash YAML，也导出 `anytls://` URI
+- 支持额外启用 **Shadowsocks-2022 / mihomo / 随机高位 TCP+UDP 端口**
+- Shadowsocks-2022 使用 `2022-blake3-aes-256-gcm`
+- Shadowsocks-2022 导出 mihomo / Clash YAML，也导出 `ss://` URI
 - 支持额外启用 **Argo / Cloudflare Quick Tunnel / VLESS-WS**
 - Argo 不需要 Cloudflare 账号，使用 `trycloudflare.com` 临时域名
 - 自动生成智能订阅 HTTPS 服务：
@@ -47,9 +51,10 @@
   - 仅安装 VLESS
   - 仅安装 Hysteria2
   - 仅安装 AnyTLS
+  - 仅安装 Shadowsocks-2022
   - 仅安装 Argo
-  - 任意组合安装 VLESS / Hysteria2 / AnyTLS / Argo
-  - 默认回车：VLESS + Hysteria2 + AnyTLS + Argo + BBRv3
+  - 任意组合安装 VLESS / Hysteria2 / AnyTLS / Shadowsocks-2022 / Argo
+  - 默认回车：VLESS + Hysteria2 + AnyTLS + Argo + Shadowsocks-2022 + BBRv3
 - Hysteria2 额外导出：
   - 官方客户端 YAML
   - sing-box 客户端 JSON
@@ -75,6 +80,11 @@
   - 使用有效域名证书
   - `sni=你的域名`
   - 导出完整 mihomo / Clash YAML 与标准 `anytls://密码@域名:端口/?sni=域名&insecure=0` URI
+- Shadowsocks-2022 默认走“轻量兼容备用”导出：
+  - mihomo 独立 systemd 服务
+  - 随机高位 TCP+UDP 端口，避免占用 `443`
+  - 使用 `2022-blake3-aes-256-gcm` 与 32 字节 base64 密码
+  - 导出完整 mihomo / Clash YAML 与标准 `ss://` URI
 - Argo 默认走“临时隧道优先”导出：
   - cloudflared 独立 systemd 服务
   - 本地 Xray 增加 VLESS-WS 入站
@@ -85,6 +95,7 @@
   - VLESS URL
   - Hysteria2 URL
   - AnyTLS URL
+  - Shadowsocks-2022 URL
   - Argo URL
   - 智能订阅链接
   - 智能订阅二维码
@@ -93,7 +104,7 @@
 - 提供重启服务与查看日志菜单
 - 维护操作失败时自动回滚到最近备份
 - 提供最近一次备份恢复菜单
-- 支持一键重置 `UUID / path / shortId / REALITY key`、HY2 密码、AnyTLS 密码
+- 支持一键重置 `UUID / path / shortId / REALITY key`、HY2 密码、AnyTLS 密码、Shadowsocks-2022 密码
 
 ## 架构说明
 
@@ -106,12 +117,14 @@ flowchart TD
   E --> F["Nginx fake site"]
   G["Hysteria2 Client"] --> H["High UDP / Hysteria2"]
   I["mihomo / Clash Client"] --> J["High TCP / AnyTLS"]
+  P["SS2022 Client"] --> Q["High TCP+UDP / Shadowsocks-2022"]
   K["Cloudflare Edge"] --> L["cloudflared Quick Tunnel"]
   L --> M["127.0.0.1 High TCP / VLESS-WS"]
   N["Clash / v2rayN / Shadowrocket"] --> O["High HTTPS / Smart Subscription"]
 ```
 
 > AnyTLS 当前不和 REALITY 组合；脚本按 mihomo 支持方式使用证书 TLS，并单独监听随机高位 TCP 端口。
+> Shadowsocks-2022 是客户端直连随机高位 TCP+UDP 端口；域名应直连服务器 IP（DNS-only / 灰云），不能走 Cloudflare 橙云代理。
 > Argo 使用 Cloudflare Quick Tunnel，`trycloudflare.com` 域名是临时域名，服务重启后可能变化。
 > 默认安装选项 `7` 会通过 XanMod 官方源优先安装 `linux-xanmod-x64v3`，源里没有该包时自动尝试 `linux-xanmod-lts-x64v3`；仍不可用时跳过换内核并继续安装协议。新内核必须重启 VPS 后才会生效；安装完成并输出节点后，脚本会提示回车立即重启。
 
@@ -225,6 +238,13 @@ bash <(curl -fsSL https://raw.githubusercontent.com/tao-t356/vless-xhttp-reality
 /root/vless-xhttp-reality-self-anytls-subscription-raw.txt
 /root/vless-xhttp-reality-self-anytls-subscription-base64.txt
 /root/vless-xhttp-reality-self-anytls-node-qr.png
+/etc/mihomo-ss2022/config.yaml
+/etc/systemd/system/mihomo-ss2022.service
+/root/vless-xhttp-reality-self-ss2022-mihomo-client.yaml
+/root/vless-xhttp-reality-self-ss2022-share.txt
+/root/vless-xhttp-reality-self-ss2022-subscription-raw.txt
+/root/vless-xhttp-reality-self-ss2022-subscription-base64.txt
+/root/vless-xhttp-reality-self-ss2022-node-qr.png
 /etc/vless-xhttp-reality-self/subscription/raw.txt
 /etc/vless-xhttp-reality-self/subscription/base64.txt
 /etc/vless-xhttp-reality-self/subscription/clash.yaml
@@ -249,7 +269,7 @@ bash <(curl -fsSL https://raw.githubusercontent.com/tao-t356/vless-xhttp-reality
   - `/etc/nginx/conf.d/vless-xhttp-reality-self.conf`
 - 但脚本会先把检测到的旧配置备份到 `/root/vless-xhttp-reality-self-backup/`
 - 自动回滚依赖最近一次成功生成的备份
-- `examples/` 目录仍只提供 **Xray 客户端示例**；安装脚本会动态导出 HY2 / AnyTLS / Argo 分享文件
+- `examples/` 目录仍只提供 **Xray 客户端示例**；安装脚本会动态导出 HY2 / AnyTLS / Shadowsocks-2022 / Argo 分享文件
 - `sing-box` 对 XHTTP 的完整兼容性建议单独验证后再补充
 - Hysteria2 当前使用 **password auth**
 - Hysteria2 现支持可选 `obfs: salamander`
@@ -260,6 +280,9 @@ bash <(curl -fsSL https://raw.githubusercontent.com/tao-t356/vless-xhttp-reality
 - AnyTLS 是客户端直连随机高位 TCP 端口，云安全组/系统防火墙必须放行该端口
 - 如果域名使用 Cloudflare，AnyTLS 这类直连节点应使用 **DNS-only / 灰云**，不能走橙云代理；Argo 通不代表 AnyTLS 高位端口可达
 - mihomo 当前不支持 AnyTLS + REALITY 组合
+- Shadowsocks-2022 当前使用 mihomo 作为服务端内核
+- Shadowsocks-2022 是客户端直连随机高位 TCP+UDP 端口，云安全组/系统防火墙必须同时放行该端口的 TCP 和 UDP
+- 如果域名使用 Cloudflare，Shadowsocks-2022 这类直连节点应使用 **DNS-only / 灰云**，不能走橙云代理
 - 智能订阅的自动识别基于客户端 `User-Agent`；识别不准时请使用 `?target=...` 强制指定
 - 智能订阅服务监听随机高位 HTTPS 端口，需要手动放行服务器防火墙和云安全组
 - Argo 使用 Cloudflare Quick Tunnel，`trycloudflare.com` 域名不是稳定域名，服务重启或重装后可能变化
@@ -305,6 +328,8 @@ bash <(curl -fsSL https://raw.githubusercontent.com/tao-t356/vless-xhttp-reality
 - [Hysteria 2 URI Scheme](https://v2.hysteria.network/docs/developers/URI-Scheme/)
 - [mihomo AnyTLS inbound](https://wiki.metacubex.one/ru/config/inbound/listeners/anytls/)
 - [mihomo AnyTLS proxy](https://github.com/MetaCubeX/Meta-Docs/blob/main/docs/config/proxies/anytls.ru.md)
+- [mihomo Shadowsocks inbound](https://wiki.metacubex.one/ru/config/inbound/listeners/ss/)
+- [mihomo Shadowsocks proxy](https://wiki.metacubex.one/config/proxies/ss/)
 - [AnyTLS reference implementation](https://github.com/anytls/anytls-go)
 - [Cloudflare Quick Tunnels](https://developers.cloudflare.com/cloudflare-one/connections/connect-networks/do-more-with-tunnels/trycloudflare/)
 - [cloudflared GitHub](https://github.com/cloudflare/cloudflared)
