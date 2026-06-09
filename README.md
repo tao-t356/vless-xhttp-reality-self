@@ -29,7 +29,7 @@
 - 自动检测并迁移现有 **Nginx 443 网站** 到 `127.0.0.1:8443`
 - 默认一键安装会尝试安装 **XanMod x64v3 / BBRv3** 内核；包不可用时自动改用 LTS 或跳过换内核，并继续应用 TCP/BBR 调优
 - `443` 使用 REALITY
-- 内部通过 `fallback -> @xhttp`，XHTTP 显式使用 `stream-one`
+- 内部通过 `fallback -> @xhttp`，XHTTP 显式使用吞吐优先的 `stream-up`
 - 支持额外启用 **Hysteria2 / 随机高位 UDP 端口**
 - Hysteria2 复用同一域名和证书
 - Hysteria2 支持可选 **obfs(salamander)**
@@ -84,6 +84,7 @@
   - mihomo 独立 systemd 服务
   - 随机高位 TCP+UDP 端口，避免占用 `443`
   - 使用 `2022-blake3-aes-256-gcm` 与 32 字节 base64 密码
+  - Clash / mihomo 订阅默认启用 `tfo` 与 IPv4 优先
   - 导出完整 mihomo / Clash YAML 与标准 `ss://` URI
 - Argo 默认走“临时隧道优先”导出：
   - cloudflared 独立 systemd 服务

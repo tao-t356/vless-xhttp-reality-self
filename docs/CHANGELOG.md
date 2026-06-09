@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.18.6 - 2026-06-10
+
+- VLESS + XHTTP 默认模式从 `stream-one` 调整为吞吐优先的 `stream-up`
+- VLESS 服务端 / 客户端 JSON 默认启用 TCP Fast Open sockopt
+- 智能订阅中的 VLESS Clash / mihomo 节点补充 `tfo`、IPv4 优先与 XHTTP 复用限制，改善多线程测速吞吐
+- Shadowsocks-2022 Clash / mihomo 客户端 YAML 与智能订阅默认补充 `tfo`、IPv4 优先
+- TCP/BBR 调优补充 `optmem`、keepalive 与 UDP 最小收发缓存参数
+
 ## 0.18.5 - 2026-06-10
 
 - 新增 Shadowsocks-2022（`2022-blake3-aes-256-gcm`）

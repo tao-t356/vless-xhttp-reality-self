@@ -2,13 +2,14 @@
 set -Eeuo pipefail
 
 APP_NAME="vless-xhttp-reality-self"
-APP_VERSION="0.18.5"
+APP_VERSION="0.18.6"
 
 NODE_NAME_VLESS="vless+xhttp-reality"
 NODE_NAME_HY2="hy2"
 NODE_NAME_ANYTLS="anytls"
 NODE_NAME_ARGO="argo"
 NODE_NAME_SS2022="ss2022"
+VLESS_XHTTP_MODE="stream-up"
 
 STATE_DIR="/etc/${APP_NAME}"
 STATE_FILE="${STATE_DIR}/install.env"
@@ -1090,6 +1091,7 @@ net.core.rmem_default = 262144
 net.core.wmem_default = 262144
 net.core.rmem_max = 134217728
 net.core.wmem_max = 134217728
+net.core.optmem_max = 67108864
 net.ipv4.tcp_rmem = 4096 87380 67108864
 net.ipv4.tcp_wmem = 4096 65536 67108864
 net.ipv4.tcp_max_syn_backlog = 65535
@@ -1099,6 +1101,11 @@ net.ipv4.tcp_slow_start_after_idle = 0
 net.ipv4.tcp_no_metrics_save = 1
 net.ipv4.tcp_tw_reuse = 1
 net.ipv4.tcp_fin_timeout = 15
+net.ipv4.tcp_keepalive_time = 60
+net.ipv4.tcp_keepalive_intvl = 10
+net.ipv4.tcp_keepalive_probes = 6
+net.ipv4.udp_rmem_min = 8192
+net.ipv4.udp_wmem_min = 8192
 net.ipv4.ip_local_port_range = 10000 65535
 fs.file-max = 2097152
 EOF
@@ -1491,7 +1498,7 @@ write_xray_config() {
       "streamSettings": {
         "network": "xhttp",
         "xhttpSettings": {
-          "mode": "stream-one",
+          "mode": "$VLESS_XHTTP_MODE",
           "path": "$XHTTP_PATH"
         }
       },
@@ -1519,6 +1526,9 @@ write_xray_config() {
       "streamSettings": {
         "network": "raw",
         "security": "reality",
+        "sockopt": {
+          "tcpFastOpen": true
+        },
         "realitySettings": {
           "show": false,
           "target": "127.0.0.1:$TARGET_PORT",
@@ -1700,8 +1710,11 @@ build_client_files() {
       "streamSettings": {
         "network": "xhttp",
         "security": "reality",
+        "sockopt": {
+          "tcpFastOpen": true
+        },
         "xhttpSettings": {
-          "mode": "stream-one",
+          "mode": "$VLESS_XHTTP_MODE",
           "path": "$XHTTP_PATH"
         },
         "realitySettings": {
@@ -1717,7 +1730,7 @@ build_client_files() {
 }
 EOF
 
-  uri="vless://${UUID}@${DOMAIN}:443?encryption=none&security=reality&sni=${e_sni}&fp=chrome&pbk=${e_pbk}&sid=${e_sid}&type=xhttp&mode=stream-one&path=${e_path}#${e_label}"
+  uri="vless://${UUID}@${DOMAIN}:443?encryption=none&security=reality&sni=${e_sni}&fp=chrome&pbk=${e_pbk}&sid=${e_sid}&type=xhttp&mode=${VLESS_XHTTP_MODE}&path=${e_path}#${e_label}"
 
   cat > "$SHARE_TXT" <<EOF
 domain: $DOMAIN
@@ -2214,6 +2227,8 @@ proxies:
     cipher: "${SS2022_CIPHER}"
     password: "${SS2022_PASSWORD}"
     udp: true
+    tfo: true
+    ip-version: ipv4-prefer
 
 proxy-groups:
   - name: PROXY
@@ -2596,6 +2611,8 @@ EOF
     tls: true
     udp: true
     xudp: true
+    tfo: true
+    ip-version: ipv4-prefer
     servername: $(yaml_quote "$DOMAIN")
     client-fingerprint: chrome
     reality-opts:
@@ -2603,8 +2620,10 @@ EOF
       short-id: $(yaml_quote "$SHORT_ID")
     xhttp-opts:
       path: $(yaml_quote "$XHTTP_PATH")
-      mode: stream-one
+      mode: ${VLESS_XHTTP_MODE}
       host: $(yaml_quote "$DOMAIN")
+      reuse-settings:
+        max-concurrency: "1"
 EOF
   fi
 
@@ -2663,6 +2682,8 @@ EOF
     cipher: $(yaml_quote "$SS2022_CIPHER")
     password: $(yaml_quote "$SS2022_PASSWORD")
     udp: true
+    tfo: true
+    ip-version: ipv4-prefer
 EOF
   fi
 
