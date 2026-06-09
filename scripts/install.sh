@@ -2,7 +2,7 @@
 set -Eeuo pipefail
 
 APP_NAME="vless-xhttp-reality-self"
-APP_VERSION="0.18.1"
+APP_VERSION="0.18.2"
 
 NODE_NAME_VLESS="vless+xhttp-reality"
 NODE_NAME_HY2="hy2"
@@ -77,6 +77,7 @@ BBR_SYSCTL="/etc/sysctl.d/99-${APP_NAME}-bbr.conf"
 XANMOD_KEYRING="/etc/apt/keyrings/xanmod-archive-keyring.gpg"
 XANMOD_APT_LIST="/etc/apt/sources.list.d/xanmod-release.list"
 XANMOD_BBRV3_PACKAGE="linux-xanmod-x64v3"
+XANMOD_BBRV3_FALLBACK_PACKAGE="linux-xanmod-lts-x64v3"
 XRAY_SERVICE_TUNING_DIR="/etc/systemd/system/xray.service.d"
 XRAY_SERVICE_TUNING="${XRAY_SERVICE_TUNING_DIR}/10-${APP_NAME}-limits.conf"
 MIHOMO_ANYTLS_SERVICE_TUNING_DIR="/etc/systemd/system/${MIHOMO_ANYTLS_SERVICE}.d"
@@ -880,47 +881,85 @@ set_grub_default_first_entry() {
 
 refresh_grub_config() {
   if command -v update-grub >/dev/null 2>&1; then
-    update-grub
+    update-grub || yellow "update-grub 执行失败，请重启前手动确认 GRUB 默认内核。"
   elif command -v grub-mkconfig >/dev/null 2>&1 && [[ -d /boot/grub ]]; then
-    grub-mkconfig -o /boot/grub/grub.cfg
+    grub-mkconfig -o /boot/grub/grub.cfg || yellow "grub-mkconfig 执行失败，请重启前手动确认 GRUB 默认内核。"
   else
     yellow "未找到 update-grub / grub-mkconfig，请确认重启后默认进入新内核。"
   fi
 }
 
+xanmod_package_available() {
+  local pkg="$1"
+  apt-cache policy "$pkg" 2>/dev/null | awk '/Candidate:/ {print $2; exit}' | grep -vqE '^\(none\)$|^$'
+}
+
 install_bbrv3_kernel() {
-  local codename current_kernel key_tmp
+  local codename current_kernel install_pkg="" key_tmp
 
   current_kernel="$(uname -r 2>/dev/null || true)"
-  if [[ "$current_kernel" == *xanmod* ]] && dpkg-query -W -f='${Status}' "$XANMOD_BBRV3_PACKAGE" 2>/dev/null | grep -q 'install ok installed'; then
+  if [[ "$current_kernel" == *xanmod* ]]; then
     green "当前已运行 XanMod 内核：${current_kernel}"
     enable_bbr
     return 0
   fi
 
   if ! cpu_supports_x86_64_v3; then
-    red "当前 CPU / 虚拟化环境不满足 x86-64-v3，不能强制安装 ${XANMOD_BBRV3_PACKAGE}。"
-    red "为避免 VPS 重启后无法启动，本次默认一键安装已停止。"
-    return 1
+    yellow "当前 CPU / 虚拟化环境不满足 x86-64-v3，跳过 XanMod x64v3 内核更换。"
+    yellow "将继续安装协议，并应用当前内核可用的 TCP/BBR 调优。"
+    enable_bbr
+    return 0
   fi
 
   codename="$(detect_apt_codename)"
   if [[ -z "$codename" ]]; then
-    red "无法识别 Debian / Ubuntu 发行版代号，不能添加 XanMod 源。"
-    return 1
+    yellow "无法识别 Debian / Ubuntu 发行版代号，跳过 XanMod 源。"
+    yellow "将继续安装协议，并应用当前内核可用的 TCP/BBR 调优。"
+    enable_bbr
+    return 0
   fi
 
   yellow "正在添加 XanMod 官方源并安装 BBRv3 内核：${XANMOD_BBRV3_PACKAGE}"
   mkdir -p "$(dirname "$XANMOD_KEYRING")"
   key_tmp="$(mktemp)"
-  download_xanmod_key "$key_tmp"
-  gpg --dearmor --yes -o "$XANMOD_KEYRING" "$key_tmp"
+  if ! download_xanmod_key "$key_tmp"; then
+    rm -f "$key_tmp"
+    yellow "将跳过强制更换 XanMod 内核，继续安装协议并应用当前内核可用的 TCP/BBR 调优。"
+    enable_bbr
+    return 0
+  fi
+  if ! gpg --dearmor --yes -o "$XANMOD_KEYRING" "$key_tmp"; then
+    rm -f "$key_tmp"
+    yellow "XanMod GPG key 转换失败，将跳过强制更换内核并继续安装协议。"
+    enable_bbr
+    return 0
+  fi
   rm -f "$key_tmp"
   chmod 0644 "$XANMOD_KEYRING"
   printf 'deb [signed-by=%s] http://deb.xanmod.org %s main\n' "$XANMOD_KEYRING" "$codename" > "$XANMOD_APT_LIST"
 
-  apt-get update
-  apt-get install -y "$XANMOD_BBRV3_PACKAGE"
+  if ! apt-get update; then
+    yellow "XanMod 源刷新失败，将跳过强制更换内核并继续安装协议。"
+    enable_bbr
+    return 0
+  fi
+  if xanmod_package_available "$XANMOD_BBRV3_PACKAGE"; then
+    install_pkg="$XANMOD_BBRV3_PACKAGE"
+  elif xanmod_package_available "$XANMOD_BBRV3_FALLBACK_PACKAGE"; then
+    install_pkg="$XANMOD_BBRV3_FALLBACK_PACKAGE"
+    yellow "当前源没有 ${XANMOD_BBRV3_PACKAGE}，改用 LTS 包：${install_pkg}"
+  else
+    yellow "XanMod 源中未找到 ${XANMOD_BBRV3_PACKAGE} / ${XANMOD_BBRV3_FALLBACK_PACKAGE}。"
+    yellow "将跳过强制更换 XanMod 内核，继续安装协议并应用当前内核可用的 TCP/BBR 调优。"
+    enable_bbr
+    return 0
+  fi
+
+  if ! apt-get install -y "$install_pkg"; then
+    yellow "${install_pkg} 安装失败，将跳过强制更换 XanMod 内核，继续安装协议。"
+    enable_bbr
+    return 0
+  fi
   set_grub_default_first_entry
   refresh_grub_config
   enable_bbr

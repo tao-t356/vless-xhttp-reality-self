@@ -26,7 +26,7 @@
 - 自动部署本机伪装站
 - 安装前自动备份旧配置
 - 自动检测并迁移现有 **Nginx 443 网站** 到 `127.0.0.1:8443`
-- 默认一键安装会尝试强制安装 **XanMod x64v3 / BBRv3** 内核，并自动应用 TCP/BBR 调优
+- 默认一键安装会尝试安装 **XanMod x64v3 / BBRv3** 内核；包不可用时自动改用 LTS 或跳过换内核，并继续应用 TCP/BBR 调优
 - `443` 使用 REALITY
 - 内部通过 `fallback -> @xhttp`，XHTTP 显式使用 `stream-one`
 - 支持额外启用 **Hysteria2 / 随机高位 UDP 端口**
@@ -113,7 +113,7 @@ flowchart TD
 
 > AnyTLS 当前不和 REALITY 组合；脚本按 mihomo 支持方式使用证书 TLS，并单独监听随机高位 TCP 端口。
 > Argo 使用 Cloudflare Quick Tunnel，`trycloudflare.com` 域名是临时域名，服务重启后可能变化。
-> 默认安装选项 `7` 会通过 XanMod 官方源安装 `linux-xanmod-x64v3`，用于获得 XanMod 内置的 BBRv3。新内核必须重启 VPS 后才会生效；脚本会保留旧内核，并检测 CPU 是否满足 x86-64-v3，避免明显不兼容的机器硬装。
+> 默认安装选项 `7` 会通过 XanMod 官方源优先安装 `linux-xanmod-x64v3`，源里没有该包时自动尝试 `linux-xanmod-lts-x64v3`；仍不可用时跳过换内核并继续安装协议。新内核必须重启 VPS 后才会生效。
 
 ## 功能菜单
 
