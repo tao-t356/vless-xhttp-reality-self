@@ -2,7 +2,7 @@
 set -Eeuo pipefail
 
 APP_NAME="vless-xhttp-reality-self"
-APP_VERSION="0.18.2"
+APP_VERSION="0.18.3"
 
 NODE_NAME_VLESS="vless+xhttp-reality"
 NODE_NAME_HY2="hy2"
@@ -1101,6 +1101,10 @@ cert_is_currently_valid() {
   fi
 
   openssl x509 -checkend 0 -noout -in "$SSL_DIR/fullchain.cer" >/dev/null 2>&1
+}
+
+default_acme_email() {
+  printf 'admin@%s' "$DOMAIN"
 }
 
 install_cert_from_acme_cache() {
@@ -3805,7 +3809,6 @@ full_install() {
   require_root
   local need_cert_work=0
   local saved_email=""
-  local input_email=""
 
   if load_state; then
     saved_email="${EMAIL:-}"
@@ -3829,14 +3832,10 @@ full_install() {
   fi
 
   if [[ "$need_cert_work" == "1" ]]; then
-    read -r -p "请输入邮箱${saved_email:+ [默认: $saved_email]}: " input_email
-    EMAIL="${input_email:-$saved_email}"
-    if [[ -z "$EMAIL" ]]; then
-      red "当前需要申请/修复证书，邮箱不能为空"
-      return
-    fi
+    EMAIL="${saved_email:-$(default_acme_email)}"
+    yellow "证书邮箱自动使用：${EMAIL}"
   else
-    EMAIL="${saved_email:-}"
+    EMAIL="${saved_email:-$(default_acme_email)}"
   fi
 
   if [[ "$INSTALL_WANT_VLESS" == "1" ]]; then

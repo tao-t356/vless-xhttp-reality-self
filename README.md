@@ -22,7 +22,7 @@
 
 - 菜单式交互，适合直接上手
 - 自动安装 Xray / Nginx / acme.sh / mihomo / cloudflared
-- 自动申请并安装 Let's Encrypt 证书
+- 自动申请并安装 Let's Encrypt 证书，邮箱默认使用已保存值或 `admin@完整域名`
 - 自动部署本机伪装站
 - 安装前自动备份旧配置
 - 自动检测并迁移现有 **Nginx 443 网站** 到 `127.0.0.1:8443`
