@@ -2,7 +2,7 @@
 set -Eeuo pipefail
 
 APP_NAME="vless-xhttp-reality-self"
-APP_VERSION="0.18.3"
+APP_VERSION="0.18.4"
 
 NODE_NAME_VLESS="vless+xhttp-reality"
 NODE_NAME_HY2="hy2"
@@ -164,6 +164,27 @@ trap on_error ERR
 
 pause() {
   read -r -p "按回车继续..." _
+}
+
+prompt_reboot_for_bbrv3() {
+  local ans=""
+
+  echo
+  yellow "BBRv3 内核已安装，新内核必须重启 VPS 后才会生效。"
+  yellow "请确认节点信息已保存；按回车立即重启，输入 n 稍后手动重启。"
+  read -r -p "立即重启？[Y/n]: " ans
+  if [[ -z "$ans" || "$ans" =~ ^[Yy]$ ]]; then
+    sync || true
+    yellow "正在重启 VPS..."
+    if command -v systemctl >/dev/null 2>&1; then
+      systemctl reboot || reboot
+    else
+      reboot
+    fi
+    exit 0
+  fi
+
+  yellow "已取消自动重启。稍后执行 reboot 后，菜单 4 可查看 kernel / tcp_cc。"
 }
 
 require_root() {
@@ -3942,8 +3963,7 @@ full_install() {
   echo
   show_node_info
   if [[ "${BBRV3_REBOOT_REQUIRED:-0}" == "1" ]]; then
-    echo
-    yellow "BBRv3 内核已安装。请保存节点后执行 reboot，重启后菜单 4 可查看 kernel / tcp_cc。"
+    prompt_reboot_for_bbrv3
   fi
 }
 

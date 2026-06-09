@@ -113,7 +113,7 @@ flowchart TD
 
 > AnyTLS 当前不和 REALITY 组合；脚本按 mihomo 支持方式使用证书 TLS，并单独监听随机高位 TCP 端口。
 > Argo 使用 Cloudflare Quick Tunnel，`trycloudflare.com` 域名是临时域名，服务重启后可能变化。
-> 默认安装选项 `7` 会通过 XanMod 官方源优先安装 `linux-xanmod-x64v3`，源里没有该包时自动尝试 `linux-xanmod-lts-x64v3`；仍不可用时跳过换内核并继续安装协议。新内核必须重启 VPS 后才会生效。
+> 默认安装选项 `7` 会通过 XanMod 官方源优先安装 `linux-xanmod-x64v3`，源里没有该包时自动尝试 `linux-xanmod-lts-x64v3`；仍不可用时跳过换内核并继续安装协议。新内核必须重启 VPS 后才会生效；安装完成并输出节点后，脚本会提示回车立即重启。
 
 ## 功能菜单
 
