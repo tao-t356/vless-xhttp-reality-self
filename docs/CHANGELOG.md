@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.18.13 - 2026-06-10
+
+- Argo 新增 `argo-refresh.path`，监听 cloudflared 日志变化；一旦新 `trycloudflare.com` 写入日志就立即触发订阅刷新，不再主要依赖定时器等待
+- Argo 开机兜底定时器从 75 秒提前到 5 秒，刷新服务会持续等待新域名出现后再重写订阅
+- 智能订阅服务启动前会先执行一次 Argo 订阅预刷新，避免 VPS 刚重启时先端出旧 Argo 地址
+- VLESS + XHTTP-REALITY 客户端连接地址自动优先使用域名 A 记录解析到的 IPv4，SNI / REALITY serverName 仍保留原域名，减少 DNS/IPv6 绕路造成的延时抬高
+- Hysteria2 分享与 Clash / mihomo 订阅同样优先使用 VPS IPv4 作为连接地址，`sni` 继续使用域名，并补充 `ip-version: ipv4-prefer`
+
 ## 0.18.12 - 2026-06-10
 
 - Argo 自动刷新从 cloudflared 主服务的同步 `ExecStartPost` 改为独立 `argo-refresh.service`，避免第一次开机时刷新被启动时序卡住

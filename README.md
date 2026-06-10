@@ -31,6 +31,7 @@
 - BBR3 + FQ 调优吸收 vps-tcp-tune 的核心思路：按内存自动选择 TCP buffer，补充 `tcp_notsent_lowat`、`tcp_syncookies`、`tcp_max_tw_buckets`，并清理 `/etc/sysctl.conf` 中的冲突项
 - `443` 使用 REALITY
 - 内部通过 `fallback -> @xhttp`，XHTTP 显式使用吞吐优先的 `stream-up`
+- VLESS + XHTTP-REALITY 客户端连接地址优先使用域名 A 记录解析到的 VPS IPv4，SNI / REALITY serverName 仍使用域名，减少 DNS/IPv6 绕路导致的延时抬高
 - 支持额外启用 **Hysteria2 / 随机高位 UDP 端口**
 - Hysteria2 复用同一域名和证书
 - Hysteria2 支持可选 **obfs(salamander)**
@@ -42,7 +43,7 @@
 - Shadowsocks-2022 导出 mihomo / Clash YAML，也导出 `ss://` URI
 - 支持额外启用 **Argo / Cloudflare Quick Tunnel / VLESS-WS**
 - Argo 不需要 Cloudflare 账号，使用 `trycloudflare.com` 临时域名
-- Argo / cloudflared 每次启动后会异步刷新临时域名、Argo URL 与智能订阅；另有开机定时器兜底，覆盖 VPS 重启后域名变化的问题
+- Argo / cloudflared 每次启动后会异步刷新临时域名、Argo URL 与智能订阅；同时监听 cloudflared 日志变化，尽快覆盖 VPS 重启后域名变化的问题
 - 自动生成智能订阅 HTTPS 服务：
   - 主链接按客户端 `User-Agent` 尽量自动返回合适格式
   - 支持 Clash / mihomo / Stash YAML
@@ -68,6 +69,7 @@
   - `URI / YAML 默认使用 insecure=true`
   - 官方 / 高级客户端配置保留随机高位 UDP 端口范围（真端口跳跃）
   - 智能订阅里的 Clash / mihomo YAML 默认使用单端口兼容模式
+  - 客户端连接地址优先使用 VPS IPv4，`sni` 保持域名，并在 Clash / mihomo 订阅中使用 `ip-version: ipv4-prefer`
   - 适合严格证书校验
   - 额外输出 `No Hop / v2rayN Import` 兼容链接
 - Hysteria2 服务端默认补充：
@@ -94,7 +96,8 @@
   - Cloudflare Quick Tunnel 通过 `http2` 转发到本机高位端口
   - cloudflared 独立写入 Argo 日志文件，优先从当前日志抓取 `trycloudflare.com` 域名
   - cloudflared 启动后通过独立刷新服务异步刷新 Argo URL / 智能订阅 / 合并订阅
-  - Argo 开机刷新定时器会在 VPS 启动后自动检查新 `trycloudflare.com`，之后每 10 分钟兜底检查一次
+  - Argo 会监听 cloudflared 日志变化，新 `trycloudflare.com` 写入后立即触发订阅刷新
+  - Argo 开机刷新定时器会在 VPS 启动 5 秒后自动检查新 `trycloudflare.com`，之后每 10 分钟兜底检查一次
   - 导出 VLESS-WS-TLS URI，URI path 使用 `?ed=2560` 兼容写法
   - 智能订阅使用当前 cloudflared 日志中的 Quick Tunnel 域名，HTTPS 探测仅作为提示
   - 安装 / 重装时自动优选 `http2` 与 `IPv4/IPv6/auto`，用于测试 VPS 到 Cloudflare 边缘的延迟；失败的 HTTP 探测不会参与比较
@@ -132,7 +135,7 @@ flowchart TD
 
 > AnyTLS 当前不和 REALITY 组合；脚本按 mihomo 支持方式使用证书 TLS，并单独监听随机高位 TCP 端口。
 > Shadowsocks-2022 是客户端直连随机高位 TCP+UDP 端口；域名应直连服务器 IP（DNS-only / 灰云），不能走 Cloudflare 橙云代理。
-> Argo 使用 Cloudflare Quick Tunnel，`trycloudflare.com` 域名是临时域名，服务重启后可能变化；脚本会在 cloudflared 启动后异步刷新订阅，并通过开机定时器兜底。
+> Argo 使用 Cloudflare Quick Tunnel，`trycloudflare.com` 域名是临时域名，服务重启后可能变化；脚本会在 cloudflared 写入新日志时异步刷新订阅，并通过开机定时器兜底。
 > 默认安装选项 `7` 会通过 XanMod 官方源按 CPU 自动选择 `x64v1/v2/v3` 内核包；仍不可用时跳过换内核并继续安装协议。新内核必须重启 VPS 后才会生效；安装完成并输出节点后，脚本会提示回车立即重启。
 > 如果 Let's Encrypt 对同一域名触发 7 天 5 张证书的 exact set 限流，脚本会自动尝试复用 acme.sh 缓存和脚本备份中的旧证书；找不到可用证书时需要等限流解除或换一个子域名。
 
