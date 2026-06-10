@@ -2,7 +2,7 @@
 set -Eeuo pipefail
 
 APP_NAME="vless-xhttp-reality-self"
-APP_VERSION="0.18.21"
+APP_VERSION="0.18.22"
 INSTALL_SCRIPT="/usr/local/bin/${APP_NAME}.sh"
 INSTALL_SCRIPT_URL="https://raw.githubusercontent.com/tao-t356/vless-xhttp-reality-self/main/scripts/install.sh"
 
@@ -126,7 +126,30 @@ get_effective_jshook() {
 curl_fsSL() {
   local url="$1"
   shift
-  curl -fsSL -H "jshook: $(get_effective_jshook)" "$url" "$@"
+  curl -fsSL --connect-timeout 15 --retry 3 --retry-delay 2 \
+    -H "jshook: $(get_effective_jshook)" "$url" "$@"
+}
+
+github_api_json() {
+  local url="$1" label="${2:-GitHub API}" tmp attempt max_attempts=3
+
+  tmp="$(mktemp)"
+  for attempt in $(seq 1 "$max_attempts"); do
+    if curl_fsSL "$url" -o "$tmp" && jq -e . "$tmp" >/dev/null 2>&1; then
+      cat "$tmp"
+      rm -f "$tmp"
+      return 0
+    fi
+
+    if [[ "$attempt" -lt "$max_attempts" ]]; then
+      yellow "${label} 返回失败或 JSON 不完整，${attempt}/${max_attempts}，稍后重试..." >&2
+      sleep 2
+    fi
+  done
+
+  rm -f "$tmp"
+  red "${label} 获取失败，请稍后重试，或检查 VPS 到 api.github.com 的网络。" >&2
+  return 1
 }
 INSTALL_MODE="fake"
 LAST_BACKUP_DIR=""
@@ -2205,8 +2228,9 @@ resolve_ss2022_server_addr() {
 }
 
 detect_mihomo_asset() {
-  local arch tag asset_arch exact_name asset_pattern asset names
+  local arch tag release_json asset_arch exact_name asset_pattern asset names
   tag="$1"
+  release_json="$2"
   arch="$(uname -m)"
 
   case "$arch" in
@@ -2239,10 +2263,10 @@ detect_mihomo_asset() {
 
   exact_name="mihomo-linux-${asset_arch}-${tag}.gz"
   asset_pattern="^mihomo-linux-${asset_arch}(-[^.]+)?-${tag}\\.gz$"
-  names="$(curl_fsSL "$MIHOMO_GITHUB_API" | jq -r '.assets[].name')"
-  asset="$(printf '%s\n' "$names" | grep -Fx "$exact_name" | head -n 1)"
+  names="$(printf '%s' "$release_json" | jq -r '.assets[].name')"
+  asset="$(printf '%s\n' "$names" | grep -Fx "$exact_name" | head -n 1 || true)"
   if [[ -z "$asset" ]]; then
-    asset="$(printf '%s\n' "$names" | grep -E "$asset_pattern" | grep -Ev 'go[0-9]+|compatible|softfloat' | head -n 1)"
+    asset="$(printf '%s\n' "$names" | grep -E "$asset_pattern" | grep -Ev 'go[0-9]+|compatible|softfloat' | head -n 1 || true)"
   fi
   if [[ -z "$asset" ]]; then
     red "未找到 mihomo release 资产，匹配规则: ${asset_pattern}"
@@ -2253,14 +2277,15 @@ detect_mihomo_asset() {
 }
 
 install_mihomo_binary() {
-  local tag asset tmp_dir gz url
-  tag="$(curl_fsSL "$MIHOMO_GITHUB_API" | jq -r '.tag_name')"
+  local tag asset tmp_dir gz url release_json
+  release_json="$(github_api_json "$MIHOMO_GITHUB_API" "mihomo release API")" || return 1
+  tag="$(printf '%s' "$release_json" | jq -r '.tag_name // empty')"
   if [[ -z "$tag" || "$tag" == "null" ]]; then
     red "无法获取 mihomo 最新版本"
     return 1
   fi
 
-  asset="$(detect_mihomo_asset "$tag")"
+  asset="$(detect_mihomo_asset "$tag" "$release_json")"
   tmp_dir="$(mktemp -d)"
   gz="${tmp_dir}/${asset}"
   url="https://github.com/MetaCubeX/mihomo/releases/download/${tag}/${asset}"
@@ -3423,7 +3448,8 @@ refresh_subscription_service() {
 }
 
 detect_cloudflared_asset() {
-  local arch asset names
+  local arch release_json asset names
+  release_json="$1"
   arch="$(uname -m)"
 
   case "$arch" in
@@ -3445,7 +3471,7 @@ detect_cloudflared_asset() {
       ;;
   esac
 
-  names="$(curl_fsSL "$CLOUDFLARED_GITHUB_API" | jq -r '.assets[].name')"
+  names="$(printf '%s' "$release_json" | jq -r '.assets[].name')"
   if ! printf '%s\n' "$names" | grep -Fxq "$asset"; then
     red "未找到 cloudflared release 资产: ${asset}"
     return 1
@@ -3455,20 +3481,21 @@ detect_cloudflared_asset() {
 }
 
 install_cloudflared_binary() {
-  local tag asset tmp_dir url
+  local tag asset tmp_dir url release_json
 
   if [[ -x "$CLOUDFLARED_BIN" ]]; then
     "$CLOUDFLARED_BIN" version | head -n 1 || true
     return 0
   fi
 
-  tag="$(curl_fsSL "$CLOUDFLARED_GITHUB_API" | jq -r '.tag_name')"
+  release_json="$(github_api_json "$CLOUDFLARED_GITHUB_API" "cloudflared release API")" || return 1
+  tag="$(printf '%s' "$release_json" | jq -r '.tag_name // empty')"
   if [[ -z "$tag" || "$tag" == "null" ]]; then
     red "无法获取 cloudflared 最新版本"
     return 1
   fi
 
-  asset="$(detect_cloudflared_asset)"
+  asset="$(detect_cloudflared_asset "$release_json")"
   tmp_dir="$(mktemp -d)"
   url="https://github.com/cloudflare/cloudflared/releases/download/${tag}/${asset}"
 

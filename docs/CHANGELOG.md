@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- GitHub release API 获取增加重试和 JSON 完整性校验，避免网络中途 reset 时半截响应被 `jq` 解析导致安装中断
 - Clash / mihomo VLESS + XHTTP-REALITY 节点显式补充 `alpn: [h2]`，贴合 mihomo XHTTP 默认 H2 形态，减少 Clash Verge 内核协商不一致时“导入后不通”的概率
 - 修复旧安装状态未保存 `HY2_TLS_SNI` 时，刷新 Clash / mihomo 订阅会导出 `sni: ""` 的问题；加载旧状态时会自动回填为当前域名
 - 状态兼容逻辑会为旧安装回填缺失的 HY2 / AnyTLS / Shadowsocks-2022 连接地址字段，避免订阅刷新继续带出空字段
