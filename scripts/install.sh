@@ -2,7 +2,7 @@
 set -Eeuo pipefail
 
 APP_NAME="vless-xhttp-reality-self"
-APP_VERSION="0.18.11"
+APP_VERSION="0.18.12"
 INSTALL_SCRIPT="/usr/local/bin/${APP_NAME}.sh"
 INSTALL_SCRIPT_URL="https://raw.githubusercontent.com/tao-t356/vless-xhttp-reality-self/main/scripts/install.sh"
 
@@ -85,6 +85,8 @@ SUB_SERVICE="${APP_NAME}-subscription.service"
 CLOUDFLARED_BIN="/usr/local/bin/cloudflared"
 CLOUDFLARED_GITHUB_API="https://api.github.com/repos/cloudflare/cloudflared/releases/latest"
 ARGO_SERVICE="${APP_NAME}-argo.service"
+ARGO_REFRESH_SERVICE="${APP_NAME}-argo-refresh.service"
+ARGO_REFRESH_TIMER="${APP_NAME}-argo-refresh.timer"
 ARGO_SHARE_TXT="/root/${APP_NAME}-argo-share.txt"
 ARGO_SUB_RAW_TXT="/root/${APP_NAME}-argo-subscription-raw.txt"
 ARGO_SUB_B64_TXT="/root/${APP_NAME}-argo-subscription-base64.txt"
@@ -378,6 +380,8 @@ stop_all_related() {
   systemctl stop "$MIHOMO_ANYTLS_SERVICE" 2>/dev/null || true
   systemctl stop "$MIHOMO_SS2022_SERVICE" 2>/dev/null || true
   systemctl stop "$SUB_SERVICE" 2>/dev/null || true
+  systemctl stop "$ARGO_REFRESH_TIMER" 2>/dev/null || true
+  systemctl stop "$ARGO_REFRESH_SERVICE" 2>/dev/null || true
   systemctl stop "$ARGO_SERVICE" 2>/dev/null || true
   stop_common_services
 }
@@ -679,7 +683,7 @@ backup_existing_files() {
     copied=1
   fi
 
-  for unit_file in "$SUB_SERVICE" "$ARGO_SERVICE"; do
+  for unit_file in "$SUB_SERVICE" "$ARGO_SERVICE" "$ARGO_REFRESH_SERVICE" "$ARGO_REFRESH_TIMER"; do
     if [[ -f "/etc/systemd/system/${unit_file}" ]]; then
       mkdir -p "$LAST_BACKUP_DIR/etc/systemd/system"
       cp -a "/etc/systemd/system/${unit_file}" "$LAST_BACKUP_DIR/etc/systemd/system/"
@@ -724,7 +728,7 @@ restore_backup_dir() {
     "$SS2022_CLIENT_YAML" "$SS2022_SHARE_TXT" "$SS2022_SUB_RAW_TXT" "$SS2022_SUB_B64_TXT" "$SS2022_QR_PNG" \
     "$SUB_SERVER_SCRIPT" "$ARGO_SHARE_TXT" "$ARGO_SUB_RAW_TXT" "$ARGO_SUB_B64_TXT" "$ARGO_QR_PNG" \
     "$COMBO_SUB_RAW_TXT" "$COMBO_SUB_B64_TXT"
-  rm -f "/etc/systemd/system/${SUB_SERVICE}" "/etc/systemd/system/${ARGO_SERVICE}" "/etc/systemd/system/${MIHOMO_SS2022_SERVICE}"
+  rm -f "/etc/systemd/system/${SUB_SERVICE}" "/etc/systemd/system/${ARGO_SERVICE}" "/etc/systemd/system/${ARGO_REFRESH_SERVICE}" "/etc/systemd/system/${ARGO_REFRESH_TIMER}" "/etc/systemd/system/${MIHOMO_SS2022_SERVICE}"
   rm -rf "$WEB_ROOT" "$SSL_DIR" "$MIHOMO_ANYTLS_DIR" "$MIHOMO_SS2022_DIR" "$SUBSCRIPTION_DIR"
 
   if [[ -d "$backup_dir/etc/nginx" ]]; then
@@ -804,7 +808,7 @@ restore_backup_dir() {
     cp -a "$backup_dir$INSTALL_SCRIPT" "$INSTALL_SCRIPT"
   fi
 
-  for unit_file in "$SUB_SERVICE" "$ARGO_SERVICE"; do
+  for unit_file in "$SUB_SERVICE" "$ARGO_SERVICE" "$ARGO_REFRESH_SERVICE" "$ARGO_REFRESH_TIMER"; do
     if [[ -f "$backup_dir/etc/systemd/system/${unit_file}" ]]; then
       mkdir -p /etc/systemd/system
       cp -a "$backup_dir/etc/systemd/system/${unit_file}" "/etc/systemd/system/${unit_file}"
@@ -870,8 +874,12 @@ restore_backup_dir() {
 
   if [[ -f "/etc/systemd/system/${ARGO_SERVICE}" && -x "$CLOUDFLARED_BIN" && -f "$XRAY_CFG" ]]; then
     systemctl enable "$ARGO_SERVICE" >/dev/null 2>&1 || true
+    if [[ -f "/etc/systemd/system/${ARGO_REFRESH_SERVICE}" && -f "/etc/systemd/system/${ARGO_REFRESH_TIMER}" ]]; then
+      enable_argo_refresh_automation
+    fi
     systemctl restart "$ARGO_SERVICE"
   else
+    systemctl disable --now "$ARGO_REFRESH_TIMER" "$ARGO_REFRESH_SERVICE" >/dev/null 2>&1 || true
     systemctl disable --now "$ARGO_SERVICE" >/dev/null 2>&1 || true
   fi
 
@@ -3334,13 +3342,54 @@ TimeoutStartSec=180s
 ExecStartPre=/bin/mkdir -p ${STATE_DIR}
 ExecStartPre=/bin/rm -f ${ARGO_BOOT_LOG}
 ExecStart=${CLOUDFLARED_BIN} tunnel --no-autoupdate --protocol ${ARGO_PROTOCOL:-http2}${edge_arg} --logfile ${ARGO_BOOT_LOG} --loglevel info --url http://127.0.0.1:${ARGO_LOCAL_PORT}
-ExecStartPost=-/bin/bash ${INSTALL_SCRIPT} --refresh-argo-subscription systemd
+ExecStartPost=-/bin/systemctl --no-block start ${ARGO_REFRESH_SERVICE}
 Restart=always
 RestartSec=5s
 
 [Install]
 WantedBy=multi-user.target
 EOF
+
+  write_argo_refresh_units
+}
+
+write_argo_refresh_units() {
+  install_self_script || true
+
+  cat > "/etc/systemd/system/${ARGO_REFRESH_SERVICE}" <<EOF
+[Unit]
+Description=${APP_NAME} refresh Argo domain and subscription
+After=network-online.target xray.service ${ARGO_SERVICE}
+Wants=network-online.target ${ARGO_SERVICE}
+
+[Service]
+Type=oneshot
+TimeoutStartSec=240s
+ExecStart=/bin/bash ${INSTALL_SCRIPT} --refresh-argo-subscription systemd
+
+[Install]
+WantedBy=multi-user.target
+EOF
+
+  cat > "/etc/systemd/system/${ARGO_REFRESH_TIMER}" <<EOF
+[Unit]
+Description=${APP_NAME} periodic Argo subscription refresh
+
+[Timer]
+OnBootSec=75s
+OnUnitActiveSec=10min
+AccuracySec=15s
+Persistent=true
+Unit=${ARGO_REFRESH_SERVICE}
+
+[Install]
+WantedBy=timers.target
+EOF
+}
+
+enable_argo_refresh_automation() {
+  systemctl enable "$ARGO_REFRESH_SERVICE" "$ARGO_REFRESH_TIMER" >/dev/null 2>&1 || true
+  systemctl restart "$ARGO_REFRESH_TIMER" >/dev/null 2>&1 || true
 }
 
 argo_service_needs_rewrite() {
@@ -3351,7 +3400,9 @@ argo_service_needs_rewrite() {
   grep -Fq -- "--url http://127.0.0.1:${ARGO_LOCAL_PORT}" "$service_file" || return 0
   grep -Fq -- "--protocol ${ARGO_PROTOCOL:-http2}" "$service_file" || return 0
   grep -Fq -- "--logfile ${ARGO_BOOT_LOG}" "$service_file" || return 0
-  grep -Fq -- "${INSTALL_SCRIPT} --refresh-argo-subscription" "$service_file" || return 0
+  grep -Fq -- "systemctl --no-block start ${ARGO_REFRESH_SERVICE}" "$service_file" || return 0
+  [[ -f "/etc/systemd/system/${ARGO_REFRESH_SERVICE}" ]] || return 0
+  [[ -f "/etc/systemd/system/${ARGO_REFRESH_TIMER}" ]] || return 0
   if [[ "${ARGO_EDGE_IP_VERSION:-auto}" != "auto" ]]; then
     grep -Fq -- "--edge-ip-version ${ARGO_EDGE_IP_VERSION}" "$service_file" || return 0
   fi
@@ -3372,6 +3423,7 @@ ensure_argo_quick_service() {
     write_argo_service
     systemctl daemon-reload
     systemctl enable "$ARGO_SERVICE" >/dev/null 2>&1 || true
+    enable_argo_refresh_automation
     systemctl restart "$ARGO_SERVICE"
     ARGO_DOMAIN=""
     refresh_argo_domain || true
@@ -3551,6 +3603,7 @@ restart_argo_with_tuning() {
 
   write_argo_service
   systemctl daemon-reload
+  enable_argo_refresh_automation
   systemctl restart "$ARGO_SERVICE"
   refresh_argo_domain "$domain_attempts"
 }
@@ -3606,6 +3659,7 @@ install_argo_core() {
   write_argo_service
   systemctl daemon-reload
   systemctl enable "$ARGO_SERVICE" >/dev/null 2>&1 || true
+  enable_argo_refresh_automation
   systemctl restart "$ARGO_SERVICE"
 
   if ! refresh_argo_domain; then
@@ -3810,6 +3864,31 @@ refresh_argo_node() {
   show_argo_node_info
 }
 
+argo_subscription_needs_refresh() {
+  if [[ -z "${ARGO_DOMAIN:-}" ]]; then
+    return 1
+  fi
+
+  if [[ ! -s "$ARGO_SUB_RAW_TXT" ]] || ! grep -Fq "$ARGO_DOMAIN" "$ARGO_SUB_RAW_TXT"; then
+    return 0
+  fi
+
+  if [[ ! -s "$COMBO_SUB_RAW_TXT" ]] || ! grep -Fq "$ARGO_DOMAIN" "$COMBO_SUB_RAW_TXT"; then
+    return 0
+  fi
+
+  if has_subscription_service; then
+    if [[ ! -s "$SUB_URI_RAW_TXT" ]] || ! grep -Fq "$ARGO_DOMAIN" "$SUB_URI_RAW_TXT"; then
+      return 0
+    fi
+    if [[ ! -s "$SUB_CLASH_YAML" ]] || ! grep -Fq "$ARGO_DOMAIN" "$SUB_CLASH_YAML"; then
+      return 0
+    fi
+  fi
+
+  return 1
+}
+
 refresh_argo_subscription_once() {
   local domain_attempts="45" mode="${1:-manual}" old_domain=""
 
@@ -3832,6 +3911,7 @@ refresh_argo_subscription_once() {
       systemctl daemon-reload
     fi
     systemctl enable "$ARGO_SERVICE" >/dev/null 2>&1 || true
+    enable_argo_refresh_automation
     if ! systemctl is-active --quiet "$ARGO_SERVICE"; then
       systemctl restart "$ARGO_SERVICE" >/dev/null 2>&1 || true
     fi
@@ -3845,6 +3925,10 @@ refresh_argo_subscription_once() {
     if [[ "$mode" != "systemd" ]]; then
       yellow "暂未获取到新的 trycloudflare.com 域名，稍后 cloudflared 启动稳定后会再刷新。"
     fi
+    return 0
+  fi
+
+  if [[ "$mode" == "systemd" && "$old_domain" == "$ARGO_DOMAIN" ]] && ! argo_subscription_needs_refresh; then
     return 0
   fi
 
@@ -4260,8 +4344,9 @@ uninstall_argo() {
   read -r -p "确认卸载 Argo？[y/N]: " ans
   [[ "$ans" =~ ^[Yy]$ ]] || return
 
-  systemctl disable --now "$ARGO_SERVICE" >/dev/null 2>&1 || true
-  rm -f "/etc/systemd/system/${ARGO_SERVICE}" "$ARGO_SHARE_TXT" "$ARGO_SUB_RAW_TXT" "$ARGO_SUB_B64_TXT" "$ARGO_QR_PNG" "$ARGO_BOOT_LOG"
+  systemctl disable --now "$ARGO_REFRESH_TIMER" "$ARGO_REFRESH_SERVICE" "$ARGO_SERVICE" >/dev/null 2>&1 || true
+  rm -f "/etc/systemd/system/${ARGO_SERVICE}" "/etc/systemd/system/${ARGO_REFRESH_SERVICE}" "/etc/systemd/system/${ARGO_REFRESH_TIMER}" \
+    "$ARGO_SHARE_TXT" "$ARGO_SUB_RAW_TXT" "$ARGO_SUB_B64_TXT" "$ARGO_QR_PNG" "$ARGO_BOOT_LOG"
   systemctl daemon-reload >/dev/null 2>&1 || true
 
   ARGO_ENABLED="0"
@@ -4398,7 +4483,7 @@ uninstall_menu() {
 }
 
 show_status() {
-  local bbr_cc bbr_qdisc kernel xray_status nginx_status hy2_status anytls_status ss2022_status sub_status argo_status tcp_ports udp_ports
+  local argo_refresh_status bbr_cc bbr_qdisc kernel xray_status nginx_status hy2_status anytls_status ss2022_status sub_status argo_status tcp_ports udp_ports
 
   load_state || true
 
@@ -4410,6 +4495,7 @@ show_status() {
   ss2022_status="$(systemctl is-active "$MIHOMO_SS2022_SERVICE" 2>/dev/null || true)"
   sub_status="$(systemctl is-active "$SUB_SERVICE" 2>/dev/null || true)"
   argo_status="$(systemctl is-active "$ARGO_SERVICE" 2>/dev/null || true)"
+  argo_refresh_status="$(systemctl is-active "$ARGO_REFRESH_TIMER" 2>/dev/null || true)"
   bbr_cc="$(sysctl -n net.ipv4.tcp_congestion_control 2>/dev/null || true)"
   bbr_qdisc="$(sysctl -n net.core.default_qdisc 2>/dev/null || true)"
 
@@ -4433,6 +4519,7 @@ show_status() {
   echo "ss2022       : ${ss2022_status:-unknown}"
   echo "subscription : ${sub_status:-unknown}"
   echo "argo         : ${argo_status:-unknown}"
+  echo "argo_refresh : ${argo_refresh_status:-unknown}"
   echo "tcp_cc       : ${bbr_cc:-unknown}"
   echo "qdisc        : ${bbr_qdisc:-unknown}"
   echo
@@ -4516,6 +4603,7 @@ restart_services() {
     write_argo_service
     systemctl daemon-reload
     systemctl enable "$ARGO_SERVICE" >/dev/null 2>&1 || true
+    enable_argo_refresh_automation
     systemctl restart "$ARGO_SERVICE"
     ARGO_DOMAIN=""
     refresh_argo_domain || true
@@ -4569,6 +4657,9 @@ show_logs() {
     echo
     echo "========== Argo / cloudflared 日志（最近 50 行） =========="
     journalctl -u "$ARGO_SERVICE" -n 50 --no-pager 2>/dev/null || true
+    echo
+    echo "========== Argo 自动刷新日志（最近 50 行） =========="
+    journalctl -u "$ARGO_REFRESH_SERVICE" -n 50 --no-pager 2>/dev/null || true
   fi
 
   if has_subscription_service; then
@@ -4911,6 +5002,7 @@ uninstall_all() {
   systemctl disable --now "$MIHOMO_ANYTLS_SERVICE" >/dev/null 2>&1 || true
   systemctl disable --now "$MIHOMO_SS2022_SERVICE" >/dev/null 2>&1 || true
   systemctl disable --now "$SUB_SERVICE" >/dev/null 2>&1 || true
+  systemctl disable --now "$ARGO_REFRESH_TIMER" "$ARGO_REFRESH_SERVICE" >/dev/null 2>&1 || true
   systemctl disable --now "$ARGO_SERVICE" >/dev/null 2>&1 || true
   clear_hy2_port_hopping_rules
 
@@ -4922,7 +5014,8 @@ uninstall_all() {
     "$SUB_SERVER_SCRIPT" "$INSTALL_SCRIPT" "$COMBO_SUB_RAW_TXT" "$COMBO_SUB_B64_TXT" "$BBR_SYSCTL" "$XANMOD_APT_LIST" "$XANMOD_KEYRING" \
     "$XRAY_SERVICE_TUNING" "$MIHOMO_ANYTLS_SERVICE_TUNING" "$MIHOMO_SS2022_SERVICE_TUNING"
   rmdir "$XRAY_SERVICE_TUNING_DIR" "$MIHOMO_ANYTLS_SERVICE_TUNING_DIR" "$MIHOMO_SS2022_SERVICE_TUNING_DIR" >/dev/null 2>&1 || true
-  rm -f "/etc/systemd/system/${MIHOMO_ANYTLS_SERVICE}" "/etc/systemd/system/${MIHOMO_SS2022_SERVICE}" "/etc/systemd/system/${SUB_SERVICE}" "/etc/systemd/system/${ARGO_SERVICE}"
+  rm -f "/etc/systemd/system/${MIHOMO_ANYTLS_SERVICE}" "/etc/systemd/system/${MIHOMO_SS2022_SERVICE}" "/etc/systemd/system/${SUB_SERVICE}" \
+    "/etc/systemd/system/${ARGO_SERVICE}" "/etc/systemd/system/${ARGO_REFRESH_SERVICE}" "/etc/systemd/system/${ARGO_REFRESH_TIMER}"
   rm -rf /etc/hysteria
   rm -rf "$MIHOMO_ANYTLS_DIR" "$MIHOMO_SS2022_DIR" "$SUBSCRIPTION_DIR" "$WEB_ROOT" "$SSL_DIR" "$STATE_DIR"
   systemctl daemon-reload >/dev/null 2>&1 || true

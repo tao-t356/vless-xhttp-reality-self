@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.18.12 - 2026-06-10
+
+- Argo 自动刷新从 cloudflared 主服务的同步 `ExecStartPost` 改为独立 `argo-refresh.service`，避免第一次开机时刷新被启动时序卡住
+- 新增 `argo-refresh.timer`：开机 75 秒后自动刷新一次，之后每 10 分钟兜底检查一次，解决 BBRv3 重启后 Quick Tunnel 域名变化但订阅仍是旧地址的问题
+- cloudflared 启动后会用 `systemctl --no-block` 异步触发 Argo 刷新，不再阻塞隧道主服务
+- Argo 自动刷新会检查当前订阅文件是否包含最新 `trycloudflare.com`，只有域名变化或订阅缺失/过期时才重写订阅
+- 状态页和日志页补充 `argo_refresh` 定时器状态与刷新服务日志
+
 ## 0.18.11 - 2026-06-10
 
 - Argo 服务启动后自动调用隐藏刷新命令，VPS 重启或 cloudflared 重启拿到新 `trycloudflare.com` 后会自动重写 Argo URL、智能订阅和合并订阅
