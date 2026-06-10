@@ -2,7 +2,7 @@
 set -Eeuo pipefail
 
 APP_NAME="vless-xhttp-reality-self"
-APP_VERSION="0.18.20"
+APP_VERSION="0.18.21"
 INSTALL_SCRIPT="/usr/local/bin/${APP_NAME}.sh"
 INSTALL_SCRIPT_URL="https://raw.githubusercontent.com/tao-t356/vless-xhttp-reality-self/main/scripts/install.sh"
 
@@ -3050,20 +3050,10 @@ proxy-groups:
   - name: PROXY
     type: select
     proxies:
-      - AUTO
 EOF
   append_clash_proxy_names "${proxies[@]}"
   cat >> "$SUB_CLASH_YAML" <<EOF
       - DIRECT
-  - name: AUTO
-    type: url-test
-    url: http://www.gstatic.com/generate_204
-    interval: 300
-    tolerance: 50
-    proxies:
-EOF
-  append_clash_proxy_names "${proxies[@]}"
-  cat >> "$SUB_CLASH_YAML" <<EOF
 
 rules:
   - GEOIP,CN,DIRECT
