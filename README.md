@@ -98,8 +98,8 @@
   - Argo 开机刷新定时器会在 VPS 启动 5 秒后自动检查新 `trycloudflare.com`，之后每 10 分钟兜底检查一次
   - 如果当前新 Argo 域名尚未出现，智能订阅会临时移除旧 Argo，避免客户端拉到上一次启动留下的坏节点
   - 导出 VLESS-WS-TLS URI，URI path 使用 `?ed=2560` 兼容写法
-  - 智能订阅使用当前 cloudflared 日志中的 Quick Tunnel 域名，HTTPS 探测仅作为提示
-  - 安装 / 重装时自动优选 `http2` 与 `IPv4/IPv6/auto`，用于测试 VPS 到 Cloudflare 边缘的延迟；失败的 HTTP 探测不会参与比较
+  - 智能订阅使用当前 cloudflared 日志中的 Quick Tunnel 域名，不再等待 HTTPS 探测通过才写入
+  - 安装 / 重装默认使用更稳定的 `http2 + auto`，避免反复重启 Quick Tunnel 造成临时域名频繁变化；菜单中仍保留手动优选
 - 自动输出简洁节点信息：
   - VLESS URL
   - Hysteria2 URL
@@ -153,13 +153,13 @@ flowchart TD
 0) 退出
 ```
 
-## Argo 自动优选
+## Argo 稳定策略
 
 Argo 节点里显示的 `443` 是客户端连接 `trycloudflare.com` 的 Cloudflare 入口端口，不占用 VPS 公网 `443`。VPS 上实际监听的是 `127.0.0.1:随机高位端口`，由 cloudflared 转发到本机 Xray VLESS-WS 入站。
 
-选择安装 Argo 时，脚本会自动依次测试 `http2 + auto/IPv4/IPv6`，然后保留本轮延迟最低的组合，不需要安装后再单独选择。
+选择安装 Argo 时，脚本默认使用 `http2 + auto`，不在安装过程中反复重启 Quick Tunnel。订阅服务启动前和客户端拉取订阅时只做短刷新，不会因为 Argo 刷新而重启订阅服务自身。
 
-每次安装 / 重装 Quick Tunnel 都会生成新的 `trycloudflare.com` 域名，需要使用最终输出的 Argo 节点或订阅。这个优选只影响 VPS 到 Cloudflare 的隧道链路；客户端到 Cloudflare 的入口仍建议在客户端侧另行测速。
+每次安装 / 重装 Quick Tunnel 都会生成新的 `trycloudflare.com` 域名，需要使用最终输出的 Argo 节点或订阅。菜单中的 Argo 优选只影响 VPS 到 Cloudflare 的隧道链路；客户端到 Cloudflare 的入口仍建议在客户端侧另行测速。
 
 ## 智能订阅
 

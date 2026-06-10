@@ -2,7 +2,7 @@
 set -Eeuo pipefail
 
 APP_NAME="vless-xhttp-reality-self"
-APP_VERSION="0.18.15"
+APP_VERSION="0.18.16"
 INSTALL_SCRIPT="/usr/local/bin/${APP_NAME}.sh"
 INSTALL_SCRIPT_URL="https://raw.githubusercontent.com/tao-t356/vless-xhttp-reality-self/main/scripts/install.sh"
 
@@ -3132,7 +3132,7 @@ class SubscriptionHandler(http.server.BaseHTTPRequestHandler):
                     ["/bin/bash", self.refresh_script, "--refresh-argo-subscription", "request"],
                     stdout=subprocess.DEVNULL,
                     stderr=subprocess.DEVNULL,
-                    timeout=35,
+                    timeout=10,
                     check=False,
                 )
             except Exception:
@@ -3186,8 +3186,8 @@ write_subscription_service() {
     install_self_script || true
     argo_after=" ${ARGO_SERVICE}"
     argo_wants=" ${ARGO_SERVICE}"
-    argo_prestart="ExecStartPre=-/bin/bash ${INSTALL_SCRIPT} --refresh-argo-subscription subscription-prestart"
-    refresh_args=" --refresh-script ${INSTALL_SCRIPT} --refresh-ttl 5"
+    argo_prestart="ExecStartPre=-/bin/bash ${INSTALL_SCRIPT} --refresh-argo-subscription request"
+    refresh_args=" --refresh-script ${INSTALL_SCRIPT} --refresh-ttl 15"
   fi
 
   cat > "/etc/systemd/system/${SUB_SERVICE}" <<EOF
@@ -3353,6 +3353,21 @@ normalize_argo_tuning() {
   esac
 }
 
+wait_tcp_endpoint() {
+  local attempts="${3:-45}" host="${1:-}" i port="${2:-}"
+
+  [[ -n "$host" && -n "$port" ]] || return 1
+
+  for i in $(seq 1 "$attempts"); do
+    if timeout 1 bash -c ':</dev/tcp/"$1"/"$2"' _ "$host" "$port" >/dev/null 2>&1; then
+      return 0
+    fi
+    sleep 1
+  done
+
+  return 1
+}
+
 write_argo_service() {
   local edge_arg=""
   normalize_argo_tuning
@@ -3368,13 +3383,14 @@ write_argo_service() {
 [Unit]
 Description=${APP_NAME} Cloudflare Quick Tunnel
 After=network-online.target xray.service
-Wants=network-online.target
+Wants=network-online.target xray.service
 
 [Service]
 Type=simple
 TimeoutStartSec=180s
 ExecStartPre=/bin/mkdir -p ${STATE_DIR}
 ExecStartPre=/bin/rm -f ${ARGO_BOOT_LOG}
+ExecStartPre=-/bin/bash ${INSTALL_SCRIPT} --wait-tcp 127.0.0.1 ${ARGO_LOCAL_PORT} 45
 ExecStart=${CLOUDFLARED_BIN} tunnel --no-autoupdate --protocol ${ARGO_PROTOCOL:-http2}${edge_arg} --logfile ${ARGO_BOOT_LOG} --loglevel info --url http://127.0.0.1:${ARGO_LOCAL_PORT}
 ExecStartPost=-/bin/systemctl --no-block start ${ARGO_REFRESH_SERVICE}
 Restart=always
@@ -3447,6 +3463,7 @@ argo_service_needs_rewrite() {
   grep -Fq -- "--url http://127.0.0.1:${ARGO_LOCAL_PORT}" "$service_file" || return 0
   grep -Fq -- "--protocol ${ARGO_PROTOCOL:-http2}" "$service_file" || return 0
   grep -Fq -- "--logfile ${ARGO_BOOT_LOG}" "$service_file" || return 0
+  grep -Fq -- "--wait-tcp 127.0.0.1 ${ARGO_LOCAL_PORT} 45" "$service_file" || return 0
   grep -Fq -- "systemctl --no-block start ${ARGO_REFRESH_SERVICE}" "$service_file" || return 0
   [[ -f "/etc/systemd/system/${ARGO_REFRESH_SERVICE}" ]] || return 0
   [[ -f "/etc/systemd/system/${ARGO_REFRESH_TIMER}" ]] || return 0
@@ -3661,10 +3678,6 @@ build_argo_share_files() {
     return 1
   fi
 
-  if ! wait_argo_https_reachable 4; then
-    yellow "Argo 域名已获取，但 HTTPS 暂未探测到可达；仍会写入当前 Quick Tunnel 订阅。"
-  fi
-
   uri="$(argo_uri)"
 
   cat > "$ARGO_SHARE_TXT" <<EOF
@@ -3724,7 +3737,6 @@ install_argo() {
   install_packages
   install_argo_core
   save_state
-  auto_tune_argo_core "0" || true
   install_subscription_service || refresh_subscription_service
   save_state
   build_combined_subscription_files || true
@@ -3963,7 +3975,7 @@ refresh_argo_subscription_once() {
   fi
 
   if [[ "$mode" == "request" ]]; then
-    domain_attempts="12"
+    domain_attempts="3"
   elif [[ "$mode" == "systemd" || "$mode" == "subscription-prestart" ]]; then
     domain_attempts="60"
   fi
@@ -3979,7 +3991,7 @@ refresh_argo_subscription_once() {
       ARGO_ENABLED="0"
       build_subscription_payload_files || true
       build_combined_subscription_files || true
-      if [[ "$mode" != "subscription-prestart" ]]; then
+      if [[ "$mode" != "subscription-prestart" && "$mode" != "request" ]]; then
         systemctl restart "$SUB_SERVICE" >/dev/null 2>&1 || true
       fi
       ARGO_ENABLED="$saved_argo_enabled"
@@ -3996,7 +4008,7 @@ refresh_argo_subscription_once() {
   build_argo_share_files "0" || true
   save_state
 
-  if [[ "$mode" == "subscription-prestart" ]]; then
+  if [[ "$mode" == "subscription-prestart" || "$mode" == "request" ]]; then
     build_subscription_payload_files || true
   else
     refresh_subscription_service || true
@@ -4927,9 +4939,6 @@ full_install() {
   fi
 
   save_state
-  if [[ "$INSTALL_WANT_ARGO" == "1" && "${ARGO_ENABLED:-0}" == "1" ]]; then
-    auto_tune_argo_core "0" || true
-  fi
   if has_vless_install; then
     build_client_files
   fi
@@ -5154,6 +5163,9 @@ main() {
       ;;
     --refresh-argo-subscription)
       refresh_argo_subscription_once "${2:-manual}"
+      ;;
+    --wait-tcp)
+      wait_tcp_endpoint "${2:-}" "${3:-}" "${4:-45}"
       ;;
     menu)
       require_root

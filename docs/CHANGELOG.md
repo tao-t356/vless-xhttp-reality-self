@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.18.16 - 2026-06-10
+
+- 一键安装 / 重装 Argo 不再自动反复重启 Quick Tunnel 做优选，默认保留更稳定的 `http2 + auto`；手动菜单仍保留 Argo 优选能力
+- Argo 分享与订阅生成不再等待 HTTPS 探测通过，拿到当前 `trycloudflare.com` 后立即写入，避免安装和刷新时刷屏等待
+- 智能订阅请求侧 Argo 刷新改为短刷新，并且不再重启订阅服务自身，避免客户端拉取订阅时被中途断开
+- Argo systemd 服务启动前会短暂等待本机 Xray VLESS-WS 端口可用，减少 cloudflared 先拿到域名但后端暂未就绪的空窗
+
 ## 0.18.15 - 2026-06-10
 
 - VLESS + XHTTP-REALITY 恢复到第一版的连接形态：服务端、客户端 JSON 均不显式写 `xhttpSettings.mode`
