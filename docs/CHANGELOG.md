@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.18.17 - 2026-06-10
+
+- Argo 分享、Raw/Base64 订阅和 Clash / mihomo YAML 新增备用节点 `argo-cf443`
+- `argo-cf443` 默认连接 Cloudflare 入口 `www.cloudflare.com:443`，同时保留当前 Quick Tunnel 域名作为 TLS SNI 和 WebSocket Host，方便客户端侧对比入口延迟
+- 节点信息页的 Argo 区块会输出当前 Argo 的全部 URI，不再只显示第一条
+
 ## 0.18.16 - 2026-06-10
 
 - 一键安装 / 重装 Argo 不再自动反复重启 Quick Tunnel 做优选，默认保留更稳定的 `http2 + auto`；手动菜单仍保留 Argo 优选能力
