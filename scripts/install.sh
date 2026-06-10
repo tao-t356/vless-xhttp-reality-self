@@ -2,7 +2,7 @@
 set -Eeuo pipefail
 
 APP_NAME="vless-xhttp-reality-self"
-APP_VERSION="0.18.13"
+APP_VERSION="0.18.14"
 INSTALL_SCRIPT="/usr/local/bin/${APP_NAME}.sh"
 INSTALL_SCRIPT_URL="https://raw.githubusercontent.com/tao-t356/vless-xhttp-reality-self/main/scripts/install.sh"
 
@@ -11,7 +11,7 @@ NODE_NAME_HY2="hy2"
 NODE_NAME_ANYTLS="anytls"
 NODE_NAME_ARGO="argo"
 NODE_NAME_SS2022="ss2022"
-VLESS_XHTTP_MODE="stream-up"
+VLESS_XHTTP_MODE="stream-one"
 ARGO_CLIENT_FINGERPRINT="firefox"
 ARGO_WS_EARLY_DATA="2560"
 ARGO_WS_EARLY_DATA_HEADER="Sec-WebSocket-Protocol"
@@ -1902,23 +1902,6 @@ subscription_url() {
   fi
 }
 
-resolve_domain_ipv4() {
-  local domain="$1"
-
-  getent ahostsv4 "$domain" 2>/dev/null \
-    | awk '$1 ~ /^[0-9]+([.][0-9]+){3}$/ {print $1; exit}'
-}
-
-client_connect_addr() {
-  local addr=""
-
-  if [[ -n "${DOMAIN:-}" ]]; then
-    addr="$(resolve_domain_ipv4 "$DOMAIN" || true)"
-  fi
-
-  printf '%s' "${addr:-${DOMAIN:-}}"
-}
-
 anytls_uri() {
   local e_pass e_sni e_label
   e_pass="$(urlenc "$ANYTLS_PASSWORD")"
@@ -1958,13 +1941,12 @@ calc_cert_public_key_pin_sha256() {
 }
 
 resolve_hy2_server_addr() {
-  HY2_SERVER_ADDR="$(client_connect_addr)"
+  HY2_SERVER_ADDR="$DOMAIN"
   HY2_TLS_SNI="$DOMAIN"
 }
 
 build_client_files() {
-  local e_path e_sni e_pbk e_sid e_label server_addr uri
-  server_addr="$(client_connect_addr)"
+  local e_path e_sni e_pbk e_sid e_label uri
   e_path="$(urlenc "$XHTTP_PATH")"
   e_sni="$(urlenc "$DOMAIN")"
   e_pbk="$(urlenc "$PUBLIC_KEY")"
@@ -1979,7 +1961,7 @@ build_client_files() {
       "settings": {
         "vnext": [
           {
-            "address": "$server_addr",
+            "address": "$DOMAIN",
             "port": 443,
             "users": [
               {
@@ -2013,11 +1995,10 @@ build_client_files() {
 }
 EOF
 
-  uri="vless://${UUID}@${server_addr}:443?encryption=none&security=reality&sni=${e_sni}&fp=chrome&pbk=${e_pbk}&sid=${e_sid}&type=xhttp&mode=${VLESS_XHTTP_MODE}&path=${e_path}#${e_label}"
+  uri="vless://${UUID}@${DOMAIN}:443?encryption=none&security=reality&sni=${e_sni}&fp=chrome&pbk=${e_pbk}&sid=${e_sid}&type=xhttp&mode=${VLESS_XHTTP_MODE}&path=${e_path}#${e_label}"
 
   cat > "$SHARE_TXT" <<EOF
 domain: $DOMAIN
-serverAddress: $server_addr
 uuid: $UUID
 publicKey: $PUBLIC_KEY
 shortId: $SHORT_ID
@@ -2677,7 +2658,6 @@ EOF
 
 build_hysteria2_share_files() {
   local e_auth e_label e_obfs_pass nohop_uri uri pin_sha256 pubkey_pin_sha256
-  resolve_hy2_server_addr
   pin_sha256="$(calc_cert_pin_sha256)"
   pubkey_pin_sha256="$(calc_cert_public_key_pin_sha256)"
   e_auth="$(urlenc "$HY2_PASSWORD")"
@@ -2915,7 +2895,7 @@ EOF
     cat >> "$SUB_CLASH_YAML" <<EOF
   - name: $(yaml_quote "$name")
     type: vless
-    server: $(yaml_quote "$(client_connect_addr)")
+    server: $(yaml_quote "$DOMAIN")
     port: 443
     uuid: $(yaml_quote "$UUID")
     encryption: none
@@ -2924,7 +2904,6 @@ EOF
     udp: true
     xudp: true
     tfo: true
-    ip-version: ipv4-prefer
     servername: $(yaml_quote "$DOMAIN")
     client-fingerprint: chrome
     reality-opts:
@@ -2951,7 +2930,6 @@ EOF
     sni: $(yaml_quote "$HY2_TLS_SNI")
     skip-cert-verify: true
     udp: true
-    ip-version: ipv4-prefer
     alpn:
       - h3
 EOF
@@ -3089,7 +3067,10 @@ write_subscription_server_script() {
 import argparse
 import http.server
 import pathlib
+import subprocess
 import ssl
+import threading
+import time
 import urllib.parse
 
 
@@ -3112,6 +3093,10 @@ BROWSER_UA = ("mozilla", "chrome", "safari", "firefox", "edge", "edg/", "opera")
 class SubscriptionHandler(http.server.BaseHTTPRequestHandler):
     root = pathlib.Path(".")
     sub_path = ""
+    refresh_script = ""
+    refresh_ttl = 10
+    last_refresh = 0.0
+    refresh_lock = threading.Lock()
 
     def log_message(self, fmt, *args):
         return
@@ -3122,6 +3107,8 @@ class SubscriptionHandler(http.server.BaseHTTPRequestHandler):
         if normalized_path != self.sub_path:
             self.send_error(404)
             return
+
+        self.refresh_payload()
 
         query = urllib.parse.parse_qs(parsed.query)
         target = (query.get("target", [""])[0] or "").lower()
@@ -3142,6 +3129,26 @@ class SubscriptionHandler(http.server.BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(data)
 
+    def refresh_payload(self):
+        if not self.refresh_script:
+            return
+
+        now = time.monotonic()
+        with self.refresh_lock:
+            if now - self.last_refresh < self.refresh_ttl:
+                return
+            self.last_refresh = now
+            try:
+                subprocess.run(
+                    ["/bin/bash", self.refresh_script, "--refresh-argo-subscription", "request"],
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                    timeout=35,
+                    check=False,
+                )
+            except Exception:
+                return
+
     def detect_target(self):
         ua = self.headers.get("User-Agent", "").lower()
         if any(item in ua for item in CLASH_UA):
@@ -3161,10 +3168,14 @@ def main():
     parser.add_argument("--dir", required=True)
     parser.add_argument("--cert", required=True)
     parser.add_argument("--key", required=True)
+    parser.add_argument("--refresh-script", default="")
+    parser.add_argument("--refresh-ttl", type=int, default=10)
     args = parser.parse_args()
 
     SubscriptionHandler.root = pathlib.Path(args.dir)
     SubscriptionHandler.sub_path = args.path.strip("/")
+    SubscriptionHandler.refresh_script = args.refresh_script
+    SubscriptionHandler.refresh_ttl = max(args.refresh_ttl, 0)
 
     httpd = http.server.ThreadingHTTPServer((args.host, args.port), SubscriptionHandler)
     context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
@@ -3180,13 +3191,14 @@ PY
 }
 
 write_subscription_service() {
-  local argo_after="" argo_prestart="" argo_wants=""
+  local argo_after="" argo_prestart="" argo_wants="" refresh_args=""
 
   if has_argo_install; then
     install_self_script || true
     argo_after=" ${ARGO_SERVICE}"
     argo_wants=" ${ARGO_SERVICE}"
     argo_prestart="ExecStartPre=-/bin/bash ${INSTALL_SCRIPT} --refresh-argo-subscription subscription-prestart"
+    refresh_args=" --refresh-script ${INSTALL_SCRIPT} --refresh-ttl 5"
   fi
 
   cat > "/etc/systemd/system/${SUB_SERVICE}" <<EOF
@@ -3198,7 +3210,7 @@ Wants=network-online.target${argo_wants}
 [Service]
 Type=simple
 ${argo_prestart}
-ExecStart=/usr/bin/python3 ${SUB_SERVER_SCRIPT} --host 0.0.0.0 --port ${SUB_PORT} --path ${SUB_PATH} --dir ${SUBSCRIPTION_DIR} --cert ${SSL_DIR}/fullchain.cer --key ${SSL_DIR}/private.key
+ExecStart=/usr/bin/python3 ${SUB_SERVER_SCRIPT} --host 0.0.0.0 --port ${SUB_PORT} --path ${SUB_PATH} --dir ${SUBSCRIPTION_DIR} --cert ${SSL_DIR}/fullchain.cer --key ${SSL_DIR}/private.key${refresh_args}
 Restart=on-failure
 RestartSec=5s
 
@@ -3570,14 +3582,6 @@ refresh_argo_domain() {
       found="$(read_argo_domain_from_journal -u "$ARGO_SERVICE" --since "$active_since" || true)"
     fi
 
-    if [[ -z "$found" ]]; then
-      found="$(read_argo_domain_from_journal -u "$ARGO_SERVICE" -n 500 || true)"
-    fi
-
-    if [[ -z "$found" ]]; then
-      found="$(systemctl status "$ARGO_SERVICE" -l --no-pager 2>/dev/null | extract_argo_domain_from_text || true)"
-    fi
-
     if [[ -n "$found" ]]; then
       ARGO_DOMAIN="$found"
       return 0
@@ -3936,8 +3940,13 @@ argo_subscription_needs_refresh() {
   return 1
 }
 
+clear_stale_argo_share_files() {
+  ARGO_DOMAIN=""
+  rm -f "$ARGO_SHARE_TXT" "$ARGO_SUB_RAW_TXT" "$ARGO_SUB_B64_TXT" "$ARGO_QR_PNG"
+}
+
 refresh_argo_subscription_once() {
-  local domain_attempts="45" mode="${1:-manual}" old_domain=""
+  local domain_attempts="45" mode="${1:-manual}" old_domain="" saved_argo_enabled=""
 
   require_root
 
@@ -3951,7 +3960,7 @@ refresh_argo_subscription_once() {
   normalize_argo_tuning
   old_domain="${ARGO_DOMAIN:-}"
 
-  if [[ "$mode" != "systemd" && "$mode" != "subscription-prestart" ]]; then
+  if [[ "$mode" == "manual" ]]; then
     install_self_script || true
     if [[ ! -f "/etc/systemd/system/${ARGO_SERVICE}" ]]; then
       write_argo_service
@@ -3964,13 +3973,28 @@ refresh_argo_subscription_once() {
     fi
   fi
 
-  if [[ "$mode" == "systemd" || "$mode" == "subscription-prestart" ]]; then
+  if [[ "$mode" == "request" ]]; then
+    domain_attempts="12"
+  elif [[ "$mode" == "systemd" || "$mode" == "subscription-prestart" ]]; then
     domain_attempts="60"
   fi
 
   if ! refresh_argo_domain "$domain_attempts"; then
     if [[ "$mode" == "manual" ]]; then
       yellow "暂未获取到新的 trycloudflare.com 域名，稍后 cloudflared 启动稳定后会再刷新。"
+    else
+      ARGO_SKIP_SERVICE_ENSURE="1"
+      clear_stale_argo_share_files
+      save_state
+      saved_argo_enabled="${ARGO_ENABLED:-0}"
+      ARGO_ENABLED="0"
+      build_subscription_payload_files || true
+      build_combined_subscription_files || true
+      if [[ "$mode" != "subscription-prestart" ]]; then
+        systemctl restart "$SUB_SERVICE" >/dev/null 2>&1 || true
+      fi
+      ARGO_ENABLED="$saved_argo_enabled"
+      ARGO_SKIP_SERVICE_ENSURE="0"
     fi
     return 0
   fi

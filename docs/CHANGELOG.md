@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.18.14 - 2026-06-10
+
+- Argo 自动刷新不再读取旧 journal 的最近日志或 `systemctl status` 兜底，避免 VPS 重启后把上一次的 `trycloudflare.com` 旧域名重新写回订阅
+- Argo 自动刷新在当前新域名尚未出现时会清理旧 Argo 分享文件，并临时从智能订阅中移除 Argo，避免客户端拉到 `-1` 的旧节点；新域名出现后会自动加回
+- 智能订阅服务在被拉取时会短暂触发一次 Argo 刷新，作为 systemd path/timer 之外的请求侧兜底
+- VLESS + XHTTP 默认模式回退到早期的 `stream-one`，优先恢复低延时表现
+- 撤回 VLESS / Hysteria2 的客户端 IPv4 直连改动，恢复为域名连接、SNI 保持域名，并移除这两个协议 Clash / mihomo 订阅里的强制 IPv4 偏好
+
 ## 0.18.13 - 2026-06-10
 
 - Argo 新增 `argo-refresh.path`，监听 cloudflared 日志变化；一旦新 `trycloudflare.com` 写入日志就立即触发订阅刷新，不再主要依赖定时器等待
