@@ -2,7 +2,7 @@
 set -Eeuo pipefail
 
 APP_NAME="vless-xhttp-reality-self"
-APP_VERSION="0.18.18"
+APP_VERSION="0.18.19"
 INSTALL_SCRIPT="/usr/local/bin/${APP_NAME}.sh"
 INSTALL_SCRIPT_URL="https://raw.githubusercontent.com/tao-t356/vless-xhttp-reality-self/main/scripts/install.sh"
 
@@ -2335,15 +2335,24 @@ mixed-port: 7890
 allow-lan: false
 mode: rule
 log-level: info
-ipv6: true
+ipv6: false
 
 dns:
   enable: true
-  ipv6: true
+  ipv6: false
   enhanced-mode: fake-ip
+  default-nameserver:
+    - 223.5.5.5
+    - 119.29.29.29
+    - 1.1.1.1
   nameserver:
-    - https://1.1.1.1/dns-query
-    - https://8.8.8.8/dns-query
+    - 223.5.5.5
+    - 119.29.29.29
+    - 1.1.1.1
+  proxy-server-nameserver:
+    - 223.5.5.5
+    - 119.29.29.29
+    - 1.1.1.1
 
 proxies:
   - name: "${label}"
@@ -2892,15 +2901,24 @@ mixed-port: 7890
 allow-lan: false
 mode: rule
 log-level: info
-ipv6: true
+ipv6: false
 
 dns:
   enable: true
-  ipv6: true
+  ipv6: false
   enhanced-mode: fake-ip
+  default-nameserver:
+    - 223.5.5.5
+    - 119.29.29.29
+    - 1.1.1.1
   nameserver:
-    - https://1.1.1.1/dns-query
-    - https://8.8.8.8/dns-query
+    - 223.5.5.5
+    - 119.29.29.29
+    - 1.1.1.1
+  proxy-server-nameserver:
+    - 223.5.5.5
+    - 119.29.29.29
+    - 1.1.1.1
 
 proxies:
 EOF
@@ -2918,6 +2936,7 @@ EOF
     network: xhttp
     tls: true
     udp: true
+    ip-version: ipv4-prefer
     packet-encoding: xudp
     servername: $(yaml_quote "$DOMAIN")
     alpn:
@@ -3008,6 +3027,7 @@ EOF
     network: ws
     tls: true
     udp: true
+    ip-version: ipv4-prefer
     servername: $(yaml_quote "$ARGO_DOMAIN")
     client-fingerprint: $(yaml_quote "$ARGO_CLIENT_FINGERPRINT")
     skip-cert-verify: false
@@ -3063,15 +3083,24 @@ mixed-port: 7890
 allow-lan: false
 mode: rule
 log-level: info
-ipv6: true
+ipv6: false
 
 dns:
   enable: true
-  ipv6: true
+  ipv6: false
   enhanced-mode: fake-ip
+  default-nameserver:
+    - 223.5.5.5
+    - 119.29.29.29
+    - 1.1.1.1
   nameserver:
-    - https://1.1.1.1/dns-query
-    - https://8.8.8.8/dns-query
+    - 223.5.5.5
+    - 119.29.29.29
+    - 1.1.1.1
+  proxy-server-nameserver:
+    - 223.5.5.5
+    - 119.29.29.29
+    - 1.1.1.1
 
 proxies:
 EOF
@@ -3092,6 +3121,7 @@ EOF
     network: ws
     tls: true
     udp: true
+    ip-version: ipv4-prefer
     servername: $(yaml_quote "$ARGO_DOMAIN")
     client-fingerprint: $(yaml_quote "$ARGO_CLIENT_FINGERPRINT")
     skip-cert-verify: false
@@ -3148,10 +3178,11 @@ build_subscription_index_html() {
 <body>
   <main>
     <h1>${APP_NAME}</h1>
-    <p>主订阅链接会按客户端 User-Agent 自动返回 Clash/mihomo YAML 或通用 Base64 URI。</p>
+    <p>主订阅链接会按客户端 User-Agent 自动返回 Clash 兼容 YAML、mihomo 全量 YAML 或通用 Base64 URI。</p>
     <p><code>${url}</code></p>
-    <a href="${url}?target=clash">Clash / mihomo YAML</a>
-    <a href="${url}?target=clash-stable">Clash Stable / Argo Only</a>
+    <a href="${url}?target=clash">Clash Verge Stable / Argo Only</a>
+    <a href="${url}?target=mihomo">mihomo Full YAML</a>
+    <a href="${url}?target=clash-full">Clash Full YAML</a>
     <a href="${url}?target=v2rayn">v2rayN / Base64 URI</a>
     <a href="${url}?target=raw">Raw URI</a>
   </main>
@@ -3174,7 +3205,10 @@ import urllib.parse
 
 
 TARGETS = {
-    "clash": ("clash.yaml", "text/yaml; charset=utf-8"),
+    "clash": ("clash-stable.yaml", "text/yaml; charset=utf-8"),
+    "clash-verge": ("clash-stable.yaml", "text/yaml; charset=utf-8"),
+    "clash-compatible": ("clash-stable.yaml", "text/yaml; charset=utf-8"),
+    "clash-full": ("clash.yaml", "text/yaml; charset=utf-8"),
     "mihomo": ("clash.yaml", "text/yaml; charset=utf-8"),
     "stash": ("clash.yaml", "text/yaml; charset=utf-8"),
     "stable": ("clash-stable.yaml", "text/yaml; charset=utf-8"),
@@ -3187,7 +3221,8 @@ TARGETS = {
     "html": ("index.html", "text/html; charset=utf-8"),
 }
 
-CLASH_UA = ("clash", "mihomo", "stash", "verge", "flclash", "meta")
+MIHOMO_UA = ("mihomo", "meta")
+CLASH_UA = ("clash", "stash", "verge", "flclash")
 BASE64_UA = ("v2ray", "v2rayn", "shadowrocket", "streisand", "nekobox", "hiddify")
 BROWSER_UA = ("mozilla", "chrome", "safari", "firefox", "edge", "edg/", "opera")
 
@@ -3219,6 +3254,9 @@ class SubscriptionHandler(http.server.BaseHTTPRequestHandler):
 
         filename, content_type = TARGETS.get(target, TARGETS["base64"])
         file_path = self.root / filename
+        if target in ("clash", "clash-verge", "clash-compatible") and not file_path.is_file():
+            filename, content_type = TARGETS["clash-full"]
+            file_path = self.root / filename
         if not file_path.is_file():
             self.send_error(404)
             return
@@ -3253,6 +3291,8 @@ class SubscriptionHandler(http.server.BaseHTTPRequestHandler):
 
     def detect_target(self):
         ua = self.headers.get("User-Agent", "").lower()
+        if any(item in ua for item in MIHOMO_UA):
+            return "mihomo"
         if any(item in ua for item in CLASH_UA):
             return "clash"
         if any(item in ua for item in BASE64_UA):
@@ -4347,7 +4387,9 @@ show_combined_subscription() {
     local sub_url
     sub_url="$(subscription_url)"
     echo "智能订阅链接: $sub_url"
-    echo "Clash/mihomo: ${sub_url}?target=clash"
+    echo "Clash Verge Stable: ${sub_url}?target=clash"
+    echo "mihomo Full: ${sub_url}?target=mihomo"
+    echo "Clash Full: ${sub_url}?target=clash-full"
     echo "v2rayN/Base64: ${sub_url}?target=v2rayn"
     echo "Base64: ${sub_url}?target=base64"
     echo "Shadowrocket: ${sub_url}?target=shadowrocket"
