@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.18.18 - 2026-06-10
+
+- 撤回 `argo-cf443` 备用入口，避免 Cloudflare 入口域名与 Quick Tunnel Host/SNI 组合在部分客户端或线路上不可用
+- Argo 客户端参数回到更朴素的早期形态：`fp=chrome`，WebSocket `path` 不再追加 `?ed=2560`
+- Clash / mihomo Argo 节点移除 WebSocket early-data 字段，优先恢复基础连通性
+
 ## 0.18.17 - 2026-06-10
 
 - Argo 分享、Raw/Base64 订阅和 Clash / mihomo YAML 新增备用节点 `argo-cf443`

@@ -97,8 +97,7 @@
   - Argo 会监听 cloudflared 日志变化，新 `trycloudflare.com` 写入后立即触发订阅刷新
   - Argo 开机刷新定时器会在 VPS 启动 5 秒后自动检查新 `trycloudflare.com`，之后每 10 分钟兜底检查一次
   - 如果当前新 Argo 域名尚未出现，智能订阅会临时移除旧 Argo，避免客户端拉到上一次启动留下的坏节点
-  - 导出 VLESS-WS-TLS URI，URI path 使用 `?ed=2560` 兼容写法
-  - 智能订阅会同时导出 `argo` 与 `argo-cf443`；后者连接 Cloudflare 入口 `www.cloudflare.com:443`，但 `sni/host` 仍使用当前 `trycloudflare.com`
+  - 导出 VLESS-WS-TLS URI，URI path 使用标准 `/argo-随机值`
   - 智能订阅使用当前 cloudflared 日志中的 Quick Tunnel 域名，不再等待 HTTPS 探测通过才写入
   - 安装 / 重装默认使用更稳定的 `http2 + auto`，避免反复重启 Quick Tunnel 造成临时域名频繁变化；菜单中仍保留手动优选
 - 自动输出简洁节点信息：
@@ -159,8 +158,6 @@ flowchart TD
 Argo 节点里显示的 `443` 是客户端连接 `trycloudflare.com` 的 Cloudflare 入口端口，不占用 VPS 公网 `443`。VPS 上实际监听的是 `127.0.0.1:随机高位端口`，由 cloudflared 转发到本机 Xray VLESS-WS 入站。
 
 选择安装 Argo 时，脚本默认使用 `http2 + auto`，不在安装过程中反复重启 Quick Tunnel。订阅服务启动前和客户端拉取订阅时只做短刷新，不会因为 Argo 刷新而重启订阅服务自身。
-
-智能订阅会同时发布 `argo` 和 `argo-cf443` 两个节点。`argo` 直连当前 Quick Tunnel 域名；`argo-cf443` 使用 Cloudflare 入口域名连接，仍把当前 Quick Tunnel 域名写入 `sni` 和 WebSocket `Host`，可作为客户端侧测速备用。
 
 每次安装 / 重装 Quick Tunnel 都会生成新的 `trycloudflare.com` 域名，需要使用最终输出的 Argo 节点或订阅。菜单中的 Argo 优选只影响 VPS 到 Cloudflare 的隧道链路；客户端到 Cloudflare 的入口仍建议在客户端侧另行测速。
 

@@ -2,7 +2,7 @@
 set -Eeuo pipefail
 
 APP_NAME="vless-xhttp-reality-self"
-APP_VERSION="0.18.17"
+APP_VERSION="0.18.18"
 INSTALL_SCRIPT="/usr/local/bin/${APP_NAME}.sh"
 INSTALL_SCRIPT_URL="https://raw.githubusercontent.com/tao-t356/vless-xhttp-reality-self/main/scripts/install.sh"
 
@@ -10,12 +10,8 @@ NODE_NAME_VLESS="vless+xhttp-reality"
 NODE_NAME_HY2="hy2"
 NODE_NAME_ANYTLS="anytls"
 NODE_NAME_ARGO="argo"
-NODE_NAME_ARGO_CF443="argo-cf443"
 NODE_NAME_SS2022="ss2022"
-ARGO_CLIENT_FINGERPRINT="firefox"
-ARGO_WS_EARLY_DATA="2560"
-ARGO_WS_EARLY_DATA_HEADER="Sec-WebSocket-Protocol"
-ARGO_CF443_ADDR="www.cloudflare.com"
+ARGO_CLIENT_FINGERPRINT="chrome"
 
 STATE_DIR="/etc/${APP_NAME}"
 STATE_FILE="${STATE_DIR}/install.env"
@@ -1916,23 +1912,13 @@ ss2022_uri() {
 }
 
 argo_uri() {
-  local client_path e_host e_label e_path e_sni label server
-  server="${1:-$ARGO_DOMAIN}"
-  label="${2:-$NODE_NAME_ARGO}"
+  local e_host e_label e_path e_sni
   e_sni="$(urlenc "$ARGO_DOMAIN")"
   e_host="$(urlenc "$ARGO_DOMAIN")"
-  client_path="${ARGO_WS_PATH}?ed=${ARGO_WS_EARLY_DATA}"
-  e_path="$(urlenc "$client_path")"
-  e_label="$(urlenc "$label")"
+  e_path="$(urlenc "$ARGO_WS_PATH")"
+  e_label="$(urlenc "$NODE_NAME_ARGO")"
   printf 'vless://%s@%s:443?encryption=none&security=tls&sni=%s&fp=%s&type=ws&host=%s&path=%s#%s' \
-    "$ARGO_UUID" "$server" "$e_sni" "$ARGO_CLIENT_FINGERPRINT" "$e_host" "$e_path" "$e_label"
-}
-
-write_argo_subscription_uris() {
-  argo_uri
-  printf '\n'
-  argo_uri "$ARGO_CF443_ADDR" "$NODE_NAME_ARGO_CF443"
-  printf '\n'
+    "$ARGO_UUID" "$ARGO_DOMAIN" "$e_sni" "$ARGO_CLIENT_FINGERPRINT" "$e_host" "$e_path" "$e_label"
 }
 
 calc_cert_pin_sha256() {
@@ -2851,7 +2837,8 @@ write_uri_subscription_raw() {
       if [[ -f "$ARGO_SUB_RAW_TXT" ]]; then
         sed '/^[[:space:]]*$/d' "$ARGO_SUB_RAW_TXT" >> "$out_file"
       else
-        write_argo_subscription_uris >> "$out_file"
+        argo_uri >> "$out_file"
+        printf '\n' >> "$out_file"
       fi
     fi
   fi
@@ -2998,30 +2985,6 @@ EOF
       path: $(yaml_quote "$ARGO_WS_PATH")
       headers:
         Host: $(yaml_quote "$ARGO_DOMAIN")
-      max-early-data: ${ARGO_WS_EARLY_DATA}
-      early-data-header-name: $(yaml_quote "$ARGO_WS_EARLY_DATA_HEADER")
-EOF
-      name="$NODE_NAME_ARGO_CF443"
-      proxies+=("$name")
-      cat >> "$SUB_CLASH_YAML" <<EOF
-  - name: $(yaml_quote "$name")
-    type: vless
-    server: $(yaml_quote "$ARGO_CF443_ADDR")
-    port: 443
-    uuid: $(yaml_quote "$ARGO_UUID")
-    encryption: none
-    network: ws
-    tls: true
-    udp: true
-    servername: $(yaml_quote "$ARGO_DOMAIN")
-    client-fingerprint: $(yaml_quote "$ARGO_CLIENT_FINGERPRINT")
-    skip-cert-verify: false
-    ws-opts:
-      path: $(yaml_quote "$ARGO_WS_PATH")
-      headers:
-        Host: $(yaml_quote "$ARGO_DOMAIN")
-      max-early-data: ${ARGO_WS_EARLY_DATA}
-      early-data-header-name: $(yaml_quote "$ARGO_WS_EARLY_DATA_HEADER")
 EOF
     fi
   fi
@@ -3702,7 +3665,7 @@ restart_argo_with_tuning() {
 }
 
 build_argo_share_files() {
-  local allow_existing_fallback="${1:-1}" cf_uri uri
+  local allow_existing_fallback="${1:-1}" uri
 
   resolve_argo_domain "$allow_existing_fallback" || true
 
@@ -3715,12 +3678,10 @@ build_argo_share_files() {
   fi
 
   uri="$(argo_uri)"
-  cf_uri="$(argo_uri "$ARGO_CF443_ADDR" "$NODE_NAME_ARGO_CF443")"
 
   cat > "$ARGO_SHARE_TXT" <<EOF
 domain: $DOMAIN
 cloudflareTunnel: ${ARGO_DOMAIN}
-cloudflareEntry: ${ARGO_CF443_ADDR}:443
 localPort: ${ARGO_LOCAL_PORT}
 protocol: ${ARGO_PROTOCOL:-http2}
 edgeIpVersion: ${ARGO_EDGE_IP_VERSION:-auto}
@@ -3731,10 +3692,9 @@ note: Quick Tunnel 域名是临时域名，cloudflared 重启后可能变化。
 
 === Argo VLESS-WS URI ===
 $uri
-$cf_uri
 EOF
 
-  write_argo_subscription_uris > "$ARGO_SUB_RAW_TXT"
+  printf '%s\n' "$uri" > "$ARGO_SUB_RAW_TXT"
   base64 -w 0 < "$ARGO_SUB_RAW_TXT" > "$ARGO_SUB_B64_TXT"
 
   if command -v qrencode >/dev/null 2>&1; then
