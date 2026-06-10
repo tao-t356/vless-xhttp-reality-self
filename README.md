@@ -90,10 +90,11 @@
 - Argo 默认走“临时隧道优先”导出：
   - cloudflared 独立 systemd 服务
   - 本地 Xray 增加 VLESS-WS 入站
-  - Cloudflare Quick Tunnel 转发到本机高位端口
-  - 导出 VLESS-WS-TLS URI
+  - Cloudflare Quick Tunnel 通过 `http2` 转发到本机高位端口
+  - cloudflared 独立写入 Argo 日志文件，优先从当前日志抓取 `trycloudflare.com` 域名
+  - 导出 VLESS-WS-TLS URI，URI path 使用 `?ed=2560` 兼容写法
   - 智能订阅使用当前 cloudflared 日志中的 Quick Tunnel 域名，HTTPS 探测仅作为提示
-  - 安装 / 重装时自动优选 `quic/http2` 与 `IPv4/IPv6/auto`，用于测试 VPS 到 Cloudflare 边缘的延迟
+  - 安装 / 重装时自动优选 `http2` 与 `IPv4/IPv6/auto`，用于测试 VPS 到 Cloudflare 边缘的延迟
 - 自动输出简洁节点信息：
   - VLESS URL
   - Hysteria2 URL
@@ -151,7 +152,7 @@ flowchart TD
 
 Argo 节点里显示的 `443` 是客户端连接 `trycloudflare.com` 的 Cloudflare 入口端口，不占用 VPS 公网 `443`。VPS 上实际监听的是 `127.0.0.1:随机高位端口`，由 cloudflared 转发到本机 Xray VLESS-WS 入站。
 
-选择安装 Argo 时，脚本会自动依次测试 `quic/http2` 与 `IPv4/IPv6/auto`，然后保留本轮延迟最低的组合，不需要安装后再单独选择。
+选择安装 Argo 时，脚本会自动依次测试 `http2 + auto/IPv4/IPv6`，然后保留本轮延迟最低的组合，不需要安装后再单独选择。
 
 每次安装 / 重装 Quick Tunnel 都会生成新的 `trycloudflare.com` 域名，需要使用最终输出的 Argo 节点或订阅。这个优选只影响 VPS 到 Cloudflare 的隧道链路；客户端到 Cloudflare 的入口仍建议在客户端侧另行测速。
 

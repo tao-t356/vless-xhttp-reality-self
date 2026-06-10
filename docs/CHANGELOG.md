@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.18.10 - 2026-06-10
+
+- Argo 吸收 nodejs-argo 的稳定思路：Quick Tunnel 默认改为 `http2`，自动优选仅测试 `http2 + auto/IPv4/IPv6`
+- cloudflared 增加独立日志文件 `${STATE_DIR}/argo.log`，优先从当前日志抓取 `trycloudflare.com` 域名，减少 journald/旧域名误判
+- Argo VLESS-WS URI 改为 `path=/argo-xxx?ed=2560` 兼容写法，并将客户端指纹调整为 `firefox`
+- Argo Clash / mihomo 订阅同步使用 `firefox` 指纹，继续保留 WebSocket early-data YAML 字段
+
 ## 0.18.9 - 2026-06-10
 
 - BBR3 + FQ 调优吸收 vps-tcp-tune 核心：按内存自动选择 TCP buffer，补充 `tcp_notsent_lowat`、`tcp_syncookies`、`tcp_max_tw_buckets`

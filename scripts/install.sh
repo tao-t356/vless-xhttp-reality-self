@@ -2,7 +2,7 @@
 set -Eeuo pipefail
 
 APP_NAME="vless-xhttp-reality-self"
-APP_VERSION="0.18.9"
+APP_VERSION="0.18.10"
 
 NODE_NAME_VLESS="vless+xhttp-reality"
 NODE_NAME_HY2="hy2"
@@ -10,12 +10,13 @@ NODE_NAME_ANYTLS="anytls"
 NODE_NAME_ARGO="argo"
 NODE_NAME_SS2022="ss2022"
 VLESS_XHTTP_MODE="stream-up"
-ARGO_WS_ALPN="http/1.1"
+ARGO_CLIENT_FINGERPRINT="firefox"
 ARGO_WS_EARLY_DATA="2560"
 ARGO_WS_EARLY_DATA_HEADER="Sec-WebSocket-Protocol"
 
 STATE_DIR="/etc/${APP_NAME}"
 STATE_FILE="${STATE_DIR}/install.env"
+ARGO_BOOT_LOG="${STATE_DIR}/argo.log"
 
 XRAY_CFG="/usr/local/etc/xray/config.json"
 
@@ -151,7 +152,7 @@ ARGO_LOCAL_PORT=""
 ARGO_UUID=""
 ARGO_WS_PATH=""
 ARGO_DOMAIN=""
-ARGO_PROTOCOL="quic"
+ARGO_PROTOCOL="http2"
 ARGO_EDGE_IP_VERSION="auto"
 BBRV3_REBOOT_REQUIRED="0"
 AUTO_ROLLBACK_ARMED="0"
@@ -1857,15 +1858,14 @@ ss2022_uri() {
 }
 
 argo_uri() {
-  local e_alpn e_early_header e_sni e_host e_path e_label
+  local e_sni e_host e_path e_label client_path
   e_sni="$(urlenc "$ARGO_DOMAIN")"
   e_host="$(urlenc "$ARGO_DOMAIN")"
-  e_path="$(urlenc "$ARGO_WS_PATH")"
-  e_alpn="$(urlenc "$ARGO_WS_ALPN")"
-  e_early_header="$(urlenc "$ARGO_WS_EARLY_DATA_HEADER")"
+  client_path="${ARGO_WS_PATH}?ed=${ARGO_WS_EARLY_DATA}"
+  e_path="$(urlenc "$client_path")"
   e_label="$(urlenc "$NODE_NAME_ARGO")"
-  printf 'vless://%s@%s:443?encryption=none&security=tls&sni=%s&fp=chrome&alpn=%s&type=ws&host=%s&path=%s&max_early_data=%s&early_data_header_name=%s#%s' \
-    "$ARGO_UUID" "$ARGO_DOMAIN" "$e_sni" "$e_alpn" "$e_host" "$e_path" "$ARGO_WS_EARLY_DATA" "$e_early_header" "$e_label"
+  printf 'vless://%s@%s:443?encryption=none&security=tls&sni=%s&fp=%s&type=ws&host=%s&path=%s#%s' \
+    "$ARGO_UUID" "$ARGO_DOMAIN" "$e_sni" "$ARGO_CLIENT_FINGERPRINT" "$e_host" "$e_path" "$e_label"
 }
 
 calc_cert_pin_sha256() {
@@ -2932,10 +2932,8 @@ EOF
     network: ws
     tls: true
     udp: true
-    alpn:
-      - $(yaml_quote "$ARGO_WS_ALPN")
     servername: $(yaml_quote "$ARGO_DOMAIN")
-    client-fingerprint: chrome
+    client-fingerprint: $(yaml_quote "$ARGO_CLIENT_FINGERPRINT")
     skip-cert-verify: false
     ws-opts:
       path: $(yaml_quote "$ARGO_WS_PATH")
@@ -3246,14 +3244,14 @@ generate_argo_identity() {
   ARGO_WS_PATH="/argo-$(openssl rand -hex 8)"
   pick_argo_local_port
   ARGO_DOMAIN=""
-  ARGO_PROTOCOL="${ARGO_PROTOCOL:-quic}"
+  ARGO_PROTOCOL="http2"
   ARGO_EDGE_IP_VERSION="${ARGO_EDGE_IP_VERSION:-auto}"
 }
 
 normalize_argo_tuning() {
-  case "${ARGO_PROTOCOL:-quic}" in
+  case "${ARGO_PROTOCOL:-http2}" in
     quic|http2|auto) ;;
-    *) ARGO_PROTOCOL="quic" ;;
+    *) ARGO_PROTOCOL="http2" ;;
   esac
 
   case "${ARGO_EDGE_IP_VERSION:-auto}" in
@@ -3265,6 +3263,7 @@ normalize_argo_tuning() {
 write_argo_service() {
   local edge_arg=""
   normalize_argo_tuning
+  mkdir -p "$STATE_DIR"
   rm -f "${STATE_DIR}/argo.env"
 
   if [[ "${ARGO_EDGE_IP_VERSION:-auto}" != "auto" ]]; then
@@ -3279,7 +3278,9 @@ Wants=network-online.target
 
 [Service]
 Type=simple
-ExecStart=${CLOUDFLARED_BIN} tunnel --no-autoupdate --protocol ${ARGO_PROTOCOL:-quic}${edge_arg} --url http://127.0.0.1:${ARGO_LOCAL_PORT}
+ExecStartPre=/bin/mkdir -p ${STATE_DIR}
+ExecStartPre=/bin/rm -f ${ARGO_BOOT_LOG}
+ExecStart=${CLOUDFLARED_BIN} tunnel --no-autoupdate --protocol ${ARGO_PROTOCOL:-http2}${edge_arg} --logfile ${ARGO_BOOT_LOG} --loglevel info --url http://127.0.0.1:${ARGO_LOCAL_PORT}
 Restart=always
 RestartSec=5s
 
@@ -3294,7 +3295,8 @@ argo_service_needs_rewrite() {
   [[ -f "$service_file" ]] || return 0
   systemctl is-active --quiet "$ARGO_SERVICE" || return 0
   grep -Fq -- "--url http://127.0.0.1:${ARGO_LOCAL_PORT}" "$service_file" || return 0
-  grep -Fq -- "--protocol ${ARGO_PROTOCOL:-quic}" "$service_file" || return 0
+  grep -Fq -- "--protocol ${ARGO_PROTOCOL:-http2}" "$service_file" || return 0
+  grep -Fq -- "--logfile ${ARGO_BOOT_LOG}" "$service_file" || return 0
   if [[ "${ARGO_EDGE_IP_VERSION:-auto}" != "auto" ]]; then
     grep -Fq -- "--edge-ip-version ${ARGO_EDGE_IP_VERSION}" "$service_file" || return 0
   fi
@@ -3326,8 +3328,23 @@ read_argo_domain_from_journal() {
   printf '%s\n' "$found"
 }
 
+read_argo_domain_from_logfile() {
+  local found
+
+  [[ -f "$ARGO_BOOT_LOG" ]] || return 1
+  found="$(extract_argo_domain_from_text < "$ARGO_BOOT_LOG" || true)"
+  [[ -n "$found" ]] || return 1
+  printf '%s\n' "$found"
+}
+
 read_argo_domain_from_existing_files() {
   local found
+
+  found="$(read_argo_domain_from_logfile || true)"
+  if [[ -n "$found" ]]; then
+    printf '%s\n' "$found"
+    return 0
+  fi
 
   if [[ -f "$ARGO_SUB_RAW_TXT" ]]; then
     found="$(extract_argo_domain_from_text < "$ARGO_SUB_RAW_TXT" || true)"
@@ -3379,8 +3396,12 @@ refresh_argo_domain() {
   for i in $(seq 1 "$max_attempts"); do
     found=""
 
+    found="$(read_argo_domain_from_logfile || true)"
+
     if [[ -n "$invocation_id" && "$invocation_id" != "n/a" ]]; then
-      found="$(read_argo_domain_from_journal -u "$ARGO_SERVICE" "_SYSTEMD_INVOCATION_ID=${invocation_id}" || true)"
+      if [[ -z "$found" ]]; then
+        found="$(read_argo_domain_from_journal -u "$ARGO_SERVICE" "_SYSTEMD_INVOCATION_ID=${invocation_id}" || true)"
+      fi
     fi
 
     if [[ -z "$found" && -n "$active_since" && "$active_since" != "n/a" ]]; then
@@ -3493,7 +3514,7 @@ build_argo_share_files() {
 domain: $DOMAIN
 cloudflareTunnel: ${ARGO_DOMAIN}
 localPort: ${ARGO_LOCAL_PORT}
-protocol: ${ARGO_PROTOCOL:-quic}
+protocol: ${ARGO_PROTOCOL:-http2}
 edgeIpVersion: ${ARGO_EDGE_IP_VERSION:-auto}
 uuid: ${ARGO_UUID}
 wsPath: ${ARGO_WS_PATH}
@@ -3609,9 +3630,6 @@ apply_argo_tuning() {
 auto_tune_argo_core() {
   local refresh_sub="${1:-0}" best_edge="" best_ms="" best_protocol="" combo edge ip_label ms old_edge old_protocol protocol
   local combos=(
-    "quic auto"
-    "quic 4"
-    "quic 6"
     "http2 auto"
     "http2 4"
     "http2 6"
@@ -3714,7 +3732,7 @@ refresh_argo_node() {
   fi
 
   yellow "正在重启 Quick Tunnel 并刷新 Argo 临时域名。"
-  if ! restart_argo_with_tuning "${ARGO_PROTOCOL:-quic}" "${ARGO_EDGE_IP_VERSION:-auto}"; then
+  if ! restart_argo_with_tuning "${ARGO_PROTOCOL:-http2}" "${ARGO_EDGE_IP_VERSION:-auto}"; then
     yellow "cloudflared 已重启，但暂未抓到 trycloudflare.com 域名；稍后可再次刷新。"
   fi
   build_argo_share_files "0" || true
@@ -4120,7 +4138,7 @@ uninstall_argo() {
   [[ "$ans" =~ ^[Yy]$ ]] || return
 
   systemctl disable --now "$ARGO_SERVICE" >/dev/null 2>&1 || true
-  rm -f "/etc/systemd/system/${ARGO_SERVICE}" "$ARGO_SHARE_TXT" "$ARGO_SUB_RAW_TXT" "$ARGO_SUB_B64_TXT" "$ARGO_QR_PNG"
+  rm -f "/etc/systemd/system/${ARGO_SERVICE}" "$ARGO_SHARE_TXT" "$ARGO_SUB_RAW_TXT" "$ARGO_SUB_B64_TXT" "$ARGO_QR_PNG" "$ARGO_BOOT_LOG"
   systemctl daemon-reload >/dev/null 2>&1 || true
 
   ARGO_ENABLED="0"
@@ -4128,7 +4146,7 @@ uninstall_argo() {
   ARGO_UUID=""
   ARGO_WS_PATH=""
   ARGO_DOMAIN=""
-  ARGO_PROTOCOL="quic"
+  ARGO_PROTOCOL="http2"
   ARGO_EDGE_IP_VERSION="auto"
   write_xray_config || true
   save_state
@@ -4282,7 +4300,7 @@ show_status() {
   echo "sub_port     : ${SUB_PORT:-unknown}"
   echo "argo_local   : ${ARGO_LOCAL_PORT:-unknown}"
   echo "argo_domain  : ${ARGO_DOMAIN:-pending}"
-  echo "argo_proto   : ${ARGO_PROTOCOL:-quic}"
+  echo "argo_proto   : ${ARGO_PROTOCOL:-http2}"
   echo "argo_edge_ip : ${ARGO_EDGE_IP_VERSION:-auto}"
   echo "kernel       : ${kernel:-unknown}"
   echo "xray         : ${xray_status:-unknown}"
@@ -4777,7 +4795,7 @@ uninstall_all() {
     "$HY2_CLIENT_YAML" "$HY2_CLIENT_OFFICIAL_YAML" "$HY2_CLIENT_SINGBOX_JSON" "$HY2_SHARE_TXT" "$HY2_SUB_RAW_TXT" "$HY2_SUB_NOHOP_RAW_TXT" "$HY2_SUB_B64_TXT" "$HY2_QR_PNG" \
     "$ANYTLS_CLIENT_YAML" "$ANYTLS_SHARE_TXT" "$ANYTLS_SUB_RAW_TXT" "$ANYTLS_SUB_B64_TXT" "$ANYTLS_QR_PNG" \
     "$SS2022_CLIENT_YAML" "$SS2022_SHARE_TXT" "$SS2022_SUB_RAW_TXT" "$SS2022_SUB_B64_TXT" "$SS2022_QR_PNG" \
-    "$ARGO_SHARE_TXT" "$ARGO_SUB_RAW_TXT" "$ARGO_SUB_B64_TXT" "$ARGO_QR_PNG" \
+    "$ARGO_SHARE_TXT" "$ARGO_SUB_RAW_TXT" "$ARGO_SUB_B64_TXT" "$ARGO_QR_PNG" "$ARGO_BOOT_LOG" \
     "$SUB_SERVER_SCRIPT" "$COMBO_SUB_RAW_TXT" "$COMBO_SUB_B64_TXT" "$BBR_SYSCTL" "$XANMOD_APT_LIST" "$XANMOD_KEYRING" \
     "$XRAY_SERVICE_TUNING" "$MIHOMO_ANYTLS_SERVICE_TUNING" "$MIHOMO_SS2022_SERVICE_TUNING"
   rmdir "$XRAY_SERVICE_TUNING_DIR" "$MIHOMO_ANYTLS_SERVICE_TUNING_DIR" "$MIHOMO_SS2022_SERVICE_TUNING_DIR" >/dev/null 2>&1 || true
