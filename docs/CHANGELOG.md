@@ -1,5 +1,9 @@
 # Changelog
 
+## Unreleased
+
+- Clash / mihomo VLESS + XHTTP-REALITY 节点显式补充 `alpn: [h2]`，贴合 mihomo XHTTP 默认 H2 形态，减少 Clash Verge 内核协商不一致时“导入后不通”的概率
+
 ## 0.18.18 - 2026-06-10
 
 - 撤回 `argo-cf443` 备用入口，避免 Cloudflare 入口域名与 Quick Tunnel Host/SNI 组合在部分客户端或线路上不可用

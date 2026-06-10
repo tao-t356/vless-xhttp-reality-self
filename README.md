@@ -294,6 +294,7 @@ bash <(curl -fsSL https://raw.githubusercontent.com/tao-t356/vless-xhttp-reality
 - Shadowsocks-2022 是客户端直连随机高位 TCP+UDP 端口，云安全组/系统防火墙必须同时放行该端口的 TCP 和 UDP
 - 如果域名使用 Cloudflare，Shadowsocks-2022 这类直连节点应使用 **DNS-only / 灰云**，不能走橙云代理
 - 智能订阅的自动识别基于客户端 `User-Agent`；识别不准时请使用 `?target=...` 强制指定
+- Clash Verge / mihomo 使用 VLESS + XHTTP-REALITY 时需要较新的 mihomo 内核；如果导入后节点存在但不通，请先在 Clash Verge 中更新 / 切换到支持 `network: xhttp` 的 mihomo 内核，并使用 `?target=clash` 订阅链接
 - 智能订阅服务监听随机高位 HTTPS 端口，需要手动放行服务器防火墙和云安全组
 - Argo 使用 Cloudflare Quick Tunnel，`trycloudflare.com` 域名不是稳定域名，服务重启或重装后可能变化
 - 当前节点信息输出偏向 SSH 终端展示

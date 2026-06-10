@@ -2892,6 +2892,8 @@ EOF
     udp: true
     xudp: true
     servername: $(yaml_quote "$DOMAIN")
+    alpn:
+      - h2
     client-fingerprint: chrome
     reality-opts:
       public-key: $(yaml_quote "$PUBLIC_KEY")
