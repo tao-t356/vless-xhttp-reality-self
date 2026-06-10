@@ -3260,6 +3260,10 @@ refresh_subscription_service() {
   fi
 
   if build_subscription_payload_files; then
+    write_subscription_server_script
+    write_subscription_service
+    systemctl daemon-reload
+    systemctl enable "$SUB_SERVICE" >/dev/null 2>&1 || true
     systemctl restart "$SUB_SERVICE" >/dev/null 2>&1 || true
     build_combined_subscription_files || true
   else
