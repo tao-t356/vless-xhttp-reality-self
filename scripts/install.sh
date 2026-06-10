@@ -2,7 +2,9 @@
 set -Eeuo pipefail
 
 APP_NAME="vless-xhttp-reality-self"
-APP_VERSION="0.18.10"
+APP_VERSION="0.18.11"
+INSTALL_SCRIPT="/usr/local/bin/${APP_NAME}.sh"
+INSTALL_SCRIPT_URL="https://raw.githubusercontent.com/tao-t356/vless-xhttp-reality-self/main/scripts/install.sh"
 
 NODE_NAME_VLESS="vless+xhttp-reality"
 NODE_NAME_HY2="hy2"
@@ -238,6 +240,44 @@ require_supported_os() {
       yellow "当前脚本按 Debian / Ubuntu 适配，请自行确认兼容性。"
       ;;
   esac
+}
+
+install_self_script() {
+  local src src_real target_real tmp_file
+
+  mkdir -p "$(dirname "$INSTALL_SCRIPT")"
+  src="${BASH_SOURCE[0]:-$0}"
+
+  case "$src" in
+    /dev/fd/*|/proc/self/fd/*|/proc/[0-9]*/fd/*)
+      src=""
+      ;;
+  esac
+
+  if [[ -n "$src" && -r "$src" ]]; then
+    src_real="$(realpath "$src" 2>/dev/null || printf '%s' "$src")"
+    target_real="$(realpath "$INSTALL_SCRIPT" 2>/dev/null || printf '%s' "$INSTALL_SCRIPT")"
+    if [[ "$src_real" == "$target_real" ]]; then
+      chmod 0755 "$INSTALL_SCRIPT" 2>/dev/null || true
+      return 0
+    fi
+    if install -m 0755 "$src" "$INSTALL_SCRIPT" 2>/dev/null; then
+      return 0
+    fi
+  fi
+
+  if command -v curl >/dev/null 2>&1; then
+    tmp_file="$(mktemp)"
+    if curl -fsSL "$INSTALL_SCRIPT_URL" -o "$tmp_file" 2>/dev/null; then
+      install -m 0755 "$tmp_file" "$INSTALL_SCRIPT"
+      rm -f "$tmp_file"
+      return 0
+    fi
+    rm -f "$tmp_file"
+  fi
+
+  yellow "未能写入维护脚本副本 ${INSTALL_SCRIPT}，Argo 开机自动刷新将暂不可用。"
+  return 1
 }
 
 load_state() {
@@ -633,6 +673,12 @@ backup_existing_files() {
     copied=1
   fi
 
+  if [[ -f "$INSTALL_SCRIPT" ]]; then
+    mkdir -p "$LAST_BACKUP_DIR$(dirname "$INSTALL_SCRIPT")"
+    cp -a "$INSTALL_SCRIPT" "$LAST_BACKUP_DIR$INSTALL_SCRIPT"
+    copied=1
+  fi
+
   for unit_file in "$SUB_SERVICE" "$ARGO_SERVICE"; do
     if [[ -f "/etc/systemd/system/${unit_file}" ]]; then
       mkdir -p "$LAST_BACKUP_DIR/etc/systemd/system"
@@ -751,6 +797,11 @@ restore_backup_dir() {
   if [[ -f "$backup_dir$SUB_SERVER_SCRIPT" ]]; then
     mkdir -p "$(dirname "$SUB_SERVER_SCRIPT")"
     cp -a "$backup_dir$SUB_SERVER_SCRIPT" "$SUB_SERVER_SCRIPT"
+  fi
+
+  if [[ -f "$backup_dir$INSTALL_SCRIPT" ]]; then
+    mkdir -p "$(dirname "$INSTALL_SCRIPT")"
+    cp -a "$backup_dir$INSTALL_SCRIPT" "$INSTALL_SCRIPT"
   fi
 
   for unit_file in "$SUB_SERVICE" "$ARGO_SERVICE"; do
@@ -3265,6 +3316,7 @@ write_argo_service() {
   normalize_argo_tuning
   mkdir -p "$STATE_DIR"
   rm -f "${STATE_DIR}/argo.env"
+  install_self_script || true
 
   if [[ "${ARGO_EDGE_IP_VERSION:-auto}" != "auto" ]]; then
     edge_arg=" --edge-ip-version ${ARGO_EDGE_IP_VERSION}"
@@ -3278,9 +3330,11 @@ Wants=network-online.target
 
 [Service]
 Type=simple
+TimeoutStartSec=180s
 ExecStartPre=/bin/mkdir -p ${STATE_DIR}
 ExecStartPre=/bin/rm -f ${ARGO_BOOT_LOG}
 ExecStart=${CLOUDFLARED_BIN} tunnel --no-autoupdate --protocol ${ARGO_PROTOCOL:-http2}${edge_arg} --logfile ${ARGO_BOOT_LOG} --loglevel info --url http://127.0.0.1:${ARGO_LOCAL_PORT}
+ExecStartPost=-/bin/bash ${INSTALL_SCRIPT} --refresh-argo-subscription systemd
 Restart=always
 RestartSec=5s
 
@@ -3297,6 +3351,7 @@ argo_service_needs_rewrite() {
   grep -Fq -- "--url http://127.0.0.1:${ARGO_LOCAL_PORT}" "$service_file" || return 0
   grep -Fq -- "--protocol ${ARGO_PROTOCOL:-http2}" "$service_file" || return 0
   grep -Fq -- "--logfile ${ARGO_BOOT_LOG}" "$service_file" || return 0
+  grep -Fq -- "${INSTALL_SCRIPT} --refresh-argo-subscription" "$service_file" || return 0
   if [[ "${ARGO_EDGE_IP_VERSION:-auto}" != "auto" ]]; then
     grep -Fq -- "--edge-ip-version ${ARGO_EDGE_IP_VERSION}" "$service_file" || return 0
   fi
@@ -3304,6 +3359,14 @@ argo_service_needs_rewrite() {
 }
 
 ensure_argo_quick_service() {
+  if [[ "${ARGO_SKIP_SERVICE_ENSURE:-0}" == "1" ]]; then
+    return 0
+  fi
+
+  if [[ "$(systemctl is-active "$ARGO_SERVICE" 2>/dev/null || true)" == "activating" ]]; then
+    return 0
+  fi
+
   if argo_service_needs_rewrite; then
     yellow "检测到 Argo 服务配置需要刷新，正在切回 Quick Tunnel。"
     write_argo_service
@@ -3429,16 +3492,17 @@ refresh_argo_domain() {
 }
 
 measure_argo_latency_ms() {
-  local samples="${1:-2}" i seconds ms best=""
+  local samples="${1:-2}" i result status seconds ms best=""
 
-  if [[ -z "${ARGO_DOMAIN:-}" || -z "${ARGO_WS_PATH:-}" ]]; then
+  if [[ -z "${ARGO_DOMAIN:-}" ]]; then
     return 1
   fi
 
   for i in $(seq 1 "$samples"); do
-    seconds="$(curl -k -o /dev/null -sS --connect-timeout 3 --max-time 8 \
-      -w '%{time_total}' "https://${ARGO_DOMAIN}${ARGO_WS_PATH}" 2>/dev/null || true)"
-    if [[ "$seconds" =~ ^[0-9]+([.][0-9]+)?$ ]]; then
+    result="$(curl -k -o /dev/null -sS --connect-timeout 3 --max-time 8 \
+      -w '%{http_code} %{time_total}' "https://${ARGO_DOMAIN}/" 2>/dev/null || true)"
+    read -r status seconds <<< "$result"
+    if [[ "$status" =~ ^[0-9]{3}$ && "$status" != "000" && "$seconds" =~ ^[0-9]+([.][0-9]+)?$ ]]; then
       ms="$(awk -v t="$seconds" 'BEGIN { printf "%d", (t * 1000) + 0.5 }')"
       if [[ -z "$best" || "$ms" -lt "$best" ]]; then
         best="$ms"
@@ -3663,6 +3727,11 @@ auto_tune_argo_core() {
       continue
     fi
 
+    if ! wait_argo_https_reachable 6; then
+      yellow "  跳过：HTTPS 暂未可达。"
+      continue
+    fi
+
     ms="$(measure_argo_latency_ms 2 || true)"
     if [[ -z "$ms" ]]; then
       yellow "  跳过：测速失败。"
@@ -3739,6 +3808,60 @@ refresh_argo_node() {
   save_state
   refresh_subscription_service
   show_argo_node_info
+}
+
+refresh_argo_subscription_once() {
+  local domain_attempts="45" mode="${1:-manual}" old_domain=""
+
+  require_root
+
+  if ! load_state || ! has_argo_install; then
+    if [[ "$mode" != "systemd" ]]; then
+      yellow "未检测到 Argo 安装记录，已跳过刷新。"
+    fi
+    return 0
+  fi
+
+  normalize_argo_tuning
+  old_domain="${ARGO_DOMAIN:-}"
+
+  if [[ "$mode" != "systemd" ]]; then
+    install_self_script || true
+    if [[ ! -f "/etc/systemd/system/${ARGO_SERVICE}" ]]; then
+      write_argo_service
+      systemctl daemon-reload
+    fi
+    systemctl enable "$ARGO_SERVICE" >/dev/null 2>&1 || true
+    if ! systemctl is-active --quiet "$ARGO_SERVICE"; then
+      systemctl restart "$ARGO_SERVICE" >/dev/null 2>&1 || true
+    fi
+  fi
+
+  if [[ "$mode" == "systemd" ]]; then
+    domain_attempts="30"
+  fi
+
+  if ! refresh_argo_domain "$domain_attempts"; then
+    if [[ "$mode" != "systemd" ]]; then
+      yellow "暂未获取到新的 trycloudflare.com 域名，稍后 cloudflared 启动稳定后会再刷新。"
+    fi
+    return 0
+  fi
+
+  build_argo_share_files "0" || true
+  save_state
+
+  ARGO_SKIP_SERVICE_ENSURE="1"
+  refresh_subscription_service || true
+  build_combined_subscription_files || true
+  ARGO_SKIP_SERVICE_ENSURE="0"
+
+  if [[ "$mode" != "systemd" ]]; then
+    if [[ -n "$old_domain" && "$old_domain" != "$ARGO_DOMAIN" ]]; then
+      yellow "Argo 临时域名已更新：${old_domain} -> ${ARGO_DOMAIN}"
+    fi
+    green "Argo 域名和订阅已刷新。"
+  fi
 }
 
 argo_manual_tuning_menu() {
@@ -4796,7 +4919,7 @@ uninstall_all() {
     "$ANYTLS_CLIENT_YAML" "$ANYTLS_SHARE_TXT" "$ANYTLS_SUB_RAW_TXT" "$ANYTLS_SUB_B64_TXT" "$ANYTLS_QR_PNG" \
     "$SS2022_CLIENT_YAML" "$SS2022_SHARE_TXT" "$SS2022_SUB_RAW_TXT" "$SS2022_SUB_B64_TXT" "$SS2022_QR_PNG" \
     "$ARGO_SHARE_TXT" "$ARGO_SUB_RAW_TXT" "$ARGO_SUB_B64_TXT" "$ARGO_QR_PNG" "$ARGO_BOOT_LOG" \
-    "$SUB_SERVER_SCRIPT" "$COMBO_SUB_RAW_TXT" "$COMBO_SUB_B64_TXT" "$BBR_SYSCTL" "$XANMOD_APT_LIST" "$XANMOD_KEYRING" \
+    "$SUB_SERVER_SCRIPT" "$INSTALL_SCRIPT" "$COMBO_SUB_RAW_TXT" "$COMBO_SUB_B64_TXT" "$BBR_SYSCTL" "$XANMOD_APT_LIST" "$XANMOD_KEYRING" \
     "$XRAY_SERVICE_TUNING" "$MIHOMO_ANYTLS_SERVICE_TUNING" "$MIHOMO_SS2022_SERVICE_TUNING"
   rmdir "$XRAY_SERVICE_TUNING_DIR" "$MIHOMO_ANYTLS_SERVICE_TUNING_DIR" "$MIHOMO_SS2022_SERVICE_TUNING_DIR" >/dev/null 2>&1 || true
   rm -f "/etc/systemd/system/${MIHOMO_ANYTLS_SERVICE}" "/etc/systemd/system/${MIHOMO_SS2022_SERVICE}" "/etc/systemd/system/${SUB_SERVICE}" "/etc/systemd/system/${ARGO_SERVICE}"
@@ -4871,6 +4994,9 @@ main() {
     -v|--version|version)
       echo "${APP_NAME} ${APP_VERSION}"
       ;;
+    --refresh-argo-subscription)
+      refresh_argo_subscription_once "${2:-manual}"
+      ;;
     menu)
       require_root
       require_supported_os
@@ -4884,4 +5010,4 @@ main() {
   esac
 }
 
-main "${1:-menu}"
+main "$@"

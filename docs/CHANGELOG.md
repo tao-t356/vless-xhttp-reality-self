@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.18.11 - 2026-06-10
+
+- Argo 服务启动后自动调用隐藏刷新命令，VPS 重启或 cloudflared 重启拿到新 `trycloudflare.com` 后会自动重写 Argo URL、智能订阅和合并订阅
+- 安装 / 重装 Argo 时会把当前脚本保存到 `/usr/local/bin/vless-xhttp-reality-self.sh`，供 systemd 开机刷新使用
+- Argo 自动优选测速改为只接受非 `000` HTTP 状态，避免失败请求被误算成 `1 ms`
+- Argo 自动优选每个组合会先等待 HTTPS 可达，再参与延迟比较
+
 ## 0.18.10 - 2026-06-10
 
 - Argo 吸收 nodejs-argo 的稳定思路：Quick Tunnel 默认改为 `http2`，自动优选仅测试 `http2 + auto/IPv4/IPv6`
