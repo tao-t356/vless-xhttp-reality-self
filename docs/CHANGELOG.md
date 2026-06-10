@@ -8,7 +8,7 @@
 - Clash / mihomo VLESS + XHTTP-REALITY YAML 贴近 mihomo 示例，显式输出 `encryption: ""` 与 `packet-encoding: xudp`
 - Clash / mihomo 智能订阅新增 `AUTO` 测速组，并把 `PROXY` 默认入口改为 `AUTO`，避免客户端默认一直选中第一个不兼容或不可达节点
 - 智能订阅新增 `target=clash-stable` / `target=stable`，只发布兼容性更高的 Argo / VLESS-WS 节点，便于 Clash Verge 先恢复基础可用性
-- Clash Verge 默认 `target=clash` 改为返回 Argo / VLESS-WS 保守 YAML；完整五协议 YAML 改由 `target=mihomo` / `target=clash-full` 获取，避免旧内核被 XHTTP / AnyTLS / Hysteria2 等较新字段拖累
+- 智能订阅主链接和 `target=clash` / `target=clash-verge` 默认返回完整五协议 YAML；Argo / VLESS-WS 保守 YAML 仅通过 `target=clash-stable` 显式获取
 - Clash / mihomo YAML 默认关闭 IPv6，并为代理节点解析补充直连 DNS 与 `ip-version: ipv4-prefer`，减少 Windows / Clash Verge 环境里 IPv6 或 DoH 抢跑导致的节点全红
 
 ## 0.18.18 - 2026-06-10

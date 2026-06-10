@@ -2,7 +2,7 @@
 set -Eeuo pipefail
 
 APP_NAME="vless-xhttp-reality-self"
-APP_VERSION="0.18.19"
+APP_VERSION="0.18.20"
 INSTALL_SCRIPT="/usr/local/bin/${APP_NAME}.sh"
 INSTALL_SCRIPT_URL="https://raw.githubusercontent.com/tao-t356/vless-xhttp-reality-self/main/scripts/install.sh"
 
@@ -3178,11 +3178,11 @@ build_subscription_index_html() {
 <body>
   <main>
     <h1>${APP_NAME}</h1>
-    <p>主订阅链接会按客户端 User-Agent 自动返回 Clash 兼容 YAML、mihomo 全量 YAML 或通用 Base64 URI。</p>
+    <p>主订阅链接会按客户端 User-Agent 自动返回 Clash / mihomo 全量 YAML、通用 Base64 URI 或浏览器页面。</p>
     <p><code>${url}</code></p>
-    <a href="${url}?target=clash">Clash Verge Stable / Argo Only</a>
+    <a href="${url}?target=clash">Clash / mihomo Full YAML</a>
+    <a href="${url}?target=clash-stable">Clash Stable / Argo Only</a>
     <a href="${url}?target=mihomo">mihomo Full YAML</a>
-    <a href="${url}?target=clash-full">Clash Full YAML</a>
     <a href="${url}?target=v2rayn">v2rayN / Base64 URI</a>
     <a href="${url}?target=raw">Raw URI</a>
   </main>
@@ -3205,9 +3205,9 @@ import urllib.parse
 
 
 TARGETS = {
-    "clash": ("clash-stable.yaml", "text/yaml; charset=utf-8"),
-    "clash-verge": ("clash-stable.yaml", "text/yaml; charset=utf-8"),
-    "clash-compatible": ("clash-stable.yaml", "text/yaml; charset=utf-8"),
+    "clash": ("clash.yaml", "text/yaml; charset=utf-8"),
+    "clash-verge": ("clash.yaml", "text/yaml; charset=utf-8"),
+    "clash-compatible": ("clash.yaml", "text/yaml; charset=utf-8"),
     "clash-full": ("clash.yaml", "text/yaml; charset=utf-8"),
     "mihomo": ("clash.yaml", "text/yaml; charset=utf-8"),
     "stash": ("clash.yaml", "text/yaml; charset=utf-8"),
@@ -4387,7 +4387,8 @@ show_combined_subscription() {
     local sub_url
     sub_url="$(subscription_url)"
     echo "智能订阅链接: $sub_url"
-    echo "Clash Verge Stable: ${sub_url}?target=clash"
+    echo "Clash / mihomo Full: ${sub_url}?target=clash"
+    echo "Clash Stable / Argo Only: ${sub_url}?target=clash-stable"
     echo "mihomo Full: ${sub_url}?target=mihomo"
     echo "Clash Full: ${sub_url}?target=clash-full"
     echo "v2rayN/Base64: ${sub_url}?target=v2rayn"

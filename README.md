@@ -45,10 +45,11 @@
 - Argo / cloudflared 每次启动后会异步刷新临时域名、Argo URL 与智能订阅；同时监听 cloudflared 日志变化，尽快覆盖 VPS 重启后域名变化的问题
 - 自动生成智能订阅 HTTPS 服务：
   - 主链接按客户端 `User-Agent` 尽量自动返回合适格式
-  - 支持 Clash Verge 保守 YAML 与 mihomo / Clash Full 全量 YAML
+  - Clash / Clash Verge / mihomo 默认返回全量 YAML
+  - 支持 `target=clash-stable` 保守 YAML，只发布 Argo / VLESS-WS 备用节点
   - 支持 v2rayN / V2Ray Base64
   - 支持 Raw URI 与浏览器 HTML 页面
-  - 支持 `target=clash|mihomo|clash-full|v2rayn|raw|base64|html` 强制指定格式
+  - 支持 `target=clash|mihomo|clash-full|clash-stable|v2rayn|raw|base64|html` 强制指定格式
 - 安装时可选择：
   - 仅安装 VLESS
   - 仅安装 Hysteria2
@@ -171,8 +172,8 @@ https://你的域名:随机高位端口/sub-随机路径
 
 主链接会按客户端 `User-Agent` 尽量自动识别格式：
 
-- Clash Verge：返回 Argo / VLESS-WS 保守 YAML
-- mihomo / Clash Full / Stash：返回完整 YAML
+- Clash Verge / Clash / Stash：返回完整 YAML
+- mihomo / Clash Full：返回完整 YAML
 - v2rayN / V2Ray 系：返回 Base64
 - 浏览器：返回 HTML 页面
 - 未识别客户端：默认返回 Base64
@@ -298,8 +299,9 @@ bash <(curl -fsSL https://raw.githubusercontent.com/tao-t356/vless-xhttp-reality
 - Shadowsocks-2022 是客户端直连随机高位 TCP+UDP 端口，云安全组/系统防火墙必须同时放行该端口的 TCP 和 UDP
 - 如果域名使用 Cloudflare，Shadowsocks-2022 这类直连节点应使用 **DNS-only / 灰云**，不能走橙云代理
 - 智能订阅的自动识别基于客户端 `User-Agent`；识别不准时请使用 `?target=...` 强制指定
-- Clash Verge 默认建议使用 `?target=clash`；该入口只发布 Argo / VLESS-WS 保守节点，用于先恢复基础连通性
-- 需要完整五协议 YAML 时使用 `?target=mihomo` 或 `?target=clash-full`；VLESS + XHTTP-REALITY、AnyTLS 等节点需要较新的 mihomo 内核
+- Clash Verge 默认建议直接导入智能订阅主链接，或使用 `?target=clash`；该入口发布完整五协议 YAML
+- 如果完整 YAML 在旧内核里全红，可临时使用 `?target=clash-stable`；该入口只发布 Argo / VLESS-WS 保守节点
+- VLESS + XHTTP-REALITY、AnyTLS 等节点需要较新的 mihomo 内核
 - 智能订阅服务监听随机高位 HTTPS 端口，需要手动放行服务器防火墙和云安全组
 - Clash / mihomo 订阅里的 Hysteria2 必须带有效 `sni`；旧安装刷新订阅后如果仍看到 `sni: ""`，请先执行菜单 `5) 重启服务` 或 `3) 查看节点信息 / URL / 二维码` 重新生成订阅
 - Argo 使用 Cloudflare Quick Tunnel，`trycloudflare.com` 域名不是稳定域名，服务重启或重装后可能变化
