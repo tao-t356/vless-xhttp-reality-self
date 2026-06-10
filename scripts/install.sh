@@ -2,11 +2,11 @@
 set -Eeuo pipefail
 
 APP_NAME="vless-xhttp-reality-self"
-APP_VERSION="0.18.22"
+APP_VERSION="0.19.0"
 INSTALL_SCRIPT="/usr/local/bin/${APP_NAME}.sh"
 INSTALL_SCRIPT_URL="https://raw.githubusercontent.com/tao-t356/vless-xhttp-reality-self/main/scripts/install.sh"
 
-NODE_NAME_VLESS="vless+xhttp-reality"
+NODE_NAME_VLESS="vless+tcp-reality"
 NODE_NAME_HY2="hy2"
 NODE_NAME_ANYTLS="anytls"
 NODE_NAME_ARGO="argo"
@@ -16,6 +16,11 @@ ARGO_CLIENT_FINGERPRINT="chrome"
 STATE_DIR="/etc/${APP_NAME}"
 STATE_FILE="${STATE_DIR}/install.env"
 ARGO_BOOT_LOG="${STATE_DIR}/argo.log"
+
+SING_BOX_BIN="/usr/local/bin/sing-box"
+SING_BOX_DIR="/etc/sing-box"
+SING_BOX_CFG="${SING_BOX_DIR}/config.json"
+SING_BOX_SERVICE="sing-box.service"
 
 XRAY_CFG="/usr/local/etc/xray/config.json"
 
@@ -55,7 +60,7 @@ MIHOMO_ANYTLS_CERT="${MIHOMO_ANYTLS_DIR}/fullchain.cer"
 MIHOMO_ANYTLS_KEY="${MIHOMO_ANYTLS_DIR}/private.key"
 MIHOMO_ANYTLS_SERVICE="mihomo-anytls.service"
 MIHOMO_GITHUB_API="https://api.github.com/repos/MetaCubeX/mihomo/releases/latest"
-ANYTLS_CLIENT_YAML="/root/${APP_NAME}-anytls-mihomo-client.yaml"
+ANYTLS_CLIENT_YAML="/root/${APP_NAME}-anytls-clash-client.yaml"
 ANYTLS_SHARE_TXT="/root/${APP_NAME}-anytls-share.txt"
 ANYTLS_SUB_RAW_TXT="/root/${APP_NAME}-anytls-subscription-raw.txt"
 ANYTLS_SUB_B64_TXT="/root/${APP_NAME}-anytls-subscription-base64.txt"
@@ -65,7 +70,7 @@ MIHOMO_SS2022_DIR="/etc/mihomo-ss2022"
 MIHOMO_SS2022_CFG="${MIHOMO_SS2022_DIR}/config.yaml"
 MIHOMO_SS2022_SERVICE="mihomo-ss2022.service"
 SS2022_CIPHER="2022-blake3-aes-256-gcm"
-SS2022_CLIENT_YAML="/root/${APP_NAME}-ss2022-mihomo-client.yaml"
+SS2022_CLIENT_YAML="/root/${APP_NAME}-ss2022-clash-client.yaml"
 SS2022_SHARE_TXT="/root/${APP_NAME}-ss2022-share.txt"
 SS2022_SUB_RAW_TXT="/root/${APP_NAME}-ss2022-subscription-raw.txt"
 SS2022_SUB_B64_TXT="/root/${APP_NAME}-ss2022-subscription-base64.txt"
@@ -99,6 +104,8 @@ XANMOD_BBRV3_PACKAGE="linux-xanmod-x64v3"
 XANMOD_BBRV3_FALLBACK_PACKAGE="linux-xanmod-lts-x64v3"
 XRAY_SERVICE_TUNING_DIR="/etc/systemd/system/xray.service.d"
 XRAY_SERVICE_TUNING="${XRAY_SERVICE_TUNING_DIR}/10-${APP_NAME}-limits.conf"
+SING_BOX_SERVICE_TUNING_DIR="/etc/systemd/system/${SING_BOX_SERVICE}.d"
+SING_BOX_SERVICE_TUNING="${SING_BOX_SERVICE_TUNING_DIR}/10-${APP_NAME}-limits.conf"
 MIHOMO_ANYTLS_SERVICE_TUNING_DIR="/etc/systemd/system/${MIHOMO_ANYTLS_SERVICE}.d"
 MIHOMO_ANYTLS_SERVICE_TUNING="${MIHOMO_ANYTLS_SERVICE_TUNING_DIR}/10-${APP_NAME}-limits.conf"
 MIHOMO_SS2022_SERVICE_TUNING_DIR="/etc/systemd/system/${MIHOMO_SS2022_SERVICE}.d"
@@ -330,19 +337,19 @@ normalize_loaded_state() {
 }
 
 has_vless_install() {
-  [[ -n "${UUID:-}" && -n "${PUBLIC_KEY:-}" && -f "$XRAY_CFG" ]]
+  [[ -n "${UUID:-}" && -n "${PUBLIC_KEY:-}" && -f "$SING_BOX_CFG" ]]
 }
 
 has_hy2_install() {
-  [[ "${HY2_ENABLED:-0}" == "1" && -n "${HY2_PASSWORD:-}" && -f "$HYSTERIA_CFG" ]]
+  [[ "${HY2_ENABLED:-0}" == "1" && -n "${HY2_PASSWORD:-}" && -f "$SING_BOX_CFG" ]]
 }
 
 has_anytls_install() {
-  [[ "${ANYTLS_ENABLED:-0}" == "1" && -n "${ANYTLS_PASSWORD:-}" && -f "$MIHOMO_ANYTLS_CFG" ]]
+  [[ "${ANYTLS_ENABLED:-0}" == "1" && -n "${ANYTLS_PASSWORD:-}" && -f "$SING_BOX_CFG" ]]
 }
 
 has_ss2022_install() {
-  [[ "${SS2022_ENABLED:-0}" == "1" && -n "${SS2022_PASSWORD:-}" && -f "$MIHOMO_SS2022_CFG" ]]
+  [[ "${SS2022_ENABLED:-0}" == "1" && -n "${SS2022_PASSWORD:-}" && -f "$SING_BOX_CFG" ]]
 }
 
 has_subscription_service() {
@@ -351,6 +358,10 @@ has_subscription_service() {
 
 has_argo_install() {
   [[ "${ARGO_ENABLED:-0}" == "1" && -n "${ARGO_UUID:-}" && -n "${ARGO_WS_PATH:-}" && -n "${ARGO_LOCAL_PORT:-}" ]]
+}
+
+has_sing_box_protocol_install() {
+  has_vless_install || has_hy2_install || has_anytls_install || has_ss2022_install || has_argo_install
 }
 
 save_state() {
@@ -417,6 +428,7 @@ stop_common_services() {
 }
 
 stop_all_related() {
+  systemctl stop "$SING_BOX_SERVICE" 2>/dev/null || true
   systemctl stop xray 2>/dev/null || true
   systemctl stop "$HY2_SERVICE" 2>/dev/null || true
   systemctl stop "$MIHOMO_ANYTLS_SERVICE" 2>/dev/null || true
@@ -654,6 +666,12 @@ backup_existing_files() {
     copied=1
   fi
 
+  if [[ -f "$SING_BOX_CFG" ]]; then
+    mkdir -p "$LAST_BACKUP_DIR$(dirname "$SING_BOX_CFG")"
+    cp -a "$SING_BOX_CFG" "$LAST_BACKUP_DIR$SING_BOX_CFG"
+    copied=1
+  fi
+
   if [[ -f "$XRAY_CFG" ]]; then
     mkdir -p "$LAST_BACKUP_DIR$(dirname "$XRAY_CFG")"
     cp -a "$XRAY_CFG" "$LAST_BACKUP_DIR$XRAY_CFG"
@@ -693,6 +711,18 @@ backup_existing_files() {
   if [[ -d "$MIHOMO_SS2022_DIR" ]]; then
     mkdir -p "$LAST_BACKUP_DIR$(dirname "$MIHOMO_SS2022_DIR")"
     cp -a "$MIHOMO_SS2022_DIR" "$LAST_BACKUP_DIR$MIHOMO_SS2022_DIR"
+    copied=1
+  fi
+
+  if [[ -f "/etc/systemd/system/${SING_BOX_SERVICE}" ]]; then
+    mkdir -p "$LAST_BACKUP_DIR/etc/systemd/system"
+    cp -a "/etc/systemd/system/${SING_BOX_SERVICE}" "$LAST_BACKUP_DIR/etc/systemd/system/"
+    copied=1
+  fi
+
+  if [[ -f "$SING_BOX_SERVICE_TUNING" ]]; then
+    mkdir -p "$LAST_BACKUP_DIR$(dirname "$SING_BOX_SERVICE_TUNING")"
+    cp -a "$SING_BOX_SERVICE_TUNING" "$LAST_BACKUP_DIR$SING_BOX_SERVICE_TUNING"
     copied=1
   fi
 
@@ -756,7 +786,7 @@ backup_existing_files() {
 }
 
 restore_backup_dir() {
-  local backup_dir="$1"
+  local backup_dir="$1" restored_sing_box=0
 
   if [[ -z "$backup_dir" || ! -d "$backup_dir" ]]; then
     red "备份目录不存在: ${backup_dir:-<empty>}"
@@ -771,13 +801,22 @@ restore_backup_dir() {
     "$SS2022_CLIENT_YAML" "$SS2022_SHARE_TXT" "$SS2022_SUB_RAW_TXT" "$SS2022_SUB_B64_TXT" "$SS2022_QR_PNG" \
     "$SUB_SERVER_SCRIPT" "$ARGO_SHARE_TXT" "$ARGO_SUB_RAW_TXT" "$ARGO_SUB_B64_TXT" "$ARGO_QR_PNG" \
     "$COMBO_SUB_RAW_TXT" "$COMBO_SUB_B64_TXT"
-  rm -f "/etc/systemd/system/${SUB_SERVICE}" "/etc/systemd/system/${ARGO_SERVICE}" "/etc/systemd/system/${ARGO_REFRESH_SERVICE}" "/etc/systemd/system/${ARGO_REFRESH_TIMER}" "/etc/systemd/system/${ARGO_REFRESH_PATH}" "/etc/systemd/system/${MIHOMO_SS2022_SERVICE}"
+  rm -f "$SING_BOX_CFG"
+  rm -f "/etc/systemd/system/${SUB_SERVICE}" "/etc/systemd/system/${ARGO_SERVICE}" "/etc/systemd/system/${ARGO_REFRESH_SERVICE}" "/etc/systemd/system/${ARGO_REFRESH_TIMER}" "/etc/systemd/system/${ARGO_REFRESH_PATH}" \
+    "/etc/systemd/system/${SING_BOX_SERVICE}" "/etc/systemd/system/${MIHOMO_ANYTLS_SERVICE}" "/etc/systemd/system/${MIHOMO_SS2022_SERVICE}"
   rm -rf "$WEB_ROOT" "$SSL_DIR" "$MIHOMO_ANYTLS_DIR" "$MIHOMO_SS2022_DIR" "$SUBSCRIPTION_DIR"
 
   if [[ -d "$backup_dir/etc/nginx" ]]; then
     rm -rf /etc/nginx
     mkdir -p /etc
     cp -a "$backup_dir/etc/nginx" /etc/
+  fi
+
+  if [[ -f "$backup_dir$SING_BOX_CFG" ]]; then
+    mkdir -p "$(dirname "$SING_BOX_CFG")"
+    cp -a "$backup_dir$SING_BOX_CFG" "$SING_BOX_CFG"
+  else
+    rm -f "$SING_BOX_CFG"
   fi
 
   if [[ -f "$backup_dir$XRAY_CFG" ]]; then
@@ -825,6 +864,20 @@ restore_backup_dir() {
   if [[ -d "$backup_dir$MIHOMO_SS2022_DIR" ]]; then
     mkdir -p "$(dirname "$MIHOMO_SS2022_DIR")"
     cp -a "$backup_dir$MIHOMO_SS2022_DIR" "$MIHOMO_SS2022_DIR"
+  fi
+
+  if [[ -f "$backup_dir/etc/systemd/system/${SING_BOX_SERVICE}" ]]; then
+    mkdir -p /etc/systemd/system
+    cp -a "$backup_dir/etc/systemd/system/${SING_BOX_SERVICE}" "/etc/systemd/system/${SING_BOX_SERVICE}"
+  else
+    rm -f "/etc/systemd/system/${SING_BOX_SERVICE}"
+  fi
+
+  if [[ -f "$backup_dir$SING_BOX_SERVICE_TUNING" ]]; then
+    mkdir -p "$(dirname "$SING_BOX_SERVICE_TUNING")"
+    cp -a "$backup_dir$SING_BOX_SERVICE_TUNING" "$SING_BOX_SERVICE_TUNING"
+  else
+    rm -f "$SING_BOX_SERVICE_TUNING"
   fi
 
   if [[ -f "$backup_dir/etc/systemd/system/${MIHOMO_ANYTLS_SERVICE}" ]]; then
@@ -881,27 +934,40 @@ restore_backup_dir() {
     systemctl restart nginx
   fi
 
-  if [[ -f "$XRAY_CFG" && -x "$(command -v xray 2>/dev/null)" ]]; then
+  if [[ -f "$SING_BOX_CFG" ]]; then
+    install_sing_box
+    "$SING_BOX_BIN" check -c "$SING_BOX_CFG"
+    systemctl enable "$SING_BOX_SERVICE" >/dev/null 2>&1 || true
+    systemctl restart "$SING_BOX_SERVICE"
+    restored_sing_box=1
+    disable_legacy_protocol_services
+  else
+    systemctl disable --now "$SING_BOX_SERVICE" >/dev/null 2>&1 || true
+  fi
+
+  if [[ "$restored_sing_box" != "1" && -f "$XRAY_CFG" && -x "$(command -v xray 2>/dev/null)" ]]; then
     xray run -test -c "$XRAY_CFG"
     systemctl enable xray >/dev/null 2>&1 || true
     systemctl restart xray
+  else
+    systemctl disable --now xray >/dev/null 2>&1 || true
   fi
 
-  if [[ -f "$HYSTERIA_CFG" && -x "$(command -v hysteria 2>/dev/null)" ]]; then
+  if [[ "$restored_sing_box" != "1" && -f "$HYSTERIA_CFG" && -x "$(command -v hysteria 2>/dev/null)" ]]; then
     systemctl enable "$HY2_SERVICE" >/dev/null 2>&1 || true
     systemctl restart "$HY2_SERVICE"
   else
     systemctl disable --now "$HY2_SERVICE" >/dev/null 2>&1 || true
   fi
 
-  if [[ -f "$MIHOMO_ANYTLS_CFG" && -x "$MIHOMO_BIN" ]]; then
+  if [[ "$restored_sing_box" != "1" && -f "$MIHOMO_ANYTLS_CFG" && -x "$MIHOMO_BIN" ]]; then
     systemctl enable "$MIHOMO_ANYTLS_SERVICE" >/dev/null 2>&1 || true
     systemctl restart "$MIHOMO_ANYTLS_SERVICE"
   else
     systemctl disable --now "$MIHOMO_ANYTLS_SERVICE" >/dev/null 2>&1 || true
   fi
 
-  if [[ -f "$MIHOMO_SS2022_CFG" && -x "$MIHOMO_BIN" ]]; then
+  if [[ "$restored_sing_box" != "1" && -f "$MIHOMO_SS2022_CFG" && -x "$MIHOMO_BIN" ]]; then
     systemctl enable "$MIHOMO_SS2022_SERVICE" >/dev/null 2>&1 || true
     systemctl restart "$MIHOMO_SS2022_SERVICE"
   else
@@ -915,7 +981,7 @@ restore_backup_dir() {
     systemctl disable --now "$SUB_SERVICE" >/dev/null 2>&1 || true
   fi
 
-  if [[ -f "/etc/systemd/system/${ARGO_SERVICE}" && -x "$CLOUDFLARED_BIN" && -f "$XRAY_CFG" ]]; then
+  if [[ -f "/etc/systemd/system/${ARGO_SERVICE}" && -x "$CLOUDFLARED_BIN" && ( -f "$SING_BOX_CFG" || -f "$XRAY_CFG" ) ]]; then
     systemctl enable "$ARGO_SERVICE" >/dev/null 2>&1 || true
     if [[ -f "/etc/systemd/system/${ARGO_REFRESH_SERVICE}" && -f "/etc/systemd/system/${ARGO_REFRESH_TIMER}" && -f "/etc/systemd/system/${ARGO_REFRESH_PATH}" ]]; then
       enable_argo_refresh_automation
@@ -1361,22 +1427,56 @@ TasksMax=infinity
 EOF
 }
 
+write_sing_box_service_tuning() {
+  write_service_limit_dropin "$SING_BOX_SERVICE_TUNING_DIR" "$SING_BOX_SERVICE_TUNING"
+}
+
 write_xray_service_tuning() {
-  write_service_limit_dropin "$XRAY_SERVICE_TUNING_DIR" "$XRAY_SERVICE_TUNING"
+  write_sing_box_service_tuning
 }
 
 write_anytls_service_tuning() {
-  write_service_limit_dropin "$MIHOMO_ANYTLS_SERVICE_TUNING_DIR" "$MIHOMO_ANYTLS_SERVICE_TUNING"
+  write_service_limit_dropin "$SING_BOX_SERVICE_TUNING_DIR" "$SING_BOX_SERVICE_TUNING"
 }
 
 write_ss2022_service_tuning() {
-  write_service_limit_dropin "$MIHOMO_SS2022_SERVICE_TUNING_DIR" "$MIHOMO_SS2022_SERVICE_TUNING"
+  write_service_limit_dropin "$SING_BOX_SERVICE_TUNING_DIR" "$SING_BOX_SERVICE_TUNING"
+}
+
+sing_box_cmd() {
+  if command -v sing-box >/dev/null 2>&1; then
+    command -v sing-box
+    return 0
+  fi
+
+  if [[ -x "$SING_BOX_BIN" ]]; then
+    printf '%s\n' "$SING_BOX_BIN"
+    return 0
+  fi
+
+  return 1
+}
+
+install_sing_box() {
+  local bin
+
+  if ! bin="$(sing_box_cmd 2>/dev/null)"; then
+    yellow "正在安装 sing-box..."
+    bash <(curl_fsSL https://sing-box.app/install.sh)
+    bin="$(sing_box_cmd 2>/dev/null || true)"
+  fi
+
+  if [[ -z "$bin" || ! -x "$bin" ]]; then
+    red "sing-box 安装失败：未找到可执行文件"
+    return 1
+  fi
+
+  SING_BOX_BIN="$bin"
+  "$SING_BOX_BIN" version | head -n 1 || true
 }
 
 install_xray() {
-  if ! command -v xray >/dev/null 2>&1; then
-    bash <(curl_fsSL https://raw.githubusercontent.com/XTLS/Xray-install/main/install-release.sh) install
-  fi
+  install_sing_box
 }
 
 install_acme() {
@@ -1621,11 +1721,8 @@ server {
 }
 
 server {
-    listen 127.0.0.1:${TARGET_PORT} ssl http2 proxy_protocol;
+    listen 127.0.0.1:${TARGET_PORT} ssl http2;
     server_name ${DOMAIN};
-
-    set_real_ip_from 127.0.0.1;
-    real_ip_header proxy_protocol;
 
     ssl_certificate     ${SSL_DIR}/fullchain.cer;
     ssl_certificate_key ${SSL_DIR}/private.key;
@@ -1646,11 +1743,52 @@ EOF
 }
 
 write_nginx_realip_conf() {
-  mkdir -p /etc/nginx/conf.d
-  cat > "$NGINX_REALIP_CFG" <<EOF
-set_real_ip_from 127.0.0.1;
-real_ip_header proxy_protocol;
-EOF
+  rm -f "$NGINX_REALIP_CFG"
+}
+
+strip_nginx_proxy_protocol_for_target_port() {
+  local file
+
+  while IFS= read -r file; do
+    [[ -f "$file" ]] || continue
+    TARGET_PORT_ENV="$TARGET_PORT" python3 - "$file" <<'PY'
+import os
+import pathlib
+import re
+import sys
+
+path = pathlib.Path(sys.argv[1])
+target_port = os.environ["TARGET_PORT_ENV"]
+text = path.read_text(encoding="utf-8")
+out = []
+changed = False
+
+for line in text.splitlines(True):
+    if re.match(r'^\s*#', line):
+        out.append(line)
+        continue
+
+    m = re.match(r'^(\s*)listen\s+([^;]*?)\s*;\s*$', line)
+    if not m:
+        out.append(line)
+        continue
+
+    indent, inner = m.groups()
+    if f"127.0.0.1:{target_port}" not in inner and f"localhost:{target_port}" not in inner:
+        out.append(line)
+        continue
+
+    parts = [part for part in inner.split() if part != "proxy_protocol"]
+    new_line = f"{indent}listen {' '.join(parts)};"
+    if line.endswith("\n"):
+        new_line += "\n"
+    out.append(new_line)
+    changed = changed or (new_line != line)
+
+if changed:
+    path.write_text("".join(out), encoding="utf-8")
+PY
+  done < <(list_active_nginx_files)
 }
 
 migrate_existing_nginx_to_target_port() {
@@ -1662,6 +1800,7 @@ migrate_existing_nginx_to_target_port() {
     yellow "检测到 Nginx 已监听在 127.0.0.1:${TARGET_PORT}，跳过重复迁移"
     cleanup_generated_nginx_files
     write_nginx_realip_conf
+    strip_nginx_proxy_protocol_for_target_port
     nginx -t
     systemctl enable nginx >/dev/null 2>&1 || true
     systemctl restart nginx
@@ -1720,16 +1859,13 @@ for line in text.splitlines(True):
         if not replaced and (part == '443' or part == '*:443' or part.endswith(':443') or part == '[::]:443'):
             replaced = True
             continue
-        if part == 'default_server':
+        if part in ('default_server', 'proxy_protocol'):
             continue
         new_parts.append(part)
 
     if not replaced:
         out.append(line)
         continue
-
-    if 'proxy_protocol' not in new_parts:
-        new_parts.append('proxy_protocol')
 
     new_line = f"{indent}listen 127.0.0.1:{target_port}"
     if new_parts:
@@ -1759,6 +1895,7 @@ PY
 
   cleanup_generated_nginx_files
   write_nginx_realip_conf
+  strip_nginx_proxy_protocol_for_target_port
 
   nginx -t
   systemctl enable nginx >/dev/null 2>&1 || true
@@ -1767,158 +1904,252 @@ PY
 
 generate_keys_and_ids() {
   UUID="$(cat /proc/sys/kernel/random/uuid)"
-  XHTTP_PATH="/$(openssl rand -hex 8)"
+  XHTTP_PATH=""
   SHORT_ID="$(openssl rand -hex 8)"
 
-  local keys
-  keys="$(xray x25519)"
-  PRIVATE_KEY="$(sed -nE 's/^(PrivateKey|Private key):[[:space:]]*//p' <<<"$keys" | head -n 1)"
-  PUBLIC_KEY="$(sed -nE 's/^(Password \(PublicKey\)|PublicKey|Public key):[[:space:]]*//p' <<<"$keys" | head -n 1)"
+  local bin keys
+  bin="$(sing_box_cmd 2>/dev/null || true)"
+  if [[ -z "$bin" ]]; then
+    install_sing_box
+    bin="$(sing_box_cmd 2>/dev/null || true)"
+  fi
+
+  keys="$("$bin" generate reality-keypair)"
+  PRIVATE_KEY="$(awk -F: 'tolower($1) ~ /private/ {v=$2; sub(/^[ \t]+/, "", v); sub(/[ \t]+$/, "", v); print v; exit}' <<<"$keys")"
+  PUBLIC_KEY="$(awk -F: 'tolower($1) ~ /public/ {v=$2; sub(/^[ \t]+/, "", v); sub(/[ \t]+$/, "", v); print v; exit}' <<<"$keys")"
 
   if [[ -z "$PRIVATE_KEY" || -z "$PUBLIC_KEY" ]]; then
-    red "xray x25519 生成失败"
+    red "sing-box reality-keypair 生成失败"
     echo "$keys"
     exit 1
   fi
 }
 
-write_xray_config() {
-  local inbounds="" vless_inbounds="" argo_inbound=""
-  mkdir -p /usr/local/etc/xray
+disable_legacy_protocol_services() {
+  systemctl disable --now xray "$HY2_SERVICE" "$MIHOMO_ANYTLS_SERVICE" "$MIHOMO_SS2022_SERVICE" >/dev/null 2>&1 || true
+}
 
-  if [[ -n "${UUID:-}" && -n "${PUBLIC_KEY:-}" && -n "${PRIVATE_KEY:-}" && -n "${XHTTP_PATH:-}" ]]; then
-    vless_inbounds="$(cat <<EOF
+sing_box_has_enabled_inbound() {
+  [[ -n "${UUID:-}" && -n "${PRIVATE_KEY:-}" && -n "${PUBLIC_KEY:-}" && -n "${SHORT_ID:-}" ]] && return 0
+  [[ "${HY2_ENABLED:-0}" == "1" && -n "${HY2_PORT:-}" && -n "${HY2_PASSWORD:-}" ]] && return 0
+  [[ "${ANYTLS_ENABLED:-0}" == "1" && -n "${ANYTLS_PORT:-}" && -n "${ANYTLS_PASSWORD:-}" ]] && return 0
+  [[ "${SS2022_ENABLED:-0}" == "1" && -n "${SS2022_PORT:-}" && -n "${SS2022_PASSWORD:-}" ]] && return 0
+  [[ "${ARGO_ENABLED:-0}" == "1" && -n "${ARGO_LOCAL_PORT:-}" && -n "${ARGO_UUID:-}" && -n "${ARGO_WS_PATH:-}" ]] && return 0
+  return 1
+}
+
+write_sing_box_service() {
+  cat > "/etc/systemd/system/${SING_BOX_SERVICE}" <<EOF
+[Unit]
+Description=${APP_NAME} sing-box service
+Documentation=https://sing-box.sagernet.org
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+ExecStart=${SING_BOX_BIN} run -c ${SING_BOX_CFG}
+Restart=on-failure
+RestartSec=5s
+LimitNOFILE=1048576
+
+[Install]
+WantedBy=multi-user.target
+EOF
+}
+
+write_sing_box_config() {
+  local tmp_cfg
+
+  install_sing_box
+  disable_legacy_protocol_services
+
+  if ! sing_box_has_enabled_inbound; then
+    systemctl disable --now "$SING_BOX_SERVICE" >/dev/null 2>&1 || true
+    rm -f "$SING_BOX_CFG"
+    return 0
+  fi
+
+  mkdir -p "$SING_BOX_DIR"
+  tmp_cfg="$(mktemp)"
+
+  jq -n \
+    --arg domain "${DOMAIN:-}" \
+    --arg uuid "${UUID:-}" \
+    --arg private_key "${PRIVATE_KEY:-}" \
+    --arg public_key "${PUBLIC_KEY:-}" \
+    --arg short_id "${SHORT_ID:-}" \
+    --arg target_port "${TARGET_PORT:-$DEFAULT_TARGET_PORT}" \
+    --arg cert_path "${SSL_DIR}/fullchain.cer" \
+    --arg key_path "${SSL_DIR}/private.key" \
+    --arg hy2_enabled "${HY2_ENABLED:-0}" \
+    --arg hy2_port "${HY2_PORT:-}" \
+    --arg hy2_password "${HY2_PASSWORD:-}" \
+    --arg hy2_tls_sni "${HY2_TLS_SNI:-${DOMAIN:-}}" \
+    --arg hy2_obfs_enabled "${HY2_OBFS_ENABLED:-0}" \
+    --arg hy2_obfs_password "${HY2_OBFS_PASSWORD:-}" \
+    --arg anytls_enabled "${ANYTLS_ENABLED:-0}" \
+    --arg anytls_port "${ANYTLS_PORT:-}" \
+    --arg anytls_password "${ANYTLS_PASSWORD:-}" \
+    --arg anytls_tls_sni "${ANYTLS_TLS_SNI:-${DOMAIN:-}}" \
+    --arg ss2022_enabled "${SS2022_ENABLED:-0}" \
+    --arg ss2022_port "${SS2022_PORT:-}" \
+    --arg ss2022_cipher "${SS2022_CIPHER:-}" \
+    --arg ss2022_password "${SS2022_PASSWORD:-}" \
+    --arg argo_enabled "${ARGO_ENABLED:-0}" \
+    --arg argo_local_port "${ARGO_LOCAL_PORT:-}" \
+    --arg argo_uuid "${ARGO_UUID:-}" \
+    --arg argo_ws_path "${ARGO_WS_PATH:-}" '
+[
+  (if $uuid != "" and $private_key != "" and $public_key != "" and $short_id != "" then
     {
-      "listen": "@xhttp",
-      "protocol": "vless",
-      "settings": {
-        "decryption": "none",
-        "clients": [
-          {
-            "id": "$UUID",
-            "email": "node@$DOMAIN"
-          }
-        ]
-      },
-      "streamSettings": {
-        "network": "xhttp",
-        "xhttpSettings": {
-          "path": "$XHTTP_PATH"
-        }
-      },
-      "sniffing": {
-        "enabled": true,
-        "destOverride": [
-          "http",
-          "tls",
-          "quic"
-        ]
-      }
-    },
-    {
+      "type": "vless",
+      "tag": "vless-tcp-reality-in",
       "listen": "0.0.0.0",
-      "port": 443,
-      "protocol": "vless",
-      "settings": {
-        "decryption": "none",
-        "fallbacks": [
-          {
-            "dest": "@xhttp"
-          }
-        ]
-      },
-      "streamSettings": {
-        "network": "raw",
-        "security": "reality",
-        "realitySettings": {
-          "show": false,
-          "target": "127.0.0.1:$TARGET_PORT",
-          "xver": 1,
-          "serverNames": [
-            "$DOMAIN"
-          ],
-          "privateKey": "$PRIVATE_KEY",
-          "shortIds": [
-            "$SHORT_ID"
+      "listen_port": 443,
+      "users": [
+        {
+          "name": "vless",
+          "uuid": $uuid
+        }
+      ],
+      "tls": {
+        "enabled": true,
+        "server_name": $domain,
+        "reality": {
+          "enabled": true,
+          "handshake": {
+            "server": "127.0.0.1",
+            "server_port": ($target_port | tonumber)
+          },
+          "private_key": $private_key,
+          "short_id": [
+            $short_id
           ]
         }
       }
     }
-EOF
-)"
-    inbounds="$vless_inbounds"
-  fi
-
-  if has_argo_install; then
-    argo_inbound="$(cat <<EOF
-    {
-      "listen": "127.0.0.1",
-      "port": ${ARGO_LOCAL_PORT},
-      "protocol": "vless",
-      "settings": {
-        "decryption": "none",
-        "clients": [
-          {
-            "id": "$ARGO_UUID",
-            "email": "argo@$DOMAIN"
-          }
-        ]
-      },
-      "streamSettings": {
-        "network": "ws",
-        "security": "none",
-        "wsSettings": {
-          "path": "$ARGO_WS_PATH"
+  else empty end),
+  (if $hy2_enabled == "1" and $hy2_port != "" and $hy2_password != "" then
+    ({
+      "type": "hysteria2",
+      "tag": "hy2-in",
+      "listen": "0.0.0.0",
+      "listen_port": ($hy2_port | tonumber),
+      "users": [
+        {
+          "name": "hy2",
+          "password": $hy2_password
         }
-      },
-      "sniffing": {
+      ],
+      "ignore_client_bandwidth": false,
+      "tls": {
         "enabled": true,
-        "destOverride": [
-          "http",
-          "tls"
-        ]
+        "server_name": $hy2_tls_sni,
+        "alpn": [
+          "h3"
+        ],
+        "certificate_path": $cert_path,
+        "key_path": $key_path
+      }
+    } + (if $hy2_obfs_enabled == "1" and $hy2_obfs_password != "" then
+      {
+        "obfs": {
+          "type": "salamander",
+          "password": $hy2_obfs_password
+        }
+      }
+    else {} end))
+  else empty end),
+  (if $anytls_enabled == "1" and $anytls_port != "" and $anytls_password != "" then
+    {
+      "type": "anytls",
+      "tag": "anytls-in",
+      "listen": "0.0.0.0",
+      "listen_port": ($anytls_port | tonumber),
+      "users": [
+        {
+          "name": "anytls",
+          "password": $anytls_password
+        }
+      ],
+      "padding_scheme": [],
+      "tls": {
+        "enabled": true,
+        "server_name": $anytls_tls_sni,
+        "certificate_path": $cert_path,
+        "key_path": $key_path
       }
     }
-EOF
-)"
-    if [[ -n "$inbounds" ]]; then
-      inbounds="${inbounds},${argo_inbound}"
-    else
-      inbounds="$argo_inbound"
-    fi
-  fi
-
-  if [[ -z "$inbounds" ]]; then
-    red "没有可写入 Xray 的入站配置"
-    return 1
-  fi
-
-  cat > "$XRAY_CFG" <<EOF
-{
-  "log": {
-    "loglevel": "warning"
-  },
-  "inbounds": [
-$inbounds
-  ],
-  "outbounds": [
+  else empty end),
+  (if $ss2022_enabled == "1" and $ss2022_port != "" and $ss2022_cipher != "" and $ss2022_password != "" then
     {
-      "protocol": "freedom",
-      "tag": "direct"
-    },
-    {
-      "protocol": "blackhole",
-      "tag": "block"
+      "type": "shadowsocks",
+      "tag": "ss2022-in",
+      "listen": "0.0.0.0",
+      "listen_port": ($ss2022_port | tonumber),
+      "method": $ss2022_cipher,
+      "password": $ss2022_password
     }
-  ]
-}
-EOF
+  else empty end),
+  (if $argo_enabled == "1" and $argo_local_port != "" and $argo_uuid != "" and $argo_ws_path != "" then
+    {
+      "type": "vless",
+      "tag": "argo-vless-ws-in",
+      "listen": "127.0.0.1",
+      "listen_port": ($argo_local_port | tonumber),
+      "users": [
+        {
+          "name": "argo",
+          "uuid": $argo_uuid
+        }
+      ],
+      "transport": {
+        "type": "ws",
+        "path": $argo_ws_path
+      }
+    }
+  else empty end)
+] as $inbounds
+| if ($inbounds | length) == 0 then
+    error("no sing-box inbounds enabled")
+  else
+    {
+      "log": {
+        "level": "info",
+        "timestamp": true
+      },
+      "inbounds": $inbounds,
+      "outbounds": [
+        {
+          "type": "direct",
+          "tag": "direct"
+        },
+        {
+          "type": "block",
+          "tag": "block"
+        }
+      ],
+      "route": {
+        "final": "direct"
+      }
+    }
+  end
+' > "$tmp_cfg"
 
-  xray run -test -c "$XRAY_CFG"
-  write_xray_service_tuning
+  "$SING_BOX_BIN" check -c "$tmp_cfg"
+  install -m 0600 "$tmp_cfg" "$SING_BOX_CFG"
+  rm -f "$tmp_cfg"
+
+  write_sing_box_service
+  write_sing_box_service_tuning
   systemctl daemon-reload
-  systemctl enable xray >/dev/null 2>&1 || true
-  systemctl restart xray
+  systemctl enable "$SING_BOX_SERVICE" >/dev/null 2>&1 || true
+  systemctl restart "$SING_BOX_SERVICE"
+}
+
+write_xray_config() {
+  write_sing_box_config
 }
 
 urlenc() {
@@ -1982,8 +2213,7 @@ resolve_hy2_server_addr() {
 }
 
 build_client_files() {
-  local e_path e_sni e_pbk e_sid e_label uri
-  e_path="$(urlenc "$XHTTP_PATH")"
+  local e_sni e_pbk e_sid e_label uri
   e_sni="$(urlenc "$DOMAIN")"
   e_pbk="$(urlenc "$PUBLIC_KEY")"
   e_sid="$(urlenc "$SHORT_ID")"
@@ -2009,11 +2239,8 @@ build_client_files() {
         ]
       },
       "streamSettings": {
-        "network": "xhttp",
+        "network": "tcp",
         "security": "reality",
-        "xhttpSettings": {
-          "path": "$XHTTP_PATH"
-        },
         "realitySettings": {
           "fingerprint": "chrome",
           "serverName": "$DOMAIN",
@@ -2027,14 +2254,14 @@ build_client_files() {
 }
 EOF
 
-  uri="vless://${UUID}@${DOMAIN}:443?encryption=none&security=reality&sni=${e_sni}&fp=chrome&pbk=${e_pbk}&sid=${e_sid}&type=xhttp&path=${e_path}#${e_label}"
+  uri="vless://${UUID}@${DOMAIN}:443?encryption=none&security=reality&sni=${e_sni}&fp=chrome&pbk=${e_pbk}&sid=${e_sid}&type=tcp#${e_label}"
 
   cat > "$SHARE_TXT" <<EOF
 domain: $DOMAIN
 uuid: $UUID
 publicKey: $PUBLIC_KEY
 shortId: $SHORT_ID
-path: $XHTTP_PATH
+transport: tcp
 mode: $INSTALL_MODE
 targetPort: $TARGET_PORT
 
@@ -2149,11 +2376,7 @@ show_node_info() {
 }
 
 install_hysteria2_binary() {
-  if command -v hysteria >/dev/null 2>&1 && systemctl list-unit-files 2>/dev/null | grep -q "^${HY2_SERVICE}"; then
-    return 0
-  fi
-
-  HYSTERIA_USER=root bash <(curl_fsSL https://get.hy2.sh/)
+  install_sing_box
 }
 
 prompt_hy2_obfs() {
@@ -2277,78 +2500,11 @@ detect_mihomo_asset() {
 }
 
 install_mihomo_binary() {
-  local tag asset tmp_dir gz url release_json
-  release_json="$(github_api_json "$MIHOMO_GITHUB_API" "mihomo release API")" || return 1
-  tag="$(printf '%s' "$release_json" | jq -r '.tag_name // empty')"
-  if [[ -z "$tag" || "$tag" == "null" ]]; then
-    red "无法获取 mihomo 最新版本"
-    return 1
-  fi
-
-  asset="$(detect_mihomo_asset "$tag" "$release_json")"
-  tmp_dir="$(mktemp -d)"
-  gz="${tmp_dir}/${asset}"
-  url="https://github.com/MetaCubeX/mihomo/releases/download/${tag}/${asset}"
-
-  yellow "正在下载 mihomo ${tag}: ${asset}"
-  curl_fsSL "$url" -o "$gz"
-  gzip -dc "$gz" > "${tmp_dir}/mihomo"
-  install -m 0755 "${tmp_dir}/mihomo" "$MIHOMO_BIN"
-  rm -rf "$tmp_dir"
-
-  "$MIHOMO_BIN" -v | head -n 1 || true
+  install_sing_box
 }
 
 write_anytls_config() {
-  mkdir -p "$MIHOMO_ANYTLS_DIR"
-  install -m 0644 "$SSL_DIR/fullchain.cer" "$MIHOMO_ANYTLS_CERT"
-  install -m 0600 "$SSL_DIR/private.key" "$MIHOMO_ANYTLS_KEY"
-
-  cat > "$MIHOMO_ANYTLS_CFG" <<EOF
-mode: rule
-log-level: info
-ipv6: true
-
-listeners:
-  - name: anytls-in
-    type: anytls
-    listen: 0.0.0.0
-    port: ${ANYTLS_PORT}
-    users:
-      user: "${ANYTLS_PASSWORD}"
-    certificate: ${MIHOMO_ANYTLS_CERT}
-    private-key: ${MIHOMO_ANYTLS_KEY}
-    padding-scheme: ""
-
-rules:
-  - MATCH,DIRECT
-EOF
-
-  chmod 600 "$MIHOMO_ANYTLS_CFG"
-
-  cat > "/etc/systemd/system/${MIHOMO_ANYTLS_SERVICE}" <<EOF
-[Unit]
-Description=mihomo AnyTLS service
-Documentation=https://github.com/MetaCubeX/mihomo
-After=network-online.target
-Wants=network-online.target
-
-[Service]
-Type=simple
-ExecStart=${MIHOMO_BIN} -d ${MIHOMO_ANYTLS_DIR}
-Restart=on-failure
-RestartSec=5s
-LimitNOFILE=1048576
-
-[Install]
-WantedBy=multi-user.target
-EOF
-
-  write_anytls_service_tuning
-  systemctl daemon-reload
-  "$MIHOMO_BIN" -t -d "$MIHOMO_ANYTLS_DIR"
-  systemctl enable "$MIHOMO_ANYTLS_SERVICE" >/dev/null 2>&1 || true
-  systemctl restart "$MIHOMO_ANYTLS_SERVICE"
+  write_sing_box_config
 }
 
 build_anytls_share_files() {
@@ -2436,12 +2592,12 @@ install_anytls_core() {
     return 1
   fi
 
-  install_mihomo_binary
+  install_sing_box
   resolve_anytls_server_addr
   pick_anytls_port
   generate_anytls_password
-  write_anytls_config
   ANYTLS_ENABLED="1"
+  write_anytls_config
   build_anytls_share_files
   return 0
 }
@@ -2454,7 +2610,7 @@ install_anytls() {
     return
   fi
 
-  yellow "将为当前域名 ${DOMAIN} 安装/重装 AnyTLS（mihomo 内核，随机高位 TCP 端口）"
+  yellow "将为当前域名 ${DOMAIN} 安装/重装 AnyTLS（sing-box 服务端核心，随机高位 TCP 端口）"
   backup_existing_files
   arm_auto_rollback
   install_packages
@@ -2488,51 +2644,7 @@ show_anytls_node_info() {
 }
 
 write_ss2022_config() {
-  mkdir -p "$MIHOMO_SS2022_DIR"
-
-  cat > "$MIHOMO_SS2022_CFG" <<EOF
-mode: rule
-log-level: info
-ipv6: true
-
-listeners:
-  - name: ss2022-in
-    type: shadowsocks
-    listen: 0.0.0.0
-    port: ${SS2022_PORT}
-    cipher: ${SS2022_CIPHER}
-    password: "${SS2022_PASSWORD}"
-    udp: true
-
-rules:
-  - MATCH,DIRECT
-EOF
-
-  chmod 600 "$MIHOMO_SS2022_CFG"
-
-  cat > "/etc/systemd/system/${MIHOMO_SS2022_SERVICE}" <<EOF
-[Unit]
-Description=mihomo Shadowsocks-2022 service
-Documentation=https://github.com/MetaCubeX/mihomo
-After=network-online.target
-Wants=network-online.target
-
-[Service]
-Type=simple
-ExecStart=${MIHOMO_BIN} -d ${MIHOMO_SS2022_DIR}
-Restart=on-failure
-RestartSec=5s
-LimitNOFILE=1048576
-
-[Install]
-WantedBy=multi-user.target
-EOF
-
-  write_ss2022_service_tuning
-  systemctl daemon-reload
-  "$MIHOMO_BIN" -t -d "$MIHOMO_SS2022_DIR"
-  systemctl enable "$MIHOMO_SS2022_SERVICE" >/dev/null 2>&1 || true
-  systemctl restart "$MIHOMO_SS2022_SERVICE"
+  write_sing_box_config
 }
 
 build_ss2022_share_files() {
@@ -2606,12 +2718,12 @@ EOF
 }
 
 install_ss2022_core() {
-  install_mihomo_binary
+  install_sing_box
   resolve_ss2022_server_addr
   pick_ss2022_port
   generate_ss2022_password
-  write_ss2022_config
   SS2022_ENABLED="1"
+  write_ss2022_config
   build_ss2022_share_files
   return 0
 }
@@ -2624,7 +2736,7 @@ install_ss2022() {
     return
   fi
 
-  yellow "将为当前域名 ${DOMAIN} 安装/重装 Shadowsocks-2022（mihomo 内核，随机高位 TCP/UDP 端口）"
+  yellow "将为当前域名 ${DOMAIN} 安装/重装 Shadowsocks-2022（sing-box 服务端核心，随机高位 TCP/UDP 端口）"
   backup_existing_files
   arm_auto_rollback
   install_packages
@@ -2658,45 +2770,7 @@ show_ss2022_node_info() {
 }
 
 write_hysteria2_config() {
-  mkdir -p /etc/hysteria
-
-  cat > "$HYSTERIA_CFG" <<EOF
-listen: :${HY2_PORT}
-
-tls:
-  cert: ${SSL_DIR}/fullchain.cer
-  key: ${SSL_DIR}/private.key
-  sniGuard: strict
-
-auth:
-  type: password
-  password: ${HY2_PASSWORD}
-
-quic:
-  initStreamReceiveWindow: 16777216
-  maxStreamReceiveWindow: 16777216
-  initConnReceiveWindow: 33554432
-  maxConnReceiveWindow: 33554432
-
-masquerade:
-  type: proxy
-  proxy:
-    url: ${HY2_MASQUERADE_URL}
-    rewriteHost: true
-EOF
-
-  if [[ "${HY2_OBFS_ENABLED:-0}" == "1" ]]; then
-    cat >> "$HYSTERIA_CFG" <<EOF
-
-obfs:
-  type: salamander
-  salamander:
-    password: ${HY2_OBFS_PASSWORD}
-EOF
-  fi
-
-  systemctl enable --now "$HY2_SERVICE"
-  systemctl restart "$HY2_SERVICE"
+  write_sing_box_config
 }
 
 build_hysteria2_share_files() {
@@ -2958,21 +3032,16 @@ EOF
     port: 443
     uuid: $(yaml_quote "$UUID")
     encryption: ""
-    network: xhttp
+    network: tcp
     tls: true
     udp: true
     ip-version: ipv4-prefer
     packet-encoding: xudp
     servername: $(yaml_quote "$DOMAIN")
-    alpn:
-      - h2
     client-fingerprint: chrome
     reality-opts:
       public-key: $(yaml_quote "$PUBLIC_KEY")
       short-id: $(yaml_quote "$SHORT_ID")
-    xhttp-opts:
-      path: $(yaml_quote "$XHTTP_PATH")
-      host: $(yaml_quote "$DOMAIN")
 EOF
   fi
 
@@ -3557,8 +3626,8 @@ write_argo_service() {
   cat > "/etc/systemd/system/${ARGO_SERVICE}" <<EOF
 [Unit]
 Description=${APP_NAME} Cloudflare Quick Tunnel
-After=network-online.target xray.service
-Wants=network-online.target xray.service
+After=network-online.target ${SING_BOX_SERVICE}
+Wants=network-online.target ${SING_BOX_SERVICE}
 
 [Service]
 Type=simple
@@ -3584,7 +3653,7 @@ write_argo_refresh_units() {
   cat > "/etc/systemd/system/${ARGO_REFRESH_SERVICE}" <<EOF
 [Unit]
 Description=${APP_NAME} refresh Argo domain and subscription
-After=network-online.target xray.service ${ARGO_SERVICE}
+After=network-online.target ${SING_BOX_SERVICE} ${ARGO_SERVICE}
 Wants=network-online.target ${ARGO_SERVICE}
 
 [Service]
@@ -3879,11 +3948,11 @@ EOF
 }
 
 install_argo_core() {
-  install_xray
+  install_sing_box
   install_cloudflared_binary
   generate_argo_identity
   ARGO_ENABLED="1"
-  write_xray_config
+  write_sing_box_config
   write_argo_service
   systemctl daemon-reload
   systemctl enable "$ARGO_SERVICE" >/dev/null 2>&1 || true
@@ -4286,9 +4355,9 @@ install_hysteria2_core() {
   resolve_hy2_server_addr
   pick_hy2_port_range
   generate_hy2_password
+  HY2_ENABLED="1"
   write_hysteria2_config
   apply_hy2_port_hopping_rules
-  HY2_ENABLED="1"
   build_hysteria2_share_files
   return 0
 }
@@ -4457,12 +4526,10 @@ reset_anytls_password() {
     return
   fi
 
-  yellow "此操作将重置 AnyTLS 密码，并重新生成 mihomo / Clash YAML。"
+  yellow "此操作将重置 AnyTLS 密码，并重新生成 Clash / mihomo YAML。"
   backup_existing_files
   arm_auto_rollback
-  if [[ ! -x "$MIHOMO_BIN" ]]; then
-    install_mihomo_binary
-  fi
+  install_sing_box
   generate_anytls_password
   write_anytls_config
   save_state
@@ -4483,12 +4550,10 @@ reset_ss2022_password() {
     return
   fi
 
-  yellow "此操作将重置 Shadowsocks-2022 密码，并重新生成 mihomo / Clash YAML。"
+  yellow "此操作将重置 Shadowsocks-2022 密码，并重新生成 Clash / mihomo YAML。"
   backup_existing_files
   arm_auto_rollback
-  if [[ ! -x "$MIHOMO_BIN" ]]; then
-    install_mihomo_binary
-  fi
+  install_sing_box
   generate_ss2022_password
   write_ss2022_config
   save_state
@@ -4509,8 +4574,8 @@ uninstall_hysteria2() {
     return
   fi
 
-  yellow "将停止并清理 Hysteria2 配置与分享文件"
-  yellow "不会自动卸载 Hysteria 二进制"
+  yellow "将从 sing-box 中移除 Hysteria2 入站，并清理分享文件"
+  yellow "不会自动卸载 sing-box 二进制"
   read -r -p "确认卸载 Hysteria2？[y/N]: " ans
   [[ "$ans" =~ ^[Yy]$ ]] || return
 
@@ -4522,6 +4587,7 @@ uninstall_hysteria2() {
   HY2_PORT=""
   HY2_PORT_RANGE=""
   HY2_PASSWORD=""
+  write_sing_box_config || true
   save_state
   refresh_subscription_service
 
@@ -4536,8 +4602,8 @@ uninstall_anytls() {
     return
   fi
 
-  yellow "将停止并清理 AnyTLS / mihomo 服务配置与分享文件"
-  yellow "不会自动卸载 mihomo 二进制: ${MIHOMO_BIN}"
+  yellow "将从 sing-box 中移除 AnyTLS 入站，并清理分享文件"
+  yellow "不会自动卸载 sing-box 二进制: ${SING_BOX_BIN}"
   read -r -p "确认卸载 AnyTLS？[y/N]: " ans
   [[ "$ans" =~ ^[Yy]$ ]] || return
 
@@ -4551,6 +4617,7 @@ uninstall_anytls() {
   ANYTLS_PASSWORD=""
   ANYTLS_SERVER_ADDR=""
   ANYTLS_TLS_SNI=""
+  write_sing_box_config || true
   save_state
   refresh_subscription_service
 
@@ -4565,8 +4632,8 @@ uninstall_ss2022() {
     return
   fi
 
-  yellow "将停止并清理 Shadowsocks-2022 / mihomo 服务配置与分享文件"
-  yellow "不会自动卸载 mihomo 二进制: ${MIHOMO_BIN}"
+  yellow "将从 sing-box 中移除 Shadowsocks-2022 入站，并清理分享文件"
+  yellow "不会自动卸载 sing-box 二进制: ${SING_BOX_BIN}"
   read -r -p "确认卸载 Shadowsocks-2022？[y/N]: " ans
   [[ "$ans" =~ ^[Yy]$ ]] || return
 
@@ -4579,6 +4646,7 @@ uninstall_ss2022() {
   SS2022_PORT=""
   SS2022_PASSWORD=""
   SS2022_SERVER_ADDR=""
+  write_sing_box_config || true
   save_state
   refresh_subscription_service
 
@@ -4610,7 +4678,7 @@ uninstall_argo() {
   ARGO_DOMAIN=""
   ARGO_PROTOCOL="http2"
   ARGO_EDGE_IP_VERSION="auto"
-  write_xray_config || true
+  write_sing_box_config || true
   save_state
   refresh_subscription_service
 
@@ -4737,16 +4805,13 @@ uninstall_menu() {
 }
 
 show_status() {
-  local argo_refresh_path_status argo_refresh_status bbr_cc bbr_qdisc kernel xray_status nginx_status hy2_status anytls_status ss2022_status sub_status argo_status tcp_ports udp_ports
+  local argo_refresh_path_status argo_refresh_status bbr_cc bbr_qdisc bin kernel sing_box_status nginx_status sub_status argo_status tcp_ports udp_ports
 
   load_state || true
 
   kernel="$(uname -r 2>/dev/null || true)"
-  xray_status="$(systemctl is-active xray 2>/dev/null || true)"
+  sing_box_status="$(systemctl is-active "$SING_BOX_SERVICE" 2>/dev/null || true)"
   nginx_status="$(systemctl is-active nginx 2>/dev/null || true)"
-  hy2_status="$(systemctl is-active "$HY2_SERVICE" 2>/dev/null || true)"
-  anytls_status="$(systemctl is-active "$MIHOMO_ANYTLS_SERVICE" 2>/dev/null || true)"
-  ss2022_status="$(systemctl is-active "$MIHOMO_SS2022_SERVICE" 2>/dev/null || true)"
   sub_status="$(systemctl is-active "$SUB_SERVICE" 2>/dev/null || true)"
   argo_status="$(systemctl is-active "$ARGO_SERVICE" 2>/dev/null || true)"
   argo_refresh_status="$(systemctl is-active "$ARGO_REFRESH_TIMER" 2>/dev/null || true)"
@@ -4767,11 +4832,12 @@ show_status() {
   echo "argo_proto   : ${ARGO_PROTOCOL:-http2}"
   echo "argo_edge_ip : ${ARGO_EDGE_IP_VERSION:-auto}"
   echo "kernel       : ${kernel:-unknown}"
-  echo "xray         : ${xray_status:-unknown}"
+  echo "sing-box     : ${sing_box_status:-unknown}"
   echo "nginx        : ${nginx_status:-unknown}"
-  echo "hysteria2    : ${hy2_status:-unknown}"
-  echo "anytls       : ${anytls_status:-unknown}"
-  echo "ss2022       : ${ss2022_status:-unknown}"
+  echo "vless        : $(has_vless_install && printf 'enabled' || printf 'disabled')"
+  echo "hysteria2    : $(has_hy2_install && printf 'enabled' || printf 'disabled')"
+  echo "anytls       : $(has_anytls_install && printf 'enabled' || printf 'disabled')"
+  echo "ss2022       : $(has_ss2022_install && printf 'enabled' || printf 'disabled')"
   echo "subscription : ${sub_status:-unknown}"
   echo "argo         : ${argo_status:-unknown}"
   echo "argo_refresh : timer=${argo_refresh_status:-unknown}, path=${argo_refresh_path_status:-unknown}"
@@ -4779,15 +4845,9 @@ show_status() {
   echo "qdisc        : ${bbr_qdisc:-unknown}"
   echo
 
-  if command -v xray >/dev/null 2>&1; then
-    echo "xray version:"
-    xray version | head -n 1 || true
-    echo
-  fi
-
-  if [[ -x "$MIHOMO_BIN" ]]; then
-    echo "mihomo version:"
-    "$MIHOMO_BIN" -v | head -n 1 || true
+  if bin="$(sing_box_cmd 2>/dev/null)"; then
+    echo "sing-box version:"
+    "$bin" version | head -n 1 || true
     echo
   fi
 
@@ -4840,19 +4900,8 @@ restart_services() {
   if has_vless_install; then
     systemctl restart nginx
   fi
-  if has_vless_install || has_argo_install; then
-    write_xray_service_tuning
-    systemctl daemon-reload
-    systemctl restart xray
-  fi
-  if has_hy2_install; then
-    systemctl restart "$HY2_SERVICE"
-  fi
-  if has_anytls_install; then
-    write_anytls_config
-  fi
-  if has_ss2022_install; then
-    write_ss2022_config
+  if has_sing_box_protocol_install; then
+    write_sing_box_config
   fi
   if has_argo_install; then
     write_argo_service
@@ -4875,9 +4924,9 @@ show_logs() {
     return
   fi
 
-  if has_vless_install || has_argo_install; then
-    echo "========== xray 日志（最近 50 行） =========="
-    journalctl -u xray -n 50 --no-pager 2>/dev/null || true
+  if has_sing_box_protocol_install; then
+    echo "========== sing-box 日志（最近 80 行） =========="
+    journalctl -u "$SING_BOX_SERVICE" -n 80 --no-pager 2>/dev/null || true
   fi
 
   if has_vless_install; then
@@ -4888,24 +4937,6 @@ show_logs() {
     else
       echo "未找到 /var/log/nginx/error.log"
     fi
-  fi
-
-  if has_hy2_install; then
-    echo
-    echo "========== Hysteria2 日志（最近 50 行） =========="
-    journalctl -u "$HY2_SERVICE" -n 50 --no-pager 2>/dev/null || true
-  fi
-
-  if has_anytls_install; then
-    echo
-    echo "========== AnyTLS / mihomo 日志（最近 50 行） =========="
-    journalctl -u "$MIHOMO_ANYTLS_SERVICE" -n 50 --no-pager 2>/dev/null || true
-  fi
-
-  if has_ss2022_install; then
-    echo
-    echo "========== Shadowsocks-2022 / mihomo 日志（最近 50 行） =========="
-    journalctl -u "$MIHOMO_SS2022_SERVICE" -n 50 --no-pager 2>/dev/null || true
   fi
 
   if has_argo_install; then
@@ -4935,11 +4966,11 @@ prompt_install_profile() {
 
   cat <<'EOF'
 请选择本次安装内容：
-1) VLESS-XHTTP-REALITY
-2) Hysteria2
-3) AnyTLS（mihomo / Clash 系）
+1) VLESS-TCP-REALITY（sing-box）
+2) Hysteria2（sing-box）
+3) AnyTLS（sing-box 服务端 / Clash 系客户端）
 4) Argo / Cloudflare Quick Tunnel
-5) Shadowsocks-2022（mihomo / TCP+UDP）
+5) Shadowsocks-2022（sing-box 服务端 / TCP+UDP）
 6) VLESS + Hysteria2 + AnyTLS + Argo + Shadowsocks-2022（不强制换内核）
 7) VLESS + Hysteria2 + AnyTLS + Argo + Shadowsocks-2022 + BBRv3（推荐，回车默认）
 0) 返回
@@ -5029,9 +5060,10 @@ full_install() {
   fi
 
   if [[ "$INSTALL_WANT_VLESS" == "1" ]]; then
-    systemctl stop xray 2>/dev/null || true
+    systemctl stop "$SING_BOX_SERVICE" 2>/dev/null || true
     determine_install_mode
-    yellow "警告：此操作会覆盖 ${XRAY_CFG}"
+    yellow "警告：此操作会覆盖 ${SING_BOX_CFG}"
+    yellow "VLESS 将使用 TCP + REALITY，由 sing-box 统一承载。"
     yellow "Nginx 模式：${INSTALL_MODE}"
     if [[ "$INSTALL_MODE" == "migrate" ]]; then
       yellow "将尝试把现有 Nginx 的 443 站点迁移到 127.0.0.1:${TARGET_PORT}"
@@ -5041,12 +5073,12 @@ full_install() {
   fi
 
   if [[ "$INSTALL_WANT_HY2" == "1" ]]; then
-    yellow "将安装 / 重装 Hysteria2（随机高位 UDP 端口）"
+    yellow "将安装 / 重装 Hysteria2（sing-box 服务端核心，随机高位 UDP 端口）"
     yellow "将按严格证书模式使用域名证书与高位 UDP 端口"
   fi
 
   if [[ "$INSTALL_WANT_ANYTLS" == "1" ]]; then
-    yellow "将安装 / 重装 AnyTLS（mihomo 内核，随机高位 TCP 端口）"
+    yellow "将安装 / 重装 AnyTLS（sing-box 服务端核心，随机高位 TCP 端口）"
     yellow "AnyTLS 将导出 mihomo / Clash YAML，并写入智能订阅（客户端兼容性以实际内核为准）"
   fi
 
@@ -5056,7 +5088,7 @@ full_install() {
   fi
 
   if [[ "$INSTALL_WANT_SS2022" == "1" ]]; then
-    yellow "将安装 / 重装 Shadowsocks-2022（mihomo 内核，随机高位 TCP/UDP 端口）"
+    yellow "将安装 / 重装 Shadowsocks-2022（sing-box 服务端核心，随机高位 TCP/UDP 端口）"
     yellow "Shadowsocks-2022 将导出 ss:// 链接与 mihomo / Clash YAML，并写入智能订阅。"
   fi
 
@@ -5083,10 +5115,10 @@ full_install() {
   fi
 
   if [[ "$INSTALL_WANT_VLESS" == "1" ]]; then
-    systemctl stop xray 2>/dev/null || true
+    systemctl stop "$SING_BOX_SERVICE" 2>/dev/null || true
     stop_common_services
     check_ports_before_install
-    install_xray
+    install_sing_box
     generate_keys_and_ids
     cleanup_generated_nginx_files
 
@@ -5097,7 +5129,7 @@ full_install() {
       write_nginx_fake_conf
     fi
 
-    write_xray_config
+    write_sing_box_config
   fi
 
   if [[ "$INSTALL_WANT_HY2" == "1" ]]; then
@@ -5155,7 +5187,6 @@ reset_node_identity() {
 
   yellow "此操作将重置以下项目："
   echo "  - UUID"
-  echo "  - XHTTP path"
   echo "  - REALITY shortId"
   echo "  - REALITY key pair"
   echo
@@ -5163,7 +5194,7 @@ reset_node_identity() {
   backup_existing_files
   arm_auto_rollback
   generate_keys_and_ids
-  write_xray_config
+  write_sing_box_config
   save_state
   build_client_files
   refresh_subscription_service
@@ -5211,11 +5242,8 @@ renew_cert() {
   if has_vless_install; then
     systemctl restart nginx
   fi
-  if has_hy2_install; then
-    systemctl restart "$HY2_SERVICE"
-  fi
-  if has_anytls_install; then
-    write_anytls_config
+  if has_sing_box_protocol_install; then
+    write_sing_box_config
   fi
   if has_subscription_service; then
     systemctl restart "$SUB_SERVICE"
@@ -5228,8 +5256,8 @@ uninstall_all() {
 
   require_root
 
-  yellow "将删除本脚本生成的 xray/nginx/hysteria2/anytls/ss2022/argo/订阅 配置与分享文件"
-  yellow "不会自动卸载 xray/nginx/hysteria/mihomo/cloudflared 二进制或软件包"
+  yellow "将删除本脚本生成的 sing-box/nginx/hysteria2/anytls/ss2022/argo/订阅 配置与分享文件"
+  yellow "不会自动卸载 sing-box/nginx/cloudflared 二进制或软件包"
   read -r -p "确认卸载？[y/N]: " ans
   [[ "$ans" =~ ^[Yy]$ ]] || return
 
@@ -5258,18 +5286,18 @@ uninstall_all() {
   systemctl disable --now "$ARGO_SERVICE" >/dev/null 2>&1 || true
   clear_hy2_port_hopping_rules
 
-  rm -f "$XRAY_CFG" "$NGINX_CFG" "$NGINX_REALIP_CFG" "$CLIENT_JSON" "$SHARE_TXT" "$SUB_RAW_TXT" "$SUB_B64_TXT" "$NODE_QR_PNG" \
+  rm -f "$SING_BOX_CFG" "$XRAY_CFG" "$NGINX_CFG" "$NGINX_REALIP_CFG" "$CLIENT_JSON" "$SHARE_TXT" "$SUB_RAW_TXT" "$SUB_B64_TXT" "$NODE_QR_PNG" \
     "$HY2_CLIENT_YAML" "$HY2_CLIENT_OFFICIAL_YAML" "$HY2_CLIENT_SINGBOX_JSON" "$HY2_SHARE_TXT" "$HY2_SUB_RAW_TXT" "$HY2_SUB_NOHOP_RAW_TXT" "$HY2_SUB_B64_TXT" "$HY2_QR_PNG" \
     "$ANYTLS_CLIENT_YAML" "$ANYTLS_SHARE_TXT" "$ANYTLS_SUB_RAW_TXT" "$ANYTLS_SUB_B64_TXT" "$ANYTLS_QR_PNG" \
     "$SS2022_CLIENT_YAML" "$SS2022_SHARE_TXT" "$SS2022_SUB_RAW_TXT" "$SS2022_SUB_B64_TXT" "$SS2022_QR_PNG" \
     "$ARGO_SHARE_TXT" "$ARGO_SUB_RAW_TXT" "$ARGO_SUB_B64_TXT" "$ARGO_QR_PNG" "$ARGO_BOOT_LOG" \
     "$SUB_SERVER_SCRIPT" "$INSTALL_SCRIPT" "$COMBO_SUB_RAW_TXT" "$COMBO_SUB_B64_TXT" "$BBR_SYSCTL" "$XANMOD_APT_LIST" "$XANMOD_KEYRING" \
-    "$XRAY_SERVICE_TUNING" "$MIHOMO_ANYTLS_SERVICE_TUNING" "$MIHOMO_SS2022_SERVICE_TUNING"
-  rmdir "$XRAY_SERVICE_TUNING_DIR" "$MIHOMO_ANYTLS_SERVICE_TUNING_DIR" "$MIHOMO_SS2022_SERVICE_TUNING_DIR" >/dev/null 2>&1 || true
-  rm -f "/etc/systemd/system/${MIHOMO_ANYTLS_SERVICE}" "/etc/systemd/system/${MIHOMO_SS2022_SERVICE}" "/etc/systemd/system/${SUB_SERVICE}" \
+    "$SING_BOX_SERVICE_TUNING" "$XRAY_SERVICE_TUNING" "$MIHOMO_ANYTLS_SERVICE_TUNING" "$MIHOMO_SS2022_SERVICE_TUNING"
+  rmdir "$SING_BOX_SERVICE_TUNING_DIR" "$XRAY_SERVICE_TUNING_DIR" "$MIHOMO_ANYTLS_SERVICE_TUNING_DIR" "$MIHOMO_SS2022_SERVICE_TUNING_DIR" >/dev/null 2>&1 || true
+  rm -f "/etc/systemd/system/${SING_BOX_SERVICE}" "/etc/systemd/system/${MIHOMO_ANYTLS_SERVICE}" "/etc/systemd/system/${MIHOMO_SS2022_SERVICE}" "/etc/systemd/system/${SUB_SERVICE}" \
     "/etc/systemd/system/${ARGO_SERVICE}" "/etc/systemd/system/${ARGO_REFRESH_SERVICE}" "/etc/systemd/system/${ARGO_REFRESH_TIMER}" "/etc/systemd/system/${ARGO_REFRESH_PATH}"
   rm -rf /etc/hysteria
-  rm -rf "$MIHOMO_ANYTLS_DIR" "$MIHOMO_SS2022_DIR" "$SUBSCRIPTION_DIR" "$WEB_ROOT" "$SSL_DIR" "$STATE_DIR"
+  rm -rf "$SING_BOX_DIR" "$MIHOMO_ANYTLS_DIR" "$MIHOMO_SS2022_DIR" "$SUBSCRIPTION_DIR" "$WEB_ROOT" "$SSL_DIR" "$STATE_DIR"
   systemctl daemon-reload >/dev/null 2>&1 || true
 
   green "卸载完成（仅清理本脚本生成内容）"

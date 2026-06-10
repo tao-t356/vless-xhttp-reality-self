@@ -1,12 +1,17 @@
 # Changelog
 
-## Unreleased
+## 0.19.0 - 2026-06-11
 
+- 服务端核心迁移为 sing-box，VLESS 改为 TCP REALITY，Hysteria2 / AnyTLS / Shadowsocks-2022 / Argo 本地 VLESS-WS 入站统一写入 `/etc/sing-box/config.json`
+- REALITY 继续保留“偷自己”模式，握手目标改为本机 Nginx 伪装站 `127.0.0.1:8443`
+- Argo 继续由 cloudflared 提供 Quick Tunnel，但本地后端改为 sing-box VLESS-WS 入站
+- Clash / mihomo 智能订阅保持单一 `PROXY` 手选策略组，不生成额外 `AUTO` 测速组；VLESS 节点改为 `network: tcp`
+- 安装、重启、状态、日志、证书续签、卸载等主动维护路径统一围绕 sing-box，旧 Xray / Hysteria / mihomo 服务只保留备份恢复和清理兼容
+- README 更新为当前 sing-box / VLESS TCP REALITY 架构说明
 - GitHub release API 获取增加重试和 JSON 完整性校验，避免网络中途 reset 时半截响应被 `jq` 解析导致安装中断
-- Clash / mihomo VLESS + XHTTP-REALITY 节点显式补充 `alpn: [h2]`，贴合 mihomo XHTTP 默认 H2 形态，减少 Clash Verge 内核协商不一致时“导入后不通”的概率
 - 修复旧安装状态未保存 `HY2_TLS_SNI` 时，刷新 Clash / mihomo 订阅会导出 `sni: ""` 的问题；加载旧状态时会自动回填为当前域名
 - 状态兼容逻辑会为旧安装回填缺失的 HY2 / AnyTLS / Shadowsocks-2022 连接地址字段，避免订阅刷新继续带出空字段
-- Clash / mihomo VLESS + XHTTP-REALITY YAML 贴近 mihomo 示例，显式输出 `encryption: ""` 与 `packet-encoding: xudp`
+- Clash / mihomo VLESS TCP REALITY YAML 显式输出 `encryption: ""` 与 `packet-encoding: xudp`
 - Clash / mihomo 智能订阅恢复为单一 `PROXY` 手选策略组，不再额外生成 `AUTO` 测速组，避免 Clash Verge 里出现两个分组
 - 智能订阅新增 `target=clash-stable` / `target=stable`，只发布兼容性更高的 Argo / VLESS-WS 节点，便于 Clash Verge 先恢复基础可用性
 - 智能订阅主链接和 `target=clash` / `target=clash-verge` 默认返回完整五协议 YAML；Argo / VLESS-WS 保守 YAML 仅通过 `target=clash-stable` 显式获取
