@@ -2,7 +2,7 @@
 set -Eeuo pipefail
 
 APP_NAME="vless-xhttp-reality-self"
-APP_VERSION="0.19.0"
+APP_VERSION="0.19.1"
 INSTALL_SCRIPT="/usr/local/bin/${APP_NAME}.sh"
 INSTALL_SCRIPT_URL="https://raw.githubusercontent.com/tao-t356/vless-xhttp-reality-self/main/scripts/install.sh"
 
@@ -52,6 +52,8 @@ HY2_URI_ALPN_COMPAT="h3,h2,http/1.1"
 HY2_TLS_SNI=""
 HY2_CERT_FILE="/etc/hysteria/cert.crt"
 HY2_KEY_FILE="/etc/hysteria/private.key"
+HY2_CLIENT_UP_MBPS="100"
+HY2_CLIENT_DOWN_MBPS="1000"
 
 MIHOMO_BIN="/usr/local/bin/mihomo"
 MIHOMO_ANYTLS_DIR="/etc/mihomo-anytls"
@@ -2042,7 +2044,6 @@ write_sing_box_config() {
           "password": $hy2_password
         }
       ],
-      "ignore_client_bandwidth": false,
       "tls": {
         "enabled": true,
         "server_name": $hy2_tls_sni,
@@ -2792,6 +2793,9 @@ build_hysteria2_share_files() {
   cat > "$HY2_CLIENT_YAML" <<EOF
 server: ${HY2_SERVER_ADDR}:${HY2_PORT},${HY2_PORT_RANGE}
 auth: ${HY2_PASSWORD}
+bandwidth:
+  up: ${HY2_CLIENT_UP_MBPS} mbps
+  down: ${HY2_CLIENT_DOWN_MBPS} mbps
 tls:
   sni: ${HY2_TLS_SNI}
   insecure: true
@@ -2823,6 +2827,9 @@ EOF
   cat > "$HY2_CLIENT_OFFICIAL_YAML" <<EOF
 server: ${HY2_SERVER_ADDR}:${HY2_PORT},${HY2_PORT_RANGE}
 auth: ${HY2_PASSWORD}
+bandwidth:
+  up: ${HY2_CLIENT_UP_MBPS} mbps
+  down: ${HY2_CLIENT_DOWN_MBPS} mbps
 tls:
   sni: ${HY2_TLS_SNI}
   insecure: true
@@ -2861,8 +2868,8 @@ EOF
         "${HY2_PORT_RANGE}"
       ],
       "password": "${HY2_PASSWORD}",
-      "up_mbps": 100,
-      "down_mbps": 1000,
+      "up_mbps": ${HY2_CLIENT_UP_MBPS},
+      "down_mbps": ${HY2_CLIENT_DOWN_MBPS},
       "tls": {
         "enabled": true,
         "server_name": "${HY2_TLS_SNI}",
@@ -2894,6 +2901,10 @@ obfs: $( [[ "${HY2_OBFS_ENABLED:-0}" == "1" ]] && echo "salamander" || echo "off
 obfsPassword: $( [[ "${HY2_OBFS_ENABLED:-0}" == "1" ]] && echo "$HY2_OBFS_PASSWORD" || echo "-" )
 masqueradeUrl: ${HY2_MASQUERADE_URL}
 tlsInsecure: true
+clientBandwidth: up ${HY2_CLIENT_UP_MBPS} Mbps / down ${HY2_CLIENT_DOWN_MBPS} Mbps
+serverBandwidth: unset
+firewallRequired: allow UDP ${HY2_PORT}
+firewallPortHoppingOptional: allow UDP ${HY2_PORT_RANGE}
 pinSHA256(optional): ${pin_sha256}
 
 === Hysteria2 URI ===
@@ -3056,9 +3067,12 @@ EOF
 EOF
     cat >> "$SUB_CLASH_YAML" <<EOF
     password: $(yaml_quote "$HY2_PASSWORD")
+    up: $(yaml_quote "${HY2_CLIENT_UP_MBPS} Mbps")
+    down: $(yaml_quote "${HY2_CLIENT_DOWN_MBPS} Mbps")
     sni: $(yaml_quote "$HY2_TLS_SNI")
     skip-cert-verify: true
     udp: true
+    ip-version: ipv4-prefer
     alpn:
       - h3
 EOF

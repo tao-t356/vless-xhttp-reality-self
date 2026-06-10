@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.19.1 - 2026-06-11
+
+- Hysteria2 的 Clash / mihomo 智能订阅补充 `up` / `down` 带宽字段和 `ip-version: ipv4-prefer`，减少 Clash Verge 导入后 HY2 节点测速失败
+- sing-box Hysteria2 入站不再显式写入 `ignore_client_bandwidth: false`，客户端 YAML / sing-box JSON 统一导出客户端带宽配置
+- Hysteria2 分享信息补充 UDP 真端口和端口跳跃范围放行提示，便于排查云安全组或系统防火墙未放行 UDP 的情况
+
 ## 0.19.0 - 2026-06-11
 
 - 服务端核心迁移为 sing-box，VLESS 改为 TCP REALITY，Hysteria2 / AnyTLS / Shadowsocks-2022 / Argo 本地 VLESS-WS 入站统一写入 `/etc/sing-box/config.json`
