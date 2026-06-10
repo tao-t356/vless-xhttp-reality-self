@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.18.9 - 2026-06-10
+
+- BBR3 + FQ 调优吸收 vps-tcp-tune 核心：按内存自动选择 TCP buffer，补充 `tcp_notsent_lowat`、`tcp_syncookies`、`tcp_max_tw_buckets`
+- BBR 调优执行前自动备份并注释 `/etc/sysctl.conf` 中可能覆盖 TCP/BBR 的冲突项
+- XanMod 内核安装改为按 CPU 自动选择 `x64v1/v2/v3` 包，避免不支持 x64v3 的机器直接跳过
+- 修复 Let's Encrypt exact set 限流时脚本直接失败的问题：自动复用 acme.sh 缓存和脚本备份中的可用证书
+- 菜单 2 证书续签失败时也会尝试回退到现有可用证书
+
 ## 0.18.8 - 2026-06-10
 
 - 撤销 Argo 自动优选中的 WebSocket `101` 强制门槛，避免 Quick Tunnel 被误判为未就绪

@@ -27,7 +27,8 @@
 - 自动部署本机伪装站
 - 安装前自动备份旧配置
 - 自动检测并迁移现有 **Nginx 443 网站** 到 `127.0.0.1:8443`
-- 默认一键安装会尝试安装 **XanMod x64v3 / BBRv3** 内核；包不可用时自动改用 LTS 或跳过换内核，并继续应用 TCP/BBR 调优
+- 默认一键安装会尝试安装 **XanMod / BBRv3** 内核；按 CPU 自动选择 x64v1/v2/v3 包，包不可用时自动跳过换内核，并继续应用 TCP/BBR 调优
+- BBR3 + FQ 调优吸收 vps-tcp-tune 的核心思路：按内存自动选择 TCP buffer，补充 `tcp_notsent_lowat`、`tcp_syncookies`、`tcp_max_tw_buckets`，并清理 `/etc/sysctl.conf` 中的冲突项
 - `443` 使用 REALITY
 - 内部通过 `fallback -> @xhttp`，XHTTP 显式使用吞吐优先的 `stream-up`
 - 支持额外启用 **Hysteria2 / 随机高位 UDP 端口**
@@ -128,7 +129,8 @@ flowchart TD
 > AnyTLS 当前不和 REALITY 组合；脚本按 mihomo 支持方式使用证书 TLS，并单独监听随机高位 TCP 端口。
 > Shadowsocks-2022 是客户端直连随机高位 TCP+UDP 端口；域名应直连服务器 IP（DNS-only / 灰云），不能走 Cloudflare 橙云代理。
 > Argo 使用 Cloudflare Quick Tunnel，`trycloudflare.com` 域名是临时域名，服务重启后可能变化。
-> 默认安装选项 `7` 会通过 XanMod 官方源优先安装 `linux-xanmod-x64v3`，源里没有该包时自动尝试 `linux-xanmod-lts-x64v3`；仍不可用时跳过换内核并继续安装协议。新内核必须重启 VPS 后才会生效；安装完成并输出节点后，脚本会提示回车立即重启。
+> 默认安装选项 `7` 会通过 XanMod 官方源按 CPU 自动选择 `x64v1/v2/v3` 内核包；仍不可用时跳过换内核并继续安装协议。新内核必须重启 VPS 后才会生效；安装完成并输出节点后，脚本会提示回车立即重启。
+> 如果 Let's Encrypt 对同一域名触发 7 天 5 张证书的 exact set 限流，脚本会自动尝试复用 acme.sh 缓存和脚本备份中的旧证书；找不到可用证书时需要等限流解除或换一个子域名。
 
 ## 功能菜单
 

@@ -2,7 +2,7 @@
 set -Eeuo pipefail
 
 APP_NAME="vless-xhttp-reality-self"
-APP_VERSION="0.18.8"
+APP_VERSION="0.18.9"
 
 NODE_NAME_VLESS="vless+xhttp-reality"
 NODE_NAME_HY2="hy2"
@@ -956,6 +956,35 @@ cpu_supports_x86_64_v3() {
   done
 }
 
+detect_x86_64_level() {
+  local flags help level
+
+  [[ "$(uname -m)" == "x86_64" ]] || return 1
+
+  if [[ -x /lib64/ld-linux-x86-64.so.2 ]]; then
+    help="$(/lib64/ld-linux-x86-64.so.2 --help 2>/dev/null || true)"
+    for level in 4 3 2; do
+      if printf '%s\n' "$help" | grep -q "x86-64-v${level} (supported"; then
+        printf '%s' "$level"
+        return 0
+      fi
+    done
+  fi
+
+  flags="$(awk -F: '/^flags[[:space:]]*:/ {print " " $2 " "; exit}' /proc/cpuinfo 2>/dev/null || true)"
+  [[ -n "$flags" ]] || return 1
+
+  if [[ "$flags" == *" avx512f "* && "$flags" == *" avx512bw "* && "$flags" == *" avx512cd "* && "$flags" == *" avx512dq "* && "$flags" == *" avx512vl "* ]]; then
+    printf '4'
+  elif cpu_supports_x86_64_v3; then
+    printf '3'
+  elif [[ "$flags" == *" cx16 "* && "$flags" == *" lahf_lm "* && "$flags" == *" popcnt "* && "$flags" == *" sse4_1 "* && "$flags" == *" sse4_2 "* && "$flags" == *" ssse3 "* ]]; then
+    printf '2'
+  else
+    printf '1'
+  fi
+}
+
 set_grub_default_first_entry() {
   local grub_file="/etc/default/grub"
   local backup_file
@@ -991,8 +1020,40 @@ xanmod_package_available() {
   apt-cache policy "$pkg" 2>/dev/null | awk '/Candidate:/ {print $2; exit}' | grep -vqE '^\(none\)$|^$'
 }
 
+select_xanmod_package() {
+  local level="$1" pkg
+  local candidates=()
+
+  case "$level" in
+    1)
+      candidates=("linux-xanmod-lts-x64v1")
+      ;;
+    2)
+      candidates=("linux-xanmod-x64v2" "linux-xanmod-lts-x64v2")
+      ;;
+    3)
+      candidates=("linux-xanmod-x64v3" "linux-xanmod-lts-x64v3")
+      ;;
+    4)
+      candidates=("linux-xanmod-x64v3" "linux-xanmod-lts-x64v3")
+      ;;
+    *)
+      candidates=("linux-xanmod-x64v3" "linux-xanmod-lts-x64v3")
+      ;;
+  esac
+
+  for pkg in "${candidates[@]}"; do
+    if xanmod_package_available "$pkg"; then
+      printf '%s' "$pkg"
+      return 0
+    fi
+  done
+
+  return 1
+}
+
 install_bbrv3_kernel() {
-  local codename current_kernel install_pkg="" key_tmp
+  local codename cpu_level current_kernel install_pkg="" key_tmp
 
   current_kernel="$(uname -r 2>/dev/null || true)"
   if [[ "$current_kernel" == *xanmod* ]]; then
@@ -1001,8 +1062,9 @@ install_bbrv3_kernel() {
     return 0
   fi
 
-  if ! cpu_supports_x86_64_v3; then
-    yellow "当前 CPU / 虚拟化环境不满足 x86-64-v3，跳过 XanMod x64v3 内核更换。"
+  cpu_level="$(detect_x86_64_level || true)"
+  if [[ -z "$cpu_level" ]]; then
+    yellow "当前 CPU / 虚拟化环境暂不支持自动选择 XanMod x86_64 内核包。"
     yellow "将继续安装协议，并应用当前内核可用的 TCP/BBR 调优。"
     enable_bbr
     return 0
@@ -1016,7 +1078,7 @@ install_bbrv3_kernel() {
     return 0
   fi
 
-  yellow "正在添加 XanMod 官方源并安装 BBRv3 内核：${XANMOD_BBRV3_PACKAGE}"
+  yellow "正在添加 XanMod 官方源并安装适配 CPU x86-64-v${cpu_level} 的 BBRv3 内核。"
   mkdir -p "$(dirname "$XANMOD_KEYRING")"
   key_tmp="$(mktemp)"
   if ! download_xanmod_key "$key_tmp"; then
@@ -1040,16 +1102,16 @@ install_bbrv3_kernel() {
     enable_bbr
     return 0
   fi
-  if xanmod_package_available "$XANMOD_BBRV3_PACKAGE"; then
-    install_pkg="$XANMOD_BBRV3_PACKAGE"
-  elif xanmod_package_available "$XANMOD_BBRV3_FALLBACK_PACKAGE"; then
-    install_pkg="$XANMOD_BBRV3_FALLBACK_PACKAGE"
-    yellow "当前源没有 ${XANMOD_BBRV3_PACKAGE}，改用 LTS 包：${install_pkg}"
-  else
-    yellow "XanMod 源中未找到 ${XANMOD_BBRV3_PACKAGE} / ${XANMOD_BBRV3_FALLBACK_PACKAGE}。"
+  install_pkg="$(select_xanmod_package "$cpu_level" || true)"
+  if [[ -z "$install_pkg" ]]; then
+    yellow "XanMod 源中未找到适配 x86-64-v${cpu_level} 的可用内核包。"
     yellow "将跳过强制更换 XanMod 内核，继续安装协议并应用当前内核可用的 TCP/BBR 调优。"
     enable_bbr
     return 0
+  fi
+  yellow "将安装 XanMod 内核包：${install_pkg}"
+  if [[ "$cpu_level" == "4" && "$install_pkg" == *x64v3* ]]; then
+    yellow "说明：XanMod 当前常用包以 x64v3 为主，x86-64-v4 CPU 使用 x64v3 包。"
   fi
 
   if ! apt-get install -y "$install_pkg"; then
@@ -1070,12 +1132,60 @@ install_bbrv3_kernel() {
   fi
 }
 
+detect_memory_mb() {
+  awk '/MemTotal:/ {printf "%d", $2 / 1024; exit}' /proc/meminfo 2>/dev/null || printf '0'
+}
+
+calculate_bbr_buffer_mb() {
+  local mem_mb
+  mem_mb="$(detect_memory_mb)"
+
+  if ! [[ "$mem_mb" =~ ^[0-9]+$ ]] || [[ "$mem_mb" -le 0 ]]; then
+    printf '64'
+  elif [[ "$mem_mb" -lt 512 ]]; then
+    printf '8'
+  elif [[ "$mem_mb" -lt 1024 ]]; then
+    printf '16'
+  elif [[ "$mem_mb" -lt 2048 ]]; then
+    printf '32'
+  else
+    printf '64'
+  fi
+}
+
+clean_bbr_sysctl_conflicts() {
+  local file="/etc/sysctl.conf"
+
+  if [[ -f "$file" ]]; then
+    if [[ ! -f "${file}.${APP_NAME}.bak" ]]; then
+      cp -a "$file" "${file}.${APP_NAME}.bak" 2>/dev/null || true
+    fi
+    sed -i -E '/^[[:space:]]*net\.(core\.(default_qdisc|rmem_max|wmem_max|optmem_max|somaxconn|netdev_max_backlog)|ipv4\.(tcp_congestion_control|tcp_rmem|tcp_wmem|tcp_fastopen|tcp_mtu_probing|tcp_notsent_lowat|tcp_tw_reuse|tcp_fin_timeout|tcp_max_tw_buckets|tcp_slow_start_after_idle|tcp_syncookies|udp_rmem_min|udp_wmem_min))[[:space:]]*=/s/^/# disabled by vless-xhttp-reality-self: /' "$file" 2>/dev/null || true
+  fi
+
+  if [[ -L /etc/sysctl.d/99-sysctl.conf ]]; then
+    rm -f /etc/sysctl.d/99-sysctl.conf 2>/dev/null || true
+  fi
+}
+
 enable_bbr() {
-  local cc qdisc available want_bbr=0
+  local buffer_bytes buffer_mb cc core_buffer_bytes optmem_bytes qdisc available want_bbr=0
 
   if ! command -v sysctl >/dev/null 2>&1; then
     yellow "未找到 sysctl，已跳过 TCP/BBR 调优。"
     return 0
+  fi
+
+  clean_bbr_sysctl_conflicts
+  buffer_mb="$(calculate_bbr_buffer_mb)"
+  buffer_bytes=$((buffer_mb * 1024 * 1024))
+  core_buffer_bytes=$((buffer_bytes * 2))
+  if [[ "$core_buffer_bytes" -gt 134217728 ]]; then
+    core_buffer_bytes=134217728
+  fi
+  optmem_bytes="$buffer_bytes"
+  if [[ "$optmem_bytes" -gt 67108864 ]]; then
+    optmem_bytes=67108864
   fi
 
   modprobe tcp_bbr >/dev/null 2>&1 || true
@@ -1093,24 +1203,27 @@ net.core.somaxconn = 65535
 net.core.netdev_max_backlog = 65536
 net.core.rmem_default = 262144
 net.core.wmem_default = 262144
-net.core.rmem_max = 134217728
-net.core.wmem_max = 134217728
-net.core.optmem_max = 67108864
-net.ipv4.tcp_rmem = 4096 87380 67108864
-net.ipv4.tcp_wmem = 4096 65536 67108864
+net.core.rmem_max = ${core_buffer_bytes}
+net.core.wmem_max = ${core_buffer_bytes}
+net.core.optmem_max = ${optmem_bytes}
+net.ipv4.tcp_rmem = 4096 87380 ${buffer_bytes}
+net.ipv4.tcp_wmem = 4096 65536 ${buffer_bytes}
 net.ipv4.tcp_max_syn_backlog = 65535
 net.ipv4.tcp_fastopen = 3
 net.ipv4.tcp_mtu_probing = 1
+net.ipv4.tcp_notsent_lowat = 16384
 net.ipv4.tcp_slow_start_after_idle = 0
 net.ipv4.tcp_no_metrics_save = 1
 net.ipv4.tcp_tw_reuse = 1
 net.ipv4.tcp_fin_timeout = 15
+net.ipv4.tcp_max_tw_buckets = 5000
 net.ipv4.tcp_keepalive_time = 60
 net.ipv4.tcp_keepalive_intvl = 10
 net.ipv4.tcp_keepalive_probes = 6
+net.ipv4.tcp_syncookies = 1
 net.ipv4.udp_rmem_min = 8192
 net.ipv4.udp_wmem_min = 8192
-net.ipv4.ip_local_port_range = 10000 65535
+net.ipv4.ip_local_port_range = 1024 65535
 fs.file-max = 2097152
 EOF
 
@@ -1123,9 +1236,9 @@ EOF
   cc="$(sysctl -n net.ipv4.tcp_congestion_control 2>/dev/null || true)"
   qdisc="$(sysctl -n net.core.default_qdisc 2>/dev/null || true)"
   if [[ "$cc" == "bbr" ]]; then
-    green "TCP/BBR 调优已应用：tcp_congestion_control=${cc}, default_qdisc=${qdisc:-unknown}"
+    green "TCP/BBR 调优已应用：tcp_congestion_control=${cc}, default_qdisc=${qdisc:-unknown}, tcp_buffer=${buffer_mb}MB"
   else
-    green "TCP 调优已应用；当前拥塞控制为: ${cc:-unknown}, default_qdisc=${qdisc:-unknown}"
+    green "TCP 调优已应用；当前拥塞控制为: ${cc:-unknown}, default_qdisc=${qdisc:-unknown}, tcp_buffer=${buffer_mb}MB"
   fi
 }
 
@@ -1210,6 +1323,40 @@ cert_is_currently_valid() {
   openssl x509 -checkend 0 -noout -in "$SSL_DIR/fullchain.cer" >/dev/null 2>&1
 }
 
+cert_pair_is_usable() {
+  local cert_file="$1" key_file="$2" cert_pub key_pub
+
+  [[ -s "$cert_file" && -s "$key_file" ]] || return 1
+  openssl x509 -checkend 0 -noout -in "$cert_file" >/dev/null 2>&1 || return 1
+  openssl x509 -in "$cert_file" -noout -ext subjectAltName 2>/dev/null \
+    | grep -Eqi "(^|[,[:space:]])DNS:${DOMAIN//./\\.}([,[:space:]]|$)" || return 1
+
+  cert_pub="$(openssl x509 -in "$cert_file" -pubkey -noout 2>/dev/null \
+    | openssl pkey -pubin -outform der 2>/dev/null \
+    | openssl dgst -sha256 -r 2>/dev/null \
+    | awk '{print $1}')"
+  key_pub="$(openssl pkey -in "$key_file" -pubout -outform der 2>/dev/null \
+    | openssl dgst -sha256 -r 2>/dev/null \
+    | awk '{print $1}')"
+
+  [[ -n "$cert_pub" && "$cert_pub" == "$key_pub" ]]
+}
+
+install_cert_pair() {
+  local cert_file="$1" key_file="$2"
+
+  cert_pair_is_usable "$cert_file" "$key_file" || return 1
+  mkdir -p "$SSL_DIR"
+  if [[ "$(readlink -f "$cert_file" 2>/dev/null || true)" != "$(readlink -f "$SSL_DIR/fullchain.cer" 2>/dev/null || true)" ]]; then
+    install -m 0644 "$cert_file" "$SSL_DIR/fullchain.cer"
+  fi
+  if [[ "$(readlink -f "$key_file" 2>/dev/null || true)" != "$(readlink -f "$SSL_DIR/private.key" 2>/dev/null || true)" ]]; then
+    install -m 0600 "$key_file" "$SSL_DIR/private.key"
+  fi
+  chmod 600 "$SSL_DIR/private.key" || true
+  cert_matches_domain && cert_is_currently_valid
+}
+
 default_acme_email() {
   printf 'admin@%s' "$DOMAIN"
 }
@@ -1228,6 +1375,39 @@ install_cert_from_acme_cache() {
   cert_matches_domain && cert_is_currently_valid
 }
 
+restore_cert_from_known_locations() {
+  local cert key
+  local dirs=(
+    "$SSL_DIR"
+    "/root/.acme.sh/${DOMAIN}_ecc"
+    "/root/.acme.sh/${DOMAIN}"
+  )
+  local dir
+
+  for dir in "${dirs[@]}"; do
+    [[ -d "$dir" ]] || continue
+    for key in "$dir/private.key" "$dir/${DOMAIN}.key"; do
+      cert="$dir/fullchain.cer"
+      if install_cert_pair "$cert" "$key"; then
+        green "已复用本机已有证书：${cert}"
+        return 0
+      fi
+    done
+  done
+
+  if [[ -d "$BACKUP_ROOT" ]]; then
+    while IFS= read -r cert; do
+      key="$(dirname "$cert")/private.key"
+      if install_cert_pair "$cert" "$key"; then
+        green "已从脚本备份中恢复证书：${cert}"
+        return 0
+      fi
+    done < <(find "$BACKUP_ROOT" -type f -path "*/etc/ssl/${APP_NAME}/fullchain.cer" 2>/dev/null | sort -r)
+  fi
+
+  return 1
+}
+
 issue_cert() {
   mkdir -p "$SSL_DIR"
 
@@ -1235,6 +1415,10 @@ issue_cert() {
     green "检测到当前域名已有可用证书，跳过重新申请。"
     yellow "如需强制更新证书，请使用菜单 2。"
     chmod 600 "$SSL_DIR/private.key" || true
+    return 0
+  fi
+
+  if restore_cert_from_known_locations; then
     return 0
   fi
 
@@ -1251,14 +1435,28 @@ issue_cert() {
     exit 1
   fi
 
-  "$ACME_SH" --set-default-ca --server letsencrypt
-  "$ACME_SH" --issue -d "$DOMAIN" --standalone --keylength ec-256 --force
-  "$ACME_SH" --install-cert -d "$DOMAIN" --ecc \
+  "$ACME_SH" --set-default-ca --server letsencrypt || true
+  if ! "$ACME_SH" --issue -d "$DOMAIN" --standalone --keylength ec-256 --force; then
+    yellow "证书申请失败，正在尝试复用 acme.sh 缓存或脚本备份中的旧证书。"
+    if install_cert_from_acme_cache || restore_cert_from_known_locations; then
+      green "已恢复可用证书，继续安装。"
+      return 0
+    fi
+    red "证书申请失败且未找到可复用证书。"
+    red "如果是 Let's Encrypt exact set 限流，请等提示的 retry after 时间之后再重试，或临时换一个子域名。"
+    return 1
+  fi
+
+  if ! "$ACME_SH" --install-cert -d "$DOMAIN" --ecc \
     --fullchain-file "$SSL_DIR/fullchain.cer" \
     --key-file "$SSL_DIR/private.key" \
-    --reloadcmd "systemctl reload nginx || true"
+    --reloadcmd "systemctl reload nginx || true"; then
+    yellow "证书安装到 ${SSL_DIR} 失败，尝试复用本机已有证书。"
+    restore_cert_from_known_locations || return 1
+  fi
 
   chmod 600 "$SSL_DIR/private.key" || true
+  cert_matches_domain && cert_is_currently_valid
 }
 
 cleanup_generated_nginx_files() {
@@ -4513,11 +4711,18 @@ renew_cert() {
     return
   fi
 
-  "$ACME_SH" --renew -d "$DOMAIN" --ecc --force
-  "$ACME_SH" --install-cert -d "$DOMAIN" --ecc \
+  if ! "$ACME_SH" --renew -d "$DOMAIN" --ecc --force; then
+    yellow "证书续签失败，尝试继续使用现有证书或备份证书。"
+    if ! cert_matches_domain || ! cert_is_currently_valid; then
+      restore_cert_from_known_locations || return 1
+    fi
+  elif ! "$ACME_SH" --install-cert -d "$DOMAIN" --ecc \
     --fullchain-file "${SSL_DIR}/fullchain.cer" \
     --key-file "${SSL_DIR}/private.key" \
-    --reloadcmd "systemctl reload nginx || true"
+    --reloadcmd "systemctl reload nginx || true"; then
+    yellow "证书安装失败，尝试恢复旧证书。"
+    restore_cert_from_known_locations || return 1
+  fi
 
   if has_vless_install; then
     systemctl restart nginx
