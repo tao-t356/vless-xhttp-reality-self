@@ -2,7 +2,7 @@
 set -Eeuo pipefail
 
 APP_NAME="vless-xhttp-reality-self"
-APP_VERSION="0.18.7"
+APP_VERSION="0.18.8"
 
 NODE_NAME_VLESS="vless+xhttp-reality"
 NODE_NAME_HY2="hy2"
@@ -2721,7 +2721,7 @@ EOF
   if has_argo_install; then
     ensure_argo_quick_service
     resolve_argo_domain "0" || true
-    if [[ -n "${ARGO_DOMAIN:-}" ]] && wait_argo_ws_ready 4; then
+    if [[ -n "${ARGO_DOMAIN:-}" ]]; then
       name="$NODE_NAME_ARGO"
       proxies+=("$name")
       cat >> "$SUB_CLASH_YAML" <<EOF
@@ -3232,30 +3232,24 @@ measure_argo_latency_ms() {
   printf '%s\n' "$best"
 }
 
-validate_argo_ws_ready() {
+validate_argo_https_reachable() {
   local status
 
-  if [[ -z "${ARGO_DOMAIN:-}" || -z "${ARGO_WS_PATH:-}" ]]; then
+  if [[ -z "${ARGO_DOMAIN:-}" ]]; then
     return 1
   fi
 
-  status="$(curl -k -sS --http1.1 --connect-timeout 3 --max-time 8 \
-    -o /dev/null -w '%{http_code}' \
-    -H "Host: ${ARGO_DOMAIN}" \
-    -H "Connection: Upgrade" \
-    -H "Upgrade: websocket" \
-    -H "Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==" \
-    -H "Sec-WebSocket-Version: 13" \
-    "https://${ARGO_DOMAIN}${ARGO_WS_PATH}" 2>/dev/null || true)"
+  status="$(curl -k -sS --connect-timeout 3 --max-time 8 \
+    -o /dev/null -w '%{http_code}' "https://${ARGO_DOMAIN}/" 2>/dev/null || true)"
 
-  [[ "$status" == "101" ]]
+  [[ "$status" != "000" && -n "$status" ]]
 }
 
-wait_argo_ws_ready() {
+wait_argo_https_reachable() {
   local attempts="${1:-8}" i
 
   for i in $(seq 1 "$attempts"); do
-    if validate_argo_ws_ready; then
+    if validate_argo_https_reachable; then
       return 0
     fi
     sleep 2
@@ -3291,12 +3285,8 @@ build_argo_share_files() {
     return 1
   fi
 
-  if ! wait_argo_ws_ready 8; then
-    yellow "Argo 域名已获取，但 WebSocket 握手暂未就绪，已避免写入无效订阅。"
-    if [[ "$allow_existing_fallback" != "1" ]]; then
-      rm -f "$ARGO_SHARE_TXT" "$ARGO_SUB_RAW_TXT" "$ARGO_SUB_B64_TXT" "$ARGO_QR_PNG"
-    fi
-    return 1
+  if ! wait_argo_https_reachable 4; then
+    yellow "Argo 域名已获取，但 HTTPS 暂未探测到可达；仍会写入当前 Quick Tunnel 订阅。"
   fi
 
   uri="$(argo_uri)"
@@ -3454,11 +3444,6 @@ auto_tune_argo_core() {
     yellow "测试 ${protocol} + ${ip_label} ..."
     if ! restart_argo_with_tuning "$protocol" "$edge" 10; then
       yellow "  跳过：未获取到 trycloudflare.com 域名。"
-      continue
-    fi
-
-    if ! wait_argo_ws_ready 4; then
-      yellow "  跳过：WebSocket 握手未就绪。"
       continue
     fi
 

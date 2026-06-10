@@ -91,7 +91,7 @@
   - 本地 Xray 增加 VLESS-WS 入站
   - Cloudflare Quick Tunnel 转发到本机高位端口
   - 导出 VLESS-WS-TLS URI
-  - 智能订阅写入前会检查 WebSocket 握手，避免发布未就绪的临时域名
+  - 智能订阅使用当前 cloudflared 日志中的 Quick Tunnel 域名，HTTPS 探测仅作为提示
   - 安装 / 重装时自动优选 `quic/http2` 与 `IPv4/IPv6/auto`，用于测试 VPS 到 Cloudflare 边缘的延迟
 - 自动输出简洁节点信息：
   - VLESS URL

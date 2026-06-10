@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.18.8 - 2026-06-10
+
+- 撤销 Argo 自动优选中的 WebSocket `101` 强制门槛，避免 Quick Tunnel 被误判为未就绪
+- Argo 订阅恢复为拿到当前 `trycloudflare.com` 域名后立即写入，HTTPS 可达探测只作为提示
+- 自动优选重新按 HTTPS 请求耗时比较 `quic/http2` 与 IPv4/IPv6/auto 组合
+
 ## 0.18.7 - 2026-06-10
 
 - Argo 智能订阅写入前新增 WebSocket `101` 握手检测，避免发布未就绪或已失效的 Quick Tunnel 域名
