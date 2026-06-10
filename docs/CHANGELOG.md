@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.18.15 - 2026-06-10
+
+- VLESS + XHTTP-REALITY 恢复到第一版的连接形态：服务端、客户端 JSON 均不显式写 `xhttpSettings.mode`
+- VLESS 分享 URI 移除 `mode=` 参数，回到早期 `type=xhttp&path=...` 格式
+- 移除 VLESS Reality 侧 TCP Fast Open sockopt 以及 Clash / mihomo 订阅里的 VLESS `tfo` 字段，优先排除这些新增参数带来的延时波动
+
 ## 0.18.14 - 2026-06-10
 
 - Argo 自动刷新不再读取旧 journal 的最近日志或 `systemctl status` 兜底，避免 VPS 重启后把上一次的 `trycloudflare.com` 旧域名重新写回订阅

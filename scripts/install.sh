@@ -2,7 +2,7 @@
 set -Eeuo pipefail
 
 APP_NAME="vless-xhttp-reality-self"
-APP_VERSION="0.18.14"
+APP_VERSION="0.18.15"
 INSTALL_SCRIPT="/usr/local/bin/${APP_NAME}.sh"
 INSTALL_SCRIPT_URL="https://raw.githubusercontent.com/tao-t356/vless-xhttp-reality-self/main/scripts/install.sh"
 
@@ -11,7 +11,6 @@ NODE_NAME_HY2="hy2"
 NODE_NAME_ANYTLS="anytls"
 NODE_NAME_ARGO="argo"
 NODE_NAME_SS2022="ss2022"
-VLESS_XHTTP_MODE="stream-one"
 ARGO_CLIENT_FINGERPRINT="firefox"
 ARGO_WS_EARLY_DATA="2560"
 ARGO_WS_EARLY_DATA_HEADER="Sec-WebSocket-Protocol"
@@ -1762,7 +1761,6 @@ write_xray_config() {
       "streamSettings": {
         "network": "xhttp",
         "xhttpSettings": {
-          "mode": "$VLESS_XHTTP_MODE",
           "path": "$XHTTP_PATH"
         }
       },
@@ -1790,9 +1788,6 @@ write_xray_config() {
       "streamSettings": {
         "network": "raw",
         "security": "reality",
-        "sockopt": {
-          "tcpFastOpen": true
-        },
         "realitySettings": {
           "show": false,
           "target": "127.0.0.1:$TARGET_PORT",
@@ -1975,11 +1970,7 @@ build_client_files() {
       "streamSettings": {
         "network": "xhttp",
         "security": "reality",
-        "sockopt": {
-          "tcpFastOpen": true
-        },
         "xhttpSettings": {
-          "mode": "$VLESS_XHTTP_MODE",
           "path": "$XHTTP_PATH"
         },
         "realitySettings": {
@@ -1995,7 +1986,7 @@ build_client_files() {
 }
 EOF
 
-  uri="vless://${UUID}@${DOMAIN}:443?encryption=none&security=reality&sni=${e_sni}&fp=chrome&pbk=${e_pbk}&sid=${e_sid}&type=xhttp&mode=${VLESS_XHTTP_MODE}&path=${e_path}#${e_label}"
+  uri="vless://${UUID}@${DOMAIN}:443?encryption=none&security=reality&sni=${e_sni}&fp=chrome&pbk=${e_pbk}&sid=${e_sid}&type=xhttp&path=${e_path}#${e_label}"
 
   cat > "$SHARE_TXT" <<EOF
 domain: $DOMAIN
@@ -2903,7 +2894,6 @@ EOF
     tls: true
     udp: true
     xudp: true
-    tfo: true
     servername: $(yaml_quote "$DOMAIN")
     client-fingerprint: chrome
     reality-opts:
@@ -2911,7 +2901,6 @@ EOF
       short-id: $(yaml_quote "$SHORT_ID")
     xhttp-opts:
       path: $(yaml_quote "$XHTTP_PATH")
-      mode: ${VLESS_XHTTP_MODE}
       host: $(yaml_quote "$DOMAIN")
 EOF
   fi

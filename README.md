@@ -30,7 +30,7 @@
 - 默认一键安装会尝试安装 **XanMod / BBRv3** 内核；按 CPU 自动选择 x64v1/v2/v3 包，包不可用时自动跳过换内核，并继续应用 TCP/BBR 调优
 - BBR3 + FQ 调优吸收 vps-tcp-tune 的核心思路：按内存自动选择 TCP buffer，补充 `tcp_notsent_lowat`、`tcp_syncookies`、`tcp_max_tw_buckets`，并清理 `/etc/sysctl.conf` 中的冲突项
 - `443` 使用 REALITY
-- 内部通过 `fallback -> @xhttp`，XHTTP 默认使用低延时优先的 `stream-one`
+- 内部通过 `fallback -> @xhttp`，VLESS + XHTTP 沿用第一版默认参数：不显式写 `mode`，分享链接不带 `mode=`
 - 支持额外启用 **Hysteria2 / 随机高位 UDP 端口**
 - Hysteria2 复用同一域名和证书
 - Hysteria2 支持可选 **obfs(salamander)**
