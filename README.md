@@ -83,7 +83,7 @@
 - Shadowsocks-2022 默认走“轻量兼容备用”导出：
   - mihomo 独立 systemd 服务
   - 随机高位 TCP+UDP 端口，避免占用 `443`
-  - 使用 `2022-blake3-aes-256-gcm` 与 32 字节 base64 密码
+  - 自动按 CPU 选择 `2022-blake3-aes-128-gcm` 或 `2022-blake3-chacha20-poly1305`
   - Clash / mihomo 订阅默认启用 `tfo` 与 IPv4 优先
   - 导出完整 mihomo / Clash YAML 与标准 `ss://` URI
 - Argo 默认走“临时隧道优先”导出：
@@ -91,6 +91,7 @@
   - 本地 Xray 增加 VLESS-WS 入站
   - Cloudflare Quick Tunnel 转发到本机高位端口
   - 导出 VLESS-WS-TLS URI
+  - 智能订阅写入前会检查 WebSocket 握手，避免发布未就绪的临时域名
   - 安装 / 重装时自动优选 `quic/http2` 与 `IPv4/IPv6/auto`，用于测试 VPS 到 Cloudflare 边缘的延迟
 - 自动输出简洁节点信息：
   - VLESS URL

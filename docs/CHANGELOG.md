@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.18.7 - 2026-06-10
+
+- Argo 智能订阅写入前新增 WebSocket `101` 握手检测，避免发布未就绪或已失效的 Quick Tunnel 域名
+- Argo Clash / mihomo 订阅固定 `alpn: http/1.1`，并补充 `skip-cert-verify: false` 与 WebSocket early-data 参数
+- Shadowsocks-2022 新装 / 重置密码时自动按 CPU 指令集选择 cipher：有 AES 加速用 `2022-blake3-aes-128-gcm`，否则用 `2022-blake3-chacha20-poly1305`
+- 状态页新增当前 Shadowsocks-2022 cipher 输出
+- 移除 VLESS XHTTP 订阅里的并发复用限制，避免压低多线程测速结果
+
 ## 0.18.6 - 2026-06-10
 
 - VLESS + XHTTP 默认模式从 `stream-one` 调整为吞吐优先的 `stream-up`

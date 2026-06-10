@@ -2,7 +2,7 @@
 set -Eeuo pipefail
 
 APP_NAME="vless-xhttp-reality-self"
-APP_VERSION="0.18.6"
+APP_VERSION="0.18.7"
 
 NODE_NAME_VLESS="vless+xhttp-reality"
 NODE_NAME_HY2="hy2"
@@ -10,6 +10,9 @@ NODE_NAME_ANYTLS="anytls"
 NODE_NAME_ARGO="argo"
 NODE_NAME_SS2022="ss2022"
 VLESS_XHTTP_MODE="stream-up"
+ARGO_WS_ALPN="http/1.1"
+ARGO_WS_EARLY_DATA="2560"
+ARGO_WS_EARLY_DATA_HEADER="Sec-WebSocket-Protocol"
 
 STATE_DIR="/etc/${APP_NAME}"
 STATE_FILE="${STATE_DIR}/install.env"
@@ -294,6 +297,7 @@ save_state() {
       printf 'ANYTLS_TLS_SNI=%q\n' "$ANYTLS_TLS_SNI"
       printf 'SS2022_ENABLED=%q\n' "$SS2022_ENABLED"
       printf 'SS2022_PORT=%q\n' "$SS2022_PORT"
+      printf 'SS2022_CIPHER=%q\n' "$SS2022_CIPHER"
       printf 'SS2022_PASSWORD=%q\n' "$SS2022_PASSWORD"
       printf 'SS2022_SERVER_ADDR=%q\n' "$SS2022_SERVER_ADDR"
       printf 'SUB_ENABLED=%q\n' "$SUB_ENABLED"
@@ -1655,13 +1659,15 @@ ss2022_uri() {
 }
 
 argo_uri() {
-  local e_sni e_host e_path e_label
+  local e_alpn e_early_header e_sni e_host e_path e_label
   e_sni="$(urlenc "$ARGO_DOMAIN")"
   e_host="$(urlenc "$ARGO_DOMAIN")"
   e_path="$(urlenc "$ARGO_WS_PATH")"
+  e_alpn="$(urlenc "$ARGO_WS_ALPN")"
+  e_early_header="$(urlenc "$ARGO_WS_EARLY_DATA_HEADER")"
   e_label="$(urlenc "$NODE_NAME_ARGO")"
-  printf 'vless://%s@%s:443?encryption=none&security=tls&sni=%s&fp=chrome&type=ws&host=%s&path=%s#%s' \
-    "$ARGO_UUID" "$ARGO_DOMAIN" "$e_sni" "$e_host" "$e_path" "$e_label"
+  printf 'vless://%s@%s:443?encryption=none&security=tls&sni=%s&fp=chrome&alpn=%s&type=ws&host=%s&path=%s&max_early_data=%s&early_data_header_name=%s#%s' \
+    "$ARGO_UUID" "$ARGO_DOMAIN" "$e_sni" "$e_alpn" "$e_host" "$e_path" "$ARGO_WS_EARLY_DATA" "$e_early_header" "$e_label"
 }
 
 calc_cert_pin_sha256() {
@@ -1890,8 +1896,35 @@ generate_anytls_password() {
   ANYTLS_PASSWORD="$(generate_alnum_secret 24)"
 }
 
+cpu_has_aes_accel() {
+  if [[ -r /proc/cpuinfo ]] && grep -qiE '(^flags|^Features)[[:space:]]*:.*(^|[[:space:]])aes($|[[:space:]])' /proc/cpuinfo; then
+    return 0
+  fi
+  return 1
+}
+
+select_ss2022_cipher() {
+  if cpu_has_aes_accel; then
+    SS2022_CIPHER="2022-blake3-aes-128-gcm"
+  else
+    SS2022_CIPHER="2022-blake3-chacha20-poly1305"
+  fi
+}
+
+ss2022_key_bytes() {
+  case "${SS2022_CIPHER:-}" in
+    2022-blake3-aes-128-gcm)
+      printf '16'
+      ;;
+    *)
+      printf '32'
+      ;;
+  esac
+}
+
 generate_ss2022_password() {
-  SS2022_PASSWORD="$(openssl rand -base64 32)"
+  select_ss2022_cipher
+  SS2022_PASSWORD="$(openssl rand -base64 "$(ss2022_key_bytes)")"
 }
 
 resolve_anytls_server_addr() {
@@ -2622,8 +2655,6 @@ EOF
       path: $(yaml_quote "$XHTTP_PATH")
       mode: ${VLESS_XHTTP_MODE}
       host: $(yaml_quote "$DOMAIN")
-      reuse-settings:
-        max-concurrency: "1"
 EOF
   fi
 
@@ -2690,7 +2721,7 @@ EOF
   if has_argo_install; then
     ensure_argo_quick_service
     resolve_argo_domain "0" || true
-    if [[ -n "${ARGO_DOMAIN:-}" ]]; then
+    if [[ -n "${ARGO_DOMAIN:-}" ]] && wait_argo_ws_ready 4; then
       name="$NODE_NAME_ARGO"
       proxies+=("$name")
       cat >> "$SUB_CLASH_YAML" <<EOF
@@ -2703,12 +2734,17 @@ EOF
     network: ws
     tls: true
     udp: true
+    alpn:
+      - $(yaml_quote "$ARGO_WS_ALPN")
     servername: $(yaml_quote "$ARGO_DOMAIN")
     client-fingerprint: chrome
+    skip-cert-verify: false
     ws-opts:
       path: $(yaml_quote "$ARGO_WS_PATH")
       headers:
         Host: $(yaml_quote "$ARGO_DOMAIN")
+      max-early-data: ${ARGO_WS_EARLY_DATA}
+      early-data-header-name: $(yaml_quote "$ARGO_WS_EARLY_DATA_HEADER")
 EOF
     fi
   fi
@@ -3196,6 +3232,38 @@ measure_argo_latency_ms() {
   printf '%s\n' "$best"
 }
 
+validate_argo_ws_ready() {
+  local status
+
+  if [[ -z "${ARGO_DOMAIN:-}" || -z "${ARGO_WS_PATH:-}" ]]; then
+    return 1
+  fi
+
+  status="$(curl -k -sS --http1.1 --connect-timeout 3 --max-time 8 \
+    -o /dev/null -w '%{http_code}' \
+    -H "Host: ${ARGO_DOMAIN}" \
+    -H "Connection: Upgrade" \
+    -H "Upgrade: websocket" \
+    -H "Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==" \
+    -H "Sec-WebSocket-Version: 13" \
+    "https://${ARGO_DOMAIN}${ARGO_WS_PATH}" 2>/dev/null || true)"
+
+  [[ "$status" == "101" ]]
+}
+
+wait_argo_ws_ready() {
+  local attempts="${1:-8}" i
+
+  for i in $(seq 1 "$attempts"); do
+    if validate_argo_ws_ready; then
+      return 0
+    fi
+    sleep 2
+  done
+
+  return 1
+}
+
 restart_argo_with_tuning() {
   local protocol="$1" edge_ip_version="$2" domain_attempts="${3:-20}"
 
@@ -3217,6 +3285,14 @@ build_argo_share_files() {
 
   if [[ -z "${ARGO_DOMAIN:-}" ]]; then
     yellow "暂未从 cloudflared 日志中获取到 Argo 域名。"
+    if [[ "$allow_existing_fallback" != "1" ]]; then
+      rm -f "$ARGO_SHARE_TXT" "$ARGO_SUB_RAW_TXT" "$ARGO_SUB_B64_TXT" "$ARGO_QR_PNG"
+    fi
+    return 1
+  fi
+
+  if ! wait_argo_ws_ready 8; then
+    yellow "Argo 域名已获取，但 WebSocket 握手暂未就绪，已避免写入无效订阅。"
     if [[ "$allow_existing_fallback" != "1" ]]; then
       rm -f "$ARGO_SHARE_TXT" "$ARGO_SUB_RAW_TXT" "$ARGO_SUB_B64_TXT" "$ARGO_QR_PNG"
     fi
@@ -3378,6 +3454,11 @@ auto_tune_argo_core() {
     yellow "测试 ${protocol} + ${ip_label} ..."
     if ! restart_argo_with_tuning "$protocol" "$edge" 10; then
       yellow "  跳过：未获取到 trycloudflare.com 域名。"
+      continue
+    fi
+
+    if ! wait_argo_ws_ready 4; then
+      yellow "  跳过：WebSocket 握手未就绪。"
       continue
     fi
 
@@ -4014,6 +4095,7 @@ show_status() {
   echo "hy2_port     : ${HY2_PORT:-unknown}"
   echo "anytls_port  : ${ANYTLS_PORT:-unknown}"
   echo "ss2022_port  : ${SS2022_PORT:-unknown}"
+  echo "ss2022_cipher: ${SS2022_CIPHER:-unknown}"
   echo "sub_port     : ${SUB_PORT:-unknown}"
   echo "argo_local   : ${ARGO_LOCAL_PORT:-unknown}"
   echo "argo_domain  : ${ARGO_DOMAIN:-pending}"
