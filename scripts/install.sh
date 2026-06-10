@@ -75,6 +75,7 @@ SUBSCRIPTION_DIR="${STATE_DIR}/subscription"
 SUB_URI_RAW_TXT="${SUBSCRIPTION_DIR}/raw.txt"
 SUB_URI_B64_TXT="${SUBSCRIPTION_DIR}/base64.txt"
 SUB_CLASH_YAML="${SUBSCRIPTION_DIR}/clash.yaml"
+SUB_CLASH_STABLE_YAML="${SUBSCRIPTION_DIR}/clash-stable.yaml"
 SUB_INDEX_HTML="${SUBSCRIPTION_DIR}/index.html"
 SUB_SERVER_SCRIPT="/usr/local/bin/${APP_NAME}-subscription-server.py"
 SUB_SERVICE="${APP_NAME}-subscription.service"
@@ -2873,6 +2874,13 @@ append_clash_proxy_names() {
   done
 }
 
+append_clash_stable_proxy_names() {
+  local name
+  for name in "$@"; do
+    printf '      - %s\n' "$(yaml_quote "$name")" >> "$SUB_CLASH_STABLE_YAML"
+  done
+}
+
 build_subscription_clash_yaml() {
   local proxies=()
   local name
@@ -2906,8 +2914,7 @@ EOF
     server: $(yaml_quote "$DOMAIN")
     port: 443
     uuid: $(yaml_quote "$UUID")
-    encryption: "none"
-    flow: ""
+    encryption: ""
     network: xhttp
     tls: true
     udp: true
@@ -2997,7 +3004,7 @@ EOF
     server: $(yaml_quote "$ARGO_DOMAIN")
     port: 443
     uuid: $(yaml_quote "$ARGO_UUID")
-    encryption: "none"
+    encryption: ""
     network: ws
     tls: true
     udp: true
@@ -3023,9 +3030,93 @@ proxy-groups:
   - name: PROXY
     type: select
     proxies:
+      - AUTO
 EOF
   append_clash_proxy_names "${proxies[@]}"
   cat >> "$SUB_CLASH_YAML" <<EOF
+      - DIRECT
+  - name: AUTO
+    type: url-test
+    url: http://www.gstatic.com/generate_204
+    interval: 300
+    tolerance: 50
+    proxies:
+EOF
+  append_clash_proxy_names "${proxies[@]}"
+  cat >> "$SUB_CLASH_YAML" <<EOF
+
+rules:
+  - GEOIP,CN,DIRECT
+  - MATCH,PROXY
+EOF
+}
+
+build_subscription_clash_stable_yaml() {
+  local proxies=()
+  local name
+
+  mkdir -p "$SUBSCRIPTION_DIR"
+  rm -f "$SUB_CLASH_STABLE_YAML"
+
+  cat > "$SUB_CLASH_STABLE_YAML" <<EOF
+mixed-port: 7890
+allow-lan: false
+mode: rule
+log-level: info
+ipv6: true
+
+dns:
+  enable: true
+  ipv6: true
+  enhanced-mode: fake-ip
+  nameserver:
+    - https://1.1.1.1/dns-query
+    - https://8.8.8.8/dns-query
+
+proxies:
+EOF
+
+  if has_argo_install; then
+    ensure_argo_quick_service
+    resolve_argo_domain "0" || true
+    if [[ -n "${ARGO_DOMAIN:-}" ]]; then
+      name="$NODE_NAME_ARGO"
+      proxies+=("$name")
+      cat >> "$SUB_CLASH_STABLE_YAML" <<EOF
+  - name: $(yaml_quote "$name")
+    type: vless
+    server: $(yaml_quote "$ARGO_DOMAIN")
+    port: 443
+    uuid: $(yaml_quote "$ARGO_UUID")
+    encryption: ""
+    network: ws
+    tls: true
+    udp: true
+    servername: $(yaml_quote "$ARGO_DOMAIN")
+    client-fingerprint: $(yaml_quote "$ARGO_CLIENT_FINGERPRINT")
+    skip-cert-verify: false
+    ws-opts:
+      path: $(yaml_quote "$ARGO_WS_PATH")
+      headers:
+        Host: $(yaml_quote "$ARGO_DOMAIN")
+EOF
+    fi
+  fi
+
+  if [[ "${#proxies[@]}" -eq 0 ]]; then
+    rm -f "$SUB_CLASH_STABLE_YAML"
+    return 1
+  fi
+
+  cat >> "$SUB_CLASH_STABLE_YAML" <<EOF
+
+proxy-groups:
+  - name: PROXY
+    type: select
+    proxies:
+EOF
+  append_clash_stable_proxy_names "${proxies[@]}"
+  cat >> "$SUB_CLASH_STABLE_YAML" <<EOF
       - DIRECT
 
 rules:
@@ -3060,6 +3151,7 @@ build_subscription_index_html() {
     <p>主订阅链接会按客户端 User-Agent 自动返回 Clash/mihomo YAML 或通用 Base64 URI。</p>
     <p><code>${url}</code></p>
     <a href="${url}?target=clash">Clash / mihomo YAML</a>
+    <a href="${url}?target=clash-stable">Clash Stable / Argo Only</a>
     <a href="${url}?target=v2rayn">v2rayN / Base64 URI</a>
     <a href="${url}?target=raw">Raw URI</a>
   </main>
@@ -3085,6 +3177,9 @@ TARGETS = {
     "clash": ("clash.yaml", "text/yaml; charset=utf-8"),
     "mihomo": ("clash.yaml", "text/yaml; charset=utf-8"),
     "stash": ("clash.yaml", "text/yaml; charset=utf-8"),
+    "stable": ("clash-stable.yaml", "text/yaml; charset=utf-8"),
+    "clash-stable": ("clash-stable.yaml", "text/yaml; charset=utf-8"),
+    "mihomo-stable": ("clash-stable.yaml", "text/yaml; charset=utf-8"),
     "raw": ("raw.txt", "text/plain; charset=utf-8"),
     "base64": ("base64.txt", "text/plain; charset=utf-8"),
     "v2rayn": ("base64.txt", "text/plain; charset=utf-8"),
@@ -3236,6 +3331,7 @@ build_subscription_payload_files() {
 
   base64 -w 0 < "$SUB_URI_RAW_TXT" > "$SUB_URI_B64_TXT"
   build_subscription_clash_yaml
+  build_subscription_clash_stable_yaml || true
   build_subscription_index_html
 }
 

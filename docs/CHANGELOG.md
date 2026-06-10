@@ -5,7 +5,9 @@
 - Clash / mihomo VLESS + XHTTP-REALITY 节点显式补充 `alpn: [h2]`，贴合 mihomo XHTTP 默认 H2 形态，减少 Clash Verge 内核协商不一致时“导入后不通”的概率
 - 修复旧安装状态未保存 `HY2_TLS_SNI` 时，刷新 Clash / mihomo 订阅会导出 `sni: ""` 的问题；加载旧状态时会自动回填为当前域名
 - 状态兼容逻辑会为旧安装回填缺失的 HY2 / AnyTLS / Shadowsocks-2022 连接地址字段，避免订阅刷新继续带出空字段
-- Clash / mihomo VLESS + XHTTP-REALITY YAML 贴近 mihomo 示例，显式输出 `encryption: "none"`、`flow: ""` 与 `packet-encoding: xudp`
+- Clash / mihomo VLESS + XHTTP-REALITY YAML 贴近 mihomo 示例，显式输出 `encryption: ""` 与 `packet-encoding: xudp`
+- Clash / mihomo 智能订阅新增 `AUTO` 测速组，并把 `PROXY` 默认入口改为 `AUTO`，避免客户端默认一直选中第一个不兼容或不可达节点
+- 智能订阅新增 `target=clash-stable` / `target=stable`，只发布兼容性更高的 Argo / VLESS-WS 节点，便于 Clash Verge 先恢复基础可用性
 
 ## 0.18.18 - 2026-06-10
 
