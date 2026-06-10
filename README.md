@@ -296,6 +296,7 @@ bash <(curl -fsSL https://raw.githubusercontent.com/tao-t356/vless-xhttp-reality
 - 智能订阅的自动识别基于客户端 `User-Agent`；识别不准时请使用 `?target=...` 强制指定
 - Clash Verge / mihomo 使用 VLESS + XHTTP-REALITY 时需要较新的 mihomo 内核；如果导入后节点存在但不通，请先在 Clash Verge 中更新 / 切换到支持 `network: xhttp` 的 mihomo 内核，并使用 `?target=clash` 订阅链接
 - 智能订阅服务监听随机高位 HTTPS 端口，需要手动放行服务器防火墙和云安全组
+- Clash / mihomo 订阅里的 Hysteria2 必须带有效 `sni`；旧安装刷新订阅后如果仍看到 `sni: ""`，请先执行菜单 `5) 重启服务` 或 `3) 查看节点信息 / URL / 二维码` 重新生成订阅
 - Argo 使用 Cloudflare Quick Tunnel，`trycloudflare.com` 域名不是稳定域名，服务重启或重装后可能变化
 - 当前节点信息输出偏向 SSH 终端展示
 

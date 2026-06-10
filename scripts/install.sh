@@ -284,6 +284,25 @@ load_state() {
   [[ -f "$STATE_FILE" ]] || return 1
   # shellcheck disable=SC1090
   source "$STATE_FILE"
+  normalize_loaded_state
+}
+
+normalize_loaded_state() {
+  [[ -n "${DOMAIN:-}" ]] || return 0
+
+  if [[ "${HY2_ENABLED:-0}" == "1" ]]; then
+    [[ -n "${HY2_SERVER_ADDR:-}" ]] || HY2_SERVER_ADDR="$DOMAIN"
+    [[ -n "${HY2_TLS_SNI:-}" ]] || HY2_TLS_SNI="$DOMAIN"
+  fi
+
+  if [[ "${ANYTLS_ENABLED:-0}" == "1" ]]; then
+    [[ -n "${ANYTLS_SERVER_ADDR:-}" ]] || ANYTLS_SERVER_ADDR="$DOMAIN"
+    [[ -n "${ANYTLS_TLS_SNI:-}" ]] || ANYTLS_TLS_SNI="$DOMAIN"
+  fi
+
+  if [[ "${SS2022_ENABLED:-0}" == "1" ]]; then
+    [[ -n "${SS2022_SERVER_ADDR:-}" ]] || SS2022_SERVER_ADDR="$DOMAIN"
+  fi
 }
 
 has_vless_install() {
@@ -331,6 +350,7 @@ save_state() {
       printf 'HY2_MASQUERADE_URL=%q\n' "$HY2_MASQUERADE_URL"
       printf 'HY2_SERVER_ADDR=%q\n' "$HY2_SERVER_ADDR"
       printf 'HY2_PORT_RANGE=%q\n' "$HY2_PORT_RANGE"
+      printf 'HY2_TLS_SNI=%q\n' "$HY2_TLS_SNI"
       printf 'ANYTLS_ENABLED=%q\n' "$ANYTLS_ENABLED"
       printf 'ANYTLS_PORT=%q\n' "$ANYTLS_PORT"
       printf 'ANYTLS_PASSWORD=%q\n' "$ANYTLS_PASSWORD"
@@ -2886,11 +2906,12 @@ EOF
     server: $(yaml_quote "$DOMAIN")
     port: 443
     uuid: $(yaml_quote "$UUID")
-    encryption: none
+    encryption: "none"
+    flow: ""
     network: xhttp
     tls: true
     udp: true
-    xudp: true
+    packet-encoding: xudp
     servername: $(yaml_quote "$DOMAIN")
     alpn:
       - h2
@@ -2976,7 +2997,7 @@ EOF
     server: $(yaml_quote "$ARGO_DOMAIN")
     port: 443
     uuid: $(yaml_quote "$ARGO_UUID")
-    encryption: none
+    encryption: "none"
     network: ws
     tls: true
     udp: true
