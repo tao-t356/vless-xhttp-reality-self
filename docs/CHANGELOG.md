@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.19.5 - 2026-06-11
+
+- IPv6 栈可用时，公开 sing-box 入站改为 `::` 双栈监听，并写入 `net.ipv6.bindv6only = 0`；IPv4-only 系统仍保留 `0.0.0.0`
+- 智能订阅 HTTPS 服务改为 IPv6 双栈 socket，`AAAA` 解析到 VPS 时也能正常拉取订阅
+- README 补充启用 AAAA 后需要放行 443、订阅高位端口和各协议高位端口的 IPv6 入站规则
+
 ## 0.19.4 - 2026-06-11
 
 - 证书签发 / 续签前新增 A/AAAA 解析预检；检测到 AAAA 时会确认其指向当前 VPS 的全局 IPv6
