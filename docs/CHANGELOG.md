@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.19.3 - 2026-06-11
+
+- 安装摘要文案调整为按协议说明关键行为，明确 Argo 订阅连接地址固定为 `www.visa.com:443`、SNI / Host 使用当前 `trycloudflare.com`
+- `sing-box` 已安装时只在首次检测到后打印一次版本信息，避免多协议安装时反复刷屏
+- BBRv3 提示改为“尝试安装”，失败时继续协议安装，和脚本实际行为保持一致
+
 ## 0.19.2 - 2026-06-11
 
 - Argo / Quick Tunnel 节点导出时固定连接地址为 `www.visa.com:443`，同时保留当前 `trycloudflare.com` 作为 TLS SNI 与 WebSocket Host

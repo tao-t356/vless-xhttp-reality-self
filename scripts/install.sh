@@ -2,7 +2,7 @@
 set -Eeuo pipefail
 
 APP_NAME="vless-xhttp-reality-self"
-APP_VERSION="0.19.2"
+APP_VERSION="0.19.3"
 INSTALL_SCRIPT="/usr/local/bin/${APP_NAME}.sh"
 INSTALL_SCRIPT_URL="https://raw.githubusercontent.com/tao-t356/vless-xhttp-reality-self/main/scripts/install.sh"
 
@@ -191,6 +191,7 @@ ARGO_DOMAIN=""
 ARGO_PROTOCOL="http2"
 ARGO_EDGE_IP_VERSION="auto"
 BBRV3_REBOOT_REQUIRED="0"
+SING_BOX_VERSION_PRINTED="0"
 AUTO_ROLLBACK_ARMED="0"
 ROLLBACK_IN_PROGRESS="0"
 
@@ -1461,7 +1462,7 @@ sing_box_cmd() {
 }
 
 install_sing_box() {
-  local bin
+  local bin version_line
 
   if ! bin="$(sing_box_cmd 2>/dev/null)"; then
     yellow "正在安装 sing-box..."
@@ -1475,7 +1476,13 @@ install_sing_box() {
   fi
 
   SING_BOX_BIN="$bin"
-  "$SING_BOX_BIN" version | head -n 1 || true
+  if [[ "${SING_BOX_VERSION_PRINTED:-0}" != "1" ]]; then
+    version_line="$("$SING_BOX_BIN" version | head -n 1 || true)"
+    if [[ -n "$version_line" ]]; then
+      green "sing-box 已就绪：${version_line}"
+    fi
+    SING_BOX_VERSION_PRINTED="1"
+  fi
 }
 
 install_xray() {
@@ -3949,7 +3956,7 @@ edgeIpVersion: ${ARGO_EDGE_IP_VERSION:-auto}
 uuid: ${ARGO_UUID}
 wsPath: ${ARGO_WS_PATH}
 client: VLESS over WebSocket + TLS
-note: Quick Tunnel 域名是临时域名，cloudflared 重启后可能变化。
+note: 客户端连接地址固定为 ${ARGO_EDGE_SERVER}:443；SNI / Host 使用当前 Quick Tunnel 域名。
 
 === Argo VLESS-WS URI ===
 $uri
@@ -3991,7 +3998,7 @@ install_argo() {
   fi
 
   yellow "将安装 / 重装 Argo（Cloudflare Quick Tunnel + VLESS-WS）"
-  yellow "Quick Tunnel 不需要 Cloudflare 账号，但 trycloudflare.com 域名重启后可能变化。"
+  yellow "订阅连接地址固定为 ${ARGO_EDGE_SERVER}:443；SNI / Host 使用当前 trycloudflare.com。"
   backup_existing_files
   arm_auto_rollback
   install_packages
@@ -5078,9 +5085,9 @@ full_install() {
   if [[ "$INSTALL_WANT_VLESS" == "1" ]]; then
     systemctl stop "$SING_BOX_SERVICE" 2>/dev/null || true
     determine_install_mode
-    yellow "警告：此操作会覆盖 ${SING_BOX_CFG}"
-    yellow "VLESS 将使用 TCP + REALITY，由 sing-box 统一承载。"
-    yellow "Nginx 模式：${INSTALL_MODE}"
+    yellow "将重新生成 ${SING_BOX_CFG}（会覆盖旧配置）。"
+    yellow "VLESS：TCP + REALITY，由 sing-box 统一承载。"
+    yellow "Nginx 伪装站模式：${INSTALL_MODE}"
     if [[ "$INSTALL_MODE" == "migrate" ]]; then
       yellow "将尝试把现有 Nginx 的 443 站点迁移到 127.0.0.1:${TARGET_PORT}"
     else
@@ -5089,28 +5096,28 @@ full_install() {
   fi
 
   if [[ "$INSTALL_WANT_HY2" == "1" ]]; then
-    yellow "将安装 / 重装 Hysteria2（sing-box 服务端核心，随机高位 UDP 端口）"
-    yellow "将按严格证书模式使用域名证书与高位 UDP 端口"
+    yellow "Hysteria2：sing-box 入站，随机高位 UDP 端口（需要放行 UDP）。"
+    yellow "将使用域名证书，并为 Clash / mihomo 订阅写入 HY2 带宽字段。"
   fi
 
   if [[ "$INSTALL_WANT_ANYTLS" == "1" ]]; then
-    yellow "将安装 / 重装 AnyTLS（sing-box 服务端核心，随机高位 TCP 端口）"
-    yellow "AnyTLS 将导出 mihomo / Clash YAML，并写入智能订阅（客户端兼容性以实际内核为准）"
+    yellow "AnyTLS：sing-box 入站，随机高位 TCP 端口。"
+    yellow "将导出 Clash / mihomo YAML，并写入智能订阅。"
   fi
 
   if [[ "$INSTALL_WANT_ARGO" == "1" ]]; then
-    yellow "将安装 / 重装 Argo（Cloudflare Quick Tunnel + VLESS-WS）"
-    yellow "Quick Tunnel 不需要 Cloudflare 账号，但 trycloudflare.com 域名重启后可能变化。"
+    yellow "Argo：Cloudflare Quick Tunnel + VLESS-WS，本地后端为 sing-box。"
+    yellow "订阅连接地址固定为 ${ARGO_EDGE_SERVER}:443；SNI / Host 使用当前 trycloudflare.com。"
   fi
 
   if [[ "$INSTALL_WANT_SS2022" == "1" ]]; then
-    yellow "将安装 / 重装 Shadowsocks-2022（sing-box 服务端核心，随机高位 TCP/UDP 端口）"
-    yellow "Shadowsocks-2022 将导出 ss:// 链接与 mihomo / Clash YAML，并写入智能订阅。"
+    yellow "Shadowsocks-2022：sing-box 入站，随机高位 TCP/UDP 端口。"
+    yellow "将导出 ss:// 链接、Clash / mihomo YAML，并写入智能订阅。"
   fi
 
   if [[ "${INSTALL_WANT_BBRV3:-0}" == "1" ]]; then
-    yellow "将强制安装 XanMod x64v3 / BBRv3 内核。"
-    yellow "新内核需要重启 VPS 后才会真正生效，旧内核会保留用于回退。"
+    yellow "将尝试安装 XanMod / BBRv3 内核；失败时继续安装协议。"
+    yellow "如安装成功，新内核需要重启 VPS 后才会真正生效。"
   fi
 
   backup_existing_files
