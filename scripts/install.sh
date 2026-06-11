@@ -2,7 +2,7 @@
 set -Eeuo pipefail
 
 APP_NAME="vless-xhttp-reality-self"
-APP_VERSION="0.19.5"
+APP_VERSION="0.19.6"
 INSTALL_SCRIPT="/usr/local/bin/${APP_NAME}.sh"
 INSTALL_SCRIPT_URL="https://raw.githubusercontent.com/tao-t356/vless-xhttp-reality-self/main/scripts/install.sh"
 
@@ -171,6 +171,7 @@ HY2_OBFS_ENABLED="0"
 HY2_OBFS_PASSWORD=""
 HY2_MASQUERADE_URL="https://maimai.sega.jp"
 HY2_SERVER_ADDR=""
+HY2_TLS_SNI=""
 HY2_PORT_RANGE=""
 ANYTLS_ENABLED="0"
 ANYTLS_PORT=""
@@ -369,6 +370,95 @@ has_argo_install() {
 
 has_sing_box_protocol_install() {
   has_vless_install || has_hy2_install || has_anytls_install || has_ss2022_install || has_argo_install
+}
+
+clear_vless_state_for_profile() {
+  UUID=""
+  XHTTP_PATH=""
+  SHORT_ID=""
+  PRIVATE_KEY=""
+  PUBLIC_KEY=""
+  rm -f "$CLIENT_JSON" "$SHARE_TXT" "$SUB_RAW_TXT" "$SUB_B64_TXT" "$NODE_QR_PNG"
+  cleanup_generated_nginx_files
+}
+
+clear_hy2_state_for_profile() {
+  clear_hy2_port_hopping_rules
+  systemctl disable --now "$HY2_SERVICE" >/dev/null 2>&1 || true
+  rm -rf /etc/hysteria
+  rm -f "$HY2_CLIENT_YAML" "$HY2_CLIENT_OFFICIAL_YAML" "$HY2_CLIENT_SINGBOX_JSON" "$HY2_SHARE_TXT" "$HY2_SUB_RAW_TXT" "$HY2_SUB_NOHOP_RAW_TXT" "$HY2_SUB_B64_TXT" "$HY2_QR_PNG"
+  HY2_ENABLED="0"
+  HY2_PORT=""
+  HY2_PORT_RANGE=""
+  HY2_PASSWORD=""
+  HY2_OBFS_ENABLED="0"
+  HY2_OBFS_PASSWORD=""
+  HY2_SERVER_ADDR=""
+  HY2_TLS_SNI=""
+}
+
+clear_anytls_state_for_profile() {
+  systemctl disable --now "$MIHOMO_ANYTLS_SERVICE" >/dev/null 2>&1 || true
+  rm -rf "$MIHOMO_ANYTLS_DIR"
+  rm -f "/etc/systemd/system/${MIHOMO_ANYTLS_SERVICE}" "$ANYTLS_CLIENT_YAML" "$ANYTLS_SHARE_TXT" "$ANYTLS_SUB_RAW_TXT" "$ANYTLS_SUB_B64_TXT" "$ANYTLS_QR_PNG"
+  ANYTLS_ENABLED="0"
+  ANYTLS_PORT=""
+  ANYTLS_PASSWORD=""
+  ANYTLS_SERVER_ADDR=""
+  ANYTLS_TLS_SNI=""
+}
+
+clear_ss2022_state_for_profile() {
+  systemctl disable --now "$MIHOMO_SS2022_SERVICE" >/dev/null 2>&1 || true
+  rm -rf "$MIHOMO_SS2022_DIR"
+  rm -f "/etc/systemd/system/${MIHOMO_SS2022_SERVICE}" "$SS2022_CLIENT_YAML" "$SS2022_SHARE_TXT" "$SS2022_SUB_RAW_TXT" "$SS2022_SUB_B64_TXT" "$SS2022_QR_PNG"
+  SS2022_ENABLED="0"
+  SS2022_PORT=""
+  SS2022_PASSWORD=""
+  SS2022_SERVER_ADDR=""
+}
+
+clear_argo_state_for_profile() {
+  systemctl disable --now "$ARGO_REFRESH_PATH" "$ARGO_REFRESH_TIMER" "$ARGO_REFRESH_SERVICE" "$ARGO_SERVICE" >/dev/null 2>&1 || true
+  rm -f "/etc/systemd/system/${ARGO_SERVICE}" "/etc/systemd/system/${ARGO_REFRESH_SERVICE}" "/etc/systemd/system/${ARGO_REFRESH_TIMER}" "/etc/systemd/system/${ARGO_REFRESH_PATH}" \
+    "$ARGO_SHARE_TXT" "$ARGO_SUB_RAW_TXT" "$ARGO_SUB_B64_TXT" "$ARGO_QR_PNG" "$ARGO_BOOT_LOG"
+  ARGO_ENABLED="0"
+  ARGO_LOCAL_PORT=""
+  ARGO_UUID=""
+  ARGO_WS_PATH=""
+  ARGO_DOMAIN=""
+  ARGO_PROTOCOL="http2"
+  ARGO_EDGE_IP_VERSION="auto"
+}
+
+apply_install_profile_selection() {
+  local removed=0
+
+  if [[ "$INSTALL_WANT_VLESS" != "1" && ( -n "${UUID:-}" || -n "${PUBLIC_KEY:-}" ) ]]; then
+    clear_vless_state_for_profile
+    removed=1
+  fi
+  if [[ "$INSTALL_WANT_HY2" != "1" && "${HY2_ENABLED:-0}" == "1" ]]; then
+    clear_hy2_state_for_profile
+    removed=1
+  fi
+  if [[ "$INSTALL_WANT_ANYTLS" != "1" && "${ANYTLS_ENABLED:-0}" == "1" ]]; then
+    clear_anytls_state_for_profile
+    removed=1
+  fi
+  if [[ "$INSTALL_WANT_SS2022" != "1" && "${SS2022_ENABLED:-0}" == "1" ]]; then
+    clear_ss2022_state_for_profile
+    removed=1
+  fi
+  if [[ "$INSTALL_WANT_ARGO" != "1" && "${ARGO_ENABLED:-0}" == "1" ]]; then
+    clear_argo_state_for_profile
+    removed=1
+  fi
+
+  if [[ "$removed" == "1" ]]; then
+    systemctl daemon-reload >/dev/null 2>&1 || true
+    yellow "已按本次选择清理未选协议的旧安装状态。"
+  fi
 }
 
 save_state() {
@@ -5325,6 +5415,7 @@ full_install() {
 
   backup_existing_files
   arm_auto_rollback
+  apply_install_profile_selection
   if [[ "${INSTALL_WANT_BBRV3:-0}" == "1" ]]; then
     install_packages "0"
     install_bbrv3_kernel

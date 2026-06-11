@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.19.6 - 2026-06-11
+
+- 菜单 1 的“全新安装 / 重装”现在按本次选择精确收敛协议；例如输入 `4` 只安装 Argo 时，会先清理旧 VLESS / HY2 / AnyTLS / Shadowsocks-2022 状态，避免旧协议被重新写回 sing-box 配置和订阅
+- 补齐 `HY2_TLS_SNI` 默认值，避免 Argo-only 等未安装 HY2 的路径保存状态时遇到未初始化变量
+
 ## 0.19.5 - 2026-06-11
 
 - IPv6 栈可用时，公开 sing-box 入站改为 `::` 双栈监听，并写入 `net.ipv6.bindv6only = 0`；IPv4-only 系统仍保留 `0.0.0.0`
