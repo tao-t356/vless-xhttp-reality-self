@@ -2,7 +2,7 @@
 set -Eeuo pipefail
 
 APP_NAME="vless-xhttp-reality-self"
-APP_VERSION="0.19.3"
+APP_VERSION="0.19.4"
 INSTALL_SCRIPT="/usr/local/bin/${APP_NAME}.sh"
 INSTALL_SCRIPT_URL="https://raw.githubusercontent.com/tao-t356/vless-xhttp-reality-self/main/scripts/install.sh"
 
@@ -192,6 +192,8 @@ ARGO_PROTOCOL="http2"
 ARGO_EDGE_IP_VERSION="auto"
 BBRV3_REBOOT_REQUIRED="0"
 SING_BOX_VERSION_PRINTED="0"
+ACME_HTTP01_HAS_AAAA="0"
+declare -a ACME_STANDALONE_LISTEN_ARGS=()
 AUTO_ROLLBACK_ARMED="0"
 ROLLBACK_IN_PROGRESS="0"
 
@@ -1574,6 +1576,126 @@ default_acme_email() {
   printf 'admin@%s' "$DOMAIN"
 }
 
+normalize_ip_list() {
+  python3 -c '
+import ipaddress
+import sys
+
+seen = set()
+for line in sys.stdin:
+    value = line.strip().split("%", 1)[0]
+    if not value:
+        continue
+    try:
+        normalized = str(ipaddress.ip_address(value))
+    except ValueError:
+        continue
+    if normalized not in seen:
+        print(normalized)
+        seen.add(normalized)
+'
+}
+
+resolve_domain_ips() {
+  local family="$1" domain="$2"
+
+  python3 - "$family" "$domain" <<'PY'
+import ipaddress
+import socket
+import sys
+
+family = socket.AF_INET6 if sys.argv[1] == "6" else socket.AF_INET
+domain = sys.argv[2]
+seen = set()
+
+try:
+    infos = socket.getaddrinfo(domain, None, family, socket.SOCK_STREAM)
+except socket.gaierror:
+    sys.exit(0)
+
+for info in infos:
+    addr = info[4][0].split("%", 1)[0]
+    try:
+        normalized = str(ipaddress.ip_address(addr))
+    except ValueError:
+        continue
+    if normalized not in seen:
+        print(normalized)
+        seen.add(normalized)
+PY
+}
+
+local_global_ipv6_addresses() {
+  command -v ip >/dev/null 2>&1 || return 0
+  ip -o -6 addr show scope global 2>/dev/null \
+    | awk '{split($4, a, "/"); print a[1]}' \
+    | normalize_ip_list
+}
+
+print_indented_lines() {
+  local prefix="$1"
+  while IFS= read -r line; do
+    [[ -n "$line" ]] && printf '%s%s\n' "$prefix" "$line"
+  done
+}
+
+prepare_acme_http01() {
+  local a_records aaaa_records local_v6 ip matched=0
+
+  ACME_HTTP01_HAS_AAAA="0"
+  ACME_STANDALONE_LISTEN_ARGS=()
+
+  a_records="$(resolve_domain_ips 4 "$DOMAIN" || true)"
+  aaaa_records="$(resolve_domain_ips 6 "$DOMAIN" || true)"
+
+  if [[ -z "$a_records" && -z "$aaaa_records" ]]; then
+    red "域名 ${DOMAIN} 没有解析到 A 或 AAAA 记录，无法进行 HTTP-01 验证。"
+    return 1
+  fi
+
+  if [[ -z "$aaaa_records" ]]; then
+    return 0
+  fi
+
+  ACME_HTTP01_HAS_AAAA="1"
+  ACME_STANDALONE_LISTEN_ARGS=(--listen-v6)
+  yellow "检测到 ${DOMAIN} 存在 AAAA 记录，Let's Encrypt 可能优先通过 IPv6 验证。"
+  printf '%s\n' "$aaaa_records" | print_indented_lines "AAAA: "
+
+  local_v6="$(local_global_ipv6_addresses || true)"
+  if [[ -z "$local_v6" ]]; then
+    red "当前 VPS 未检测到全局 IPv6，但域名存在 AAAA 记录。"
+    red "请先删除/暂停 AAAA 记录，或给 VPS 正确配置 IPv6 并放行 TCP 80 后再申请证书。"
+    return 1
+  fi
+
+  while IFS= read -r ip; do
+    if grep -Fxiq "$ip" <<< "$local_v6"; then
+      matched=1
+      break
+    fi
+  done <<< "$aaaa_records"
+
+  if [[ "$matched" != "1" ]]; then
+    red "域名 AAAA 记录没有指向当前 VPS 的任一全局 IPv6。"
+    printf '%s\n' "$aaaa_records" | print_indented_lines "DNS AAAA: "
+    printf '%s\n' "$local_v6" | print_indented_lines "本机 IPv6: "
+    red "请把 AAAA 改到当前 VPS IPv6，或临时删除 AAAA 后再申请证书。"
+    return 1
+  fi
+
+  yellow "acme.sh 将使用 --listen-v6；请确认云安全组和系统防火墙已放行 TCP 80/IPv6。"
+}
+
+print_acme_http01_failure_hint() {
+  if [[ "${ACME_HTTP01_HAS_AAAA:-0}" == "1" ]]; then
+    red "本次域名存在 AAAA 记录。若日志仍出现 IPv6 Connection refused，请检查："
+    red "1. 云厂商安全组是否放行 TCP 80 的 IPv6 入站"
+    red "2. VPS 系统防火墙是否放行 TCP 80/IPv6"
+    red "3. AAAA 是否指向当前 VPS 的 IPv6；不使用 IPv6 时请删除 AAAA 后重试"
+  fi
+}
+
 install_cert_from_acme_cache() {
   if [[ ! -x "$ACME_SH" ]]; then
     return 1
@@ -1648,13 +1770,16 @@ issue_cert() {
     exit 1
   fi
 
+  prepare_acme_http01 || return 1
+
   "$ACME_SH" --set-default-ca --server letsencrypt || true
-  if ! "$ACME_SH" --issue -d "$DOMAIN" --standalone --keylength ec-256 --force; then
+  if ! "$ACME_SH" --issue -d "$DOMAIN" --standalone "${ACME_STANDALONE_LISTEN_ARGS[@]}" --keylength ec-256 --force; then
     yellow "证书申请失败，正在尝试复用 acme.sh 缓存或脚本备份中的旧证书。"
     if install_cert_from_acme_cache || restore_cert_from_known_locations; then
       green "已恢复可用证书，继续安装。"
       return 0
     fi
+    print_acme_http01_failure_hint
     red "证书申请失败且未找到可复用证书。"
     red "如果是 Let's Encrypt exact set 限流，请等提示的 retry after 时间之后再重试，或临时换一个子域名。"
     return 1
@@ -5249,8 +5374,11 @@ renew_cert() {
     return
   fi
 
-  if ! "$ACME_SH" --renew -d "$DOMAIN" --ecc --force; then
+  prepare_acme_http01 || return 1
+
+  if ! "$ACME_SH" --renew -d "$DOMAIN" --ecc --force "${ACME_STANDALONE_LISTEN_ARGS[@]}"; then
     yellow "证书续签失败，尝试继续使用现有证书或备份证书。"
+    print_acme_http01_failure_hint
     if ! cert_matches_domain || ! cert_is_currently_valid; then
       restore_cert_from_known_locations || return 1
     fi

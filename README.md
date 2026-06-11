@@ -171,6 +171,7 @@ bash <(curl -fsSL https://raw.githubusercontent.com/tao-t356/vless-xhttp-reality
 - 当前版本不包含 ENC
 - VLESS 已改为 TCP REALITY；不再发布 XHTTP 节点
 - 现阶段“保留已有网站自动迁移”仅对 Nginx 做了适配
+- 申请证书使用 HTTP-01；如果域名有 AAAA 记录，AAAA 必须指向当前 VPS 的 IPv6，且云安全组/系统防火墙需要放行 TCP 80/IPv6
 - AnyTLS、Shadowsocks-2022、Hysteria2 是客户端直连高位端口，域名应使用 DNS-only / 灰云
 - Hysteria2 是 UDP 协议，需要放行脚本输出的 UDP 真端口；端口跳跃范围只给高级客户端使用，Clash / mihomo 智能订阅默认使用单端口
 - Cloudflare 橙云不适合直连高位端口节点；Argo 节点除外

@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.19.4 - 2026-06-11
+
+- 证书签发 / 续签前新增 A/AAAA 解析预检；检测到 AAAA 时会确认其指向当前 VPS 的全局 IPv6
+- 域名存在 AAAA 时，acme.sh HTTP-01 standalone 自动追加 `--listen-v6`，避免 Let's Encrypt 走 IPv6 校验时 80 端口无监听导致 `Connection refused`
+- ACME 失败提示补充 IPv6 安全组、防火墙、AAAA 指向错误等排查项
+
 ## 0.19.3 - 2026-06-11
 
 - 安装摘要文案调整为按协议说明关键行为，明确 Argo 订阅连接地址固定为 `www.visa.com:443`、SNI / Host 使用当前 `trycloudflare.com`
