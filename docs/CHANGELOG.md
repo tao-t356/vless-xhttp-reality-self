@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.19.2 - 2026-06-11
+
+- Argo / Quick Tunnel 节点导出时固定连接地址为 `www.visa.com:443`，同时保留当前 `trycloudflare.com` 作为 TLS SNI 与 WebSocket Host
+- Clash / mihomo 完整订阅和 `clash-stable` 订阅同步使用固定 Argo 连接地址，减少 Quick Tunnel 临时域名直接连接时的线路波动
+
 ## 0.19.1 - 2026-06-11
 
 - Hysteria2 的 Clash / mihomo 智能订阅补充 `up` / `down` 带宽字段和 `ip-version: ipv4-prefer`，减少 Clash Verge 导入后 HY2 节点测速失败

@@ -2,7 +2,7 @@
 set -Eeuo pipefail
 
 APP_NAME="vless-xhttp-reality-self"
-APP_VERSION="0.19.1"
+APP_VERSION="0.19.2"
 INSTALL_SCRIPT="/usr/local/bin/${APP_NAME}.sh"
 INSTALL_SCRIPT_URL="https://raw.githubusercontent.com/tao-t356/vless-xhttp-reality-self/main/scripts/install.sh"
 
@@ -12,6 +12,7 @@ NODE_NAME_ANYTLS="anytls"
 NODE_NAME_ARGO="argo"
 NODE_NAME_SS2022="ss2022"
 ARGO_CLIENT_FINGERPRINT="chrome"
+ARGO_EDGE_SERVER="www.visa.com"
 
 STATE_DIR="/etc/${APP_NAME}"
 STATE_FILE="${STATE_DIR}/install.env"
@@ -2193,8 +2194,8 @@ argo_uri() {
   e_host="$(urlenc "$ARGO_DOMAIN")"
   e_path="$(urlenc "$ARGO_WS_PATH")"
   e_label="$(urlenc "$NODE_NAME_ARGO")"
-  printf 'vless://%s@%s:443?encryption=none&security=tls&sni=%s&fp=%s&type=ws&host=%s&path=%s#%s' \
-    "$ARGO_UUID" "$ARGO_DOMAIN" "$e_sni" "$ARGO_CLIENT_FINGERPRINT" "$e_host" "$e_path" "$e_label"
+  printf 'vless://%s@%s:443?encryption=none&security=tls&sni=%s&fp=%s&insecure=0&allowInsecure=0&type=ws&host=%s&path=%s#%s' \
+    "$ARGO_UUID" "$ARGO_EDGE_SERVER" "$e_sni" "$ARGO_CLIENT_FINGERPRINT" "$e_host" "$e_path" "$e_label"
 }
 
 calc_cert_pin_sha256() {
@@ -3128,7 +3129,7 @@ EOF
       cat >> "$SUB_CLASH_YAML" <<EOF
   - name: $(yaml_quote "$name")
     type: vless
-    server: $(yaml_quote "$ARGO_DOMAIN")
+    server: $(yaml_quote "$ARGO_EDGE_SERVER")
     port: 443
     uuid: $(yaml_quote "$ARGO_UUID")
     encryption: ""
@@ -3212,7 +3213,7 @@ EOF
       cat >> "$SUB_CLASH_STABLE_YAML" <<EOF
   - name: $(yaml_quote "$name")
     type: vless
-    server: $(yaml_quote "$ARGO_DOMAIN")
+    server: $(yaml_quote "$ARGO_EDGE_SERVER")
     port: 443
     uuid: $(yaml_quote "$ARGO_UUID")
     encryption: ""
@@ -3941,6 +3942,7 @@ build_argo_share_files() {
   cat > "$ARGO_SHARE_TXT" <<EOF
 domain: $DOMAIN
 cloudflareTunnel: ${ARGO_DOMAIN}
+edgeServer: ${ARGO_EDGE_SERVER}
 localPort: ${ARGO_LOCAL_PORT}
 protocol: ${ARGO_PROTOCOL:-http2}
 edgeIpVersion: ${ARGO_EDGE_IP_VERSION:-auto}
