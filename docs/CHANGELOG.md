@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.19.7 - 2026-06-11
+
+- Argo 新增 Cloudflare Named Tunnel 固定域名模式，默认复用安装开头输入的域名，不再额外要求填写 Argo 域名
+- 固定模式只要求粘贴 Cloudflare Tunnel Token，并提示需要在 Zero Trust Public Hostname 中把 Service 指向脚本显示的本机端口
+- Argo systemd 单元可按固定隧道写入 `cloudflared tunnel run --token`，分享文件和智能订阅会用固定域名作为 SNI / Host，同时保留 `www.visa.com:443` 作为客户端连接地址
+- Quick Tunnel 仍保留为免账号回退选项，但会继续提示 `trycloudflare.com` 重启后可能变化
+
 ## 0.19.6 - 2026-06-11
 
 - 菜单 1 的“全新安装 / 重装”现在按本次选择精确收敛协议；例如输入 `4` 只安装 Argo 时，会先清理旧 VLESS / HY2 / AnyTLS / Shadowsocks-2022 状态，避免旧协议被重新写回 sing-box 配置和订阅

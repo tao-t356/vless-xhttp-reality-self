@@ -2,7 +2,7 @@
 set -Eeuo pipefail
 
 APP_NAME="vless-xhttp-reality-self"
-APP_VERSION="0.19.6"
+APP_VERSION="0.19.7"
 INSTALL_SCRIPT="/usr/local/bin/${APP_NAME}.sh"
 INSTALL_SCRIPT_URL="https://raw.githubusercontent.com/tao-t356/vless-xhttp-reality-self/main/scripts/install.sh"
 
@@ -13,6 +13,7 @@ NODE_NAME_ARGO="argo"
 NODE_NAME_SS2022="ss2022"
 ARGO_CLIENT_FINGERPRINT="chrome"
 ARGO_EDGE_SERVER="www.visa.com"
+ARGO_NAMED_DEFAULT_LOCAL_PORT="18080"
 
 STATE_DIR="/etc/${APP_NAME}"
 STATE_FILE="${STATE_DIR}/install.env"
@@ -190,6 +191,9 @@ ARGO_LOCAL_PORT=""
 ARGO_UUID=""
 ARGO_WS_PATH=""
 ARGO_DOMAIN=""
+ARGO_TUNNEL_MODE="quick"
+ARGO_FIXED_DOMAIN=""
+ARGO_TUNNEL_TOKEN=""
 ARGO_PROTOCOL="http2"
 ARGO_EDGE_IP_VERSION="auto"
 BBRV3_REBOOT_REQUIRED="0"
@@ -329,6 +333,8 @@ load_state() {
 normalize_loaded_state() {
   [[ -n "${DOMAIN:-}" ]] || return 0
 
+  normalize_argo_tunnel_state
+
   if [[ "${HY2_ENABLED:-0}" == "1" ]]; then
     [[ -n "${HY2_SERVER_ADDR:-}" ]] || HY2_SERVER_ADDR="$DOMAIN"
     [[ -n "${HY2_TLS_SNI:-}" ]] || HY2_TLS_SNI="$DOMAIN"
@@ -342,6 +348,34 @@ normalize_loaded_state() {
   if [[ "${SS2022_ENABLED:-0}" == "1" ]]; then
     [[ -n "${SS2022_SERVER_ADDR:-}" ]] || SS2022_SERVER_ADDR="$DOMAIN"
   fi
+}
+
+normalize_argo_host() {
+  printf '%s' "$1" \
+    | sed -E 's#^[[:space:]]+##; s#[[:space:]]+$##; s#^https?://##; s#/.*$##; s#:$##' \
+    | tr '[:upper:]' '[:lower:]'
+}
+
+normalize_argo_tunnel_state() {
+  case "${ARGO_TUNNEL_MODE:-quick}" in
+    named|fixed) ARGO_TUNNEL_MODE="named" ;;
+    *) ARGO_TUNNEL_MODE="quick" ;;
+  esac
+
+  if [[ "$ARGO_TUNNEL_MODE" == "named" ]]; then
+    ARGO_FIXED_DOMAIN="$(normalize_argo_host "${ARGO_FIXED_DOMAIN:-${ARGO_DOMAIN:-}}")"
+    if [[ -n "$ARGO_FIXED_DOMAIN" ]]; then
+      ARGO_DOMAIN="$ARGO_FIXED_DOMAIN"
+    fi
+  else
+    ARGO_FIXED_DOMAIN=""
+    ARGO_TUNNEL_TOKEN=""
+  fi
+}
+
+argo_is_named_tunnel() {
+  normalize_argo_tunnel_state
+  [[ "$ARGO_TUNNEL_MODE" == "named" && -n "${ARGO_FIXED_DOMAIN:-}" && -n "${ARGO_TUNNEL_TOKEN:-}" ]]
 }
 
 has_vless_install() {
@@ -427,6 +461,9 @@ clear_argo_state_for_profile() {
   ARGO_UUID=""
   ARGO_WS_PATH=""
   ARGO_DOMAIN=""
+  ARGO_TUNNEL_MODE="quick"
+  ARGO_FIXED_DOMAIN=""
+  ARGO_TUNNEL_TOKEN=""
   ARGO_PROTOCOL="http2"
   ARGO_EDGE_IP_VERSION="auto"
 }
@@ -501,6 +538,9 @@ save_state() {
       printf 'ARGO_UUID=%q\n' "$ARGO_UUID"
       printf 'ARGO_WS_PATH=%q\n' "$ARGO_WS_PATH"
       printf 'ARGO_DOMAIN=%q\n' "$ARGO_DOMAIN"
+      printf 'ARGO_TUNNEL_MODE=%q\n' "$ARGO_TUNNEL_MODE"
+      printf 'ARGO_FIXED_DOMAIN=%q\n' "$ARGO_FIXED_DOMAIN"
+      printf 'ARGO_TUNNEL_TOKEN=%q\n' "$ARGO_TUNNEL_TOKEN"
       printf 'ARGO_PROTOCOL=%q\n' "$ARGO_PROTOCOL"
       printf 'ARGO_EDGE_IP_VERSION=%q\n' "$ARGO_EDGE_IP_VERSION"
     } > "$STATE_FILE"
@@ -618,7 +658,13 @@ pick_subscription_port() {
 }
 
 pick_argo_local_port() {
-  local candidate
+  local candidate preferred="${1:-}"
+
+  if [[ -n "$preferred" ]] && ! port_in_use "$preferred"; then
+    ARGO_LOCAL_PORT="$preferred"
+    return 0
+  fi
+
   while :; do
     candidate="$(shuf -i 2000-65000 -n 1)"
     if ! port_in_use "$candidate"; then
@@ -3894,10 +3940,81 @@ install_cloudflared_binary() {
 generate_argo_identity() {
   ARGO_UUID="$(cat /proc/sys/kernel/random/uuid)"
   ARGO_WS_PATH="/argo-$(openssl rand -hex 8)"
-  pick_argo_local_port
-  ARGO_DOMAIN=""
+  if [[ -z "${ARGO_LOCAL_PORT:-}" ]]; then
+    if argo_is_named_tunnel; then
+      pick_argo_local_port "$ARGO_NAMED_DEFAULT_LOCAL_PORT"
+    else
+      pick_argo_local_port
+    fi
+  fi
+  if argo_is_named_tunnel; then
+    ARGO_DOMAIN="$ARGO_FIXED_DOMAIN"
+  else
+    ARGO_DOMAIN=""
+  fi
   ARGO_PROTOCOL="http2"
   ARGO_EDGE_IP_VERSION="${ARGO_EDGE_IP_VERSION:-auto}"
+}
+
+prompt_argo_tunnel_config() {
+  local choice token
+
+  normalize_argo_tunnel_state
+
+  echo
+  echo "Argo 隧道模式："
+  echo "1) Cloudflare Named Tunnel（固定域名，推荐）"
+  echo "2) Quick Tunnel（免账号，trycloudflare.com 重启可能变化）"
+  read -r -p "请选择 [默认: 1]: " choice
+  choice="${choice:-1}"
+
+  case "$choice" in
+    2)
+      ARGO_TUNNEL_MODE="quick"
+      ARGO_FIXED_DOMAIN=""
+      ARGO_TUNNEL_TOKEN=""
+      ARGO_DOMAIN=""
+      return 0
+      ;;
+    1|"")
+      ARGO_TUNNEL_MODE="named"
+      ;;
+    *)
+      yellow "无效选项，按固定 Named Tunnel 处理。"
+      ARGO_TUNNEL_MODE="named"
+      ;;
+  esac
+
+  ARGO_FIXED_DOMAIN="$(normalize_argo_host "$DOMAIN")"
+  if [[ -z "$ARGO_FIXED_DOMAIN" ]]; then
+    red "固定 Argo 域名为空，请先输入有效域名。"
+    return 1
+  fi
+  ARGO_DOMAIN="$ARGO_FIXED_DOMAIN"
+
+  if [[ -z "${ARGO_LOCAL_PORT:-}" ]]; then
+    pick_argo_local_port "$ARGO_NAMED_DEFAULT_LOCAL_PORT"
+  fi
+
+  echo
+  yellow "固定 Argo 将直接使用开头输入的域名：${ARGO_FIXED_DOMAIN}"
+  yellow "请在 Cloudflare Zero Trust 的 Tunnel 里添加 Public Hostname：${ARGO_FIXED_DOMAIN}"
+  yellow "Public Hostname 的 Service 填：http://localhost:${ARGO_LOCAL_PORT}"
+
+  if [[ -n "${ARGO_TUNNEL_TOKEN:-}" ]]; then
+    read -r -s -p "Cloudflare Tunnel Token [已保存，回车沿用]: " token
+    echo
+    token="${token:-$ARGO_TUNNEL_TOKEN}"
+  else
+    read -r -s -p "Cloudflare Tunnel Token: " token
+    echo
+  fi
+  if [[ -z "$token" ]]; then
+    red "固定 Named Tunnel 必须填写 Cloudflare Tunnel Token。"
+    return 1
+  fi
+
+  ARGO_TUNNEL_TOKEN="$token"
 }
 
 normalize_argo_tuning() {
@@ -3928,8 +4045,9 @@ wait_tcp_endpoint() {
 }
 
 write_argo_service() {
-  local edge_arg=""
+  local description edge_arg="" exec_start
   normalize_argo_tuning
+  normalize_argo_tunnel_state
   mkdir -p "$STATE_DIR"
   rm -f "${STATE_DIR}/argo.env"
   install_self_script || true
@@ -3938,9 +4056,17 @@ write_argo_service() {
     edge_arg=" --edge-ip-version ${ARGO_EDGE_IP_VERSION}"
   fi
 
+  if argo_is_named_tunnel; then
+    description="${APP_NAME} Cloudflare Named Tunnel"
+    exec_start="${CLOUDFLARED_BIN} tunnel --no-autoupdate --protocol ${ARGO_PROTOCOL:-http2}${edge_arg} --logfile ${ARGO_BOOT_LOG} --loglevel info run --token ${ARGO_TUNNEL_TOKEN}"
+  else
+    description="${APP_NAME} Cloudflare Quick Tunnel"
+    exec_start="${CLOUDFLARED_BIN} tunnel --no-autoupdate --protocol ${ARGO_PROTOCOL:-http2}${edge_arg} --logfile ${ARGO_BOOT_LOG} --loglevel info --url http://127.0.0.1:${ARGO_LOCAL_PORT}"
+  fi
+
   cat > "/etc/systemd/system/${ARGO_SERVICE}" <<EOF
 [Unit]
-Description=${APP_NAME} Cloudflare Quick Tunnel
+Description=${description}
 After=network-online.target ${SING_BOX_SERVICE}
 Wants=network-online.target ${SING_BOX_SERVICE}
 
@@ -3950,7 +4076,7 @@ TimeoutStartSec=180s
 ExecStartPre=/bin/mkdir -p ${STATE_DIR}
 ExecStartPre=/bin/rm -f ${ARGO_BOOT_LOG}
 ExecStartPre=-/bin/bash ${INSTALL_SCRIPT} --wait-tcp 127.0.0.1 ${ARGO_LOCAL_PORT} 45
-ExecStart=${CLOUDFLARED_BIN} tunnel --no-autoupdate --protocol ${ARGO_PROTOCOL:-http2}${edge_arg} --logfile ${ARGO_BOOT_LOG} --loglevel info --url http://127.0.0.1:${ARGO_LOCAL_PORT}
+ExecStart=${exec_start}
 ExecStartPost=-/bin/systemctl --no-block start ${ARGO_REFRESH_SERVICE}
 Restart=always
 RestartSec=5s
@@ -4017,9 +4143,15 @@ enable_argo_refresh_automation() {
 argo_service_needs_rewrite() {
   local service_file="/etc/systemd/system/${ARGO_SERVICE}"
 
+  normalize_argo_tunnel_state
   [[ -f "$service_file" ]] || return 0
   systemctl is-active --quiet "$ARGO_SERVICE" || return 0
-  grep -Fq -- "--url http://127.0.0.1:${ARGO_LOCAL_PORT}" "$service_file" || return 0
+  if argo_is_named_tunnel; then
+    grep -Fq -- " run --token " "$service_file" || return 0
+    grep -Fq -- "--url http://127.0.0.1:" "$service_file" && return 0
+  else
+    grep -Fq -- "--url http://127.0.0.1:${ARGO_LOCAL_PORT}" "$service_file" || return 0
+  fi
   grep -Fq -- "--protocol ${ARGO_PROTOCOL:-http2}" "$service_file" || return 0
   grep -Fq -- "--logfile ${ARGO_BOOT_LOG}" "$service_file" || return 0
   grep -Fq -- "--wait-tcp 127.0.0.1 ${ARGO_LOCAL_PORT} 45" "$service_file" || return 0
@@ -4043,7 +4175,7 @@ ensure_argo_quick_service() {
   fi
 
   if argo_service_needs_rewrite; then
-    yellow "检测到 Argo 服务配置需要刷新，正在切回 Quick Tunnel。"
+    yellow "检测到 Argo 服务配置需要刷新，正在重写 systemd 单元。"
     write_argo_service
     systemctl daemon-reload
     systemctl enable "$ARGO_SERVICE" >/dev/null 2>&1 || true
@@ -4128,6 +4260,11 @@ resolve_argo_domain() {
 
 refresh_argo_domain() {
   local active_since found i invocation_id max_attempts="${1:-20}"
+
+  if argo_is_named_tunnel; then
+    ARGO_DOMAIN="$ARGO_FIXED_DOMAIN"
+    return 0
+  fi
 
   invocation_id="$(systemctl show -p InvocationID --value "$ARGO_SERVICE" 2>/dev/null || true)"
   active_since="$(systemctl show -p ActiveEnterTimestamp --value "$ARGO_SERVICE" 2>/dev/null || true)"
@@ -4225,12 +4362,16 @@ restart_argo_with_tuning() {
 }
 
 build_argo_share_files() {
-  local allow_existing_fallback="${1:-1}" uri
+  local allow_existing_fallback="${1:-1}" mode_note tunnel_label uri
 
   resolve_argo_domain "$allow_existing_fallback" || true
 
   if [[ -z "${ARGO_DOMAIN:-}" ]]; then
-    yellow "暂未从 cloudflared 日志中获取到 Argo 域名。"
+    if argo_is_named_tunnel; then
+      yellow "固定 Argo 域名为空，请检查安装状态。"
+    else
+      yellow "暂未从 cloudflared 日志中获取到 Argo 域名。"
+    fi
     if [[ "$allow_existing_fallback" != "1" ]]; then
       rm -f "$ARGO_SHARE_TXT" "$ARGO_SUB_RAW_TXT" "$ARGO_SUB_B64_TXT" "$ARGO_QR_PNG"
     fi
@@ -4238,10 +4379,19 @@ build_argo_share_files() {
   fi
 
   uri="$(argo_uri)"
+  if argo_is_named_tunnel; then
+    tunnel_label="Cloudflare Named Tunnel"
+    mode_note="客户端连接地址固定为 ${ARGO_EDGE_SERVER}:443；SNI / Host 使用固定域名 ${ARGO_DOMAIN}。"
+  else
+    tunnel_label="Cloudflare Quick Tunnel"
+    mode_note="客户端连接地址固定为 ${ARGO_EDGE_SERVER}:443；SNI / Host 使用当前 Quick Tunnel 域名。"
+  fi
 
   cat > "$ARGO_SHARE_TXT" <<EOF
 domain: $DOMAIN
-cloudflareTunnel: ${ARGO_DOMAIN}
+tunnelMode: ${ARGO_TUNNEL_MODE:-quick}
+cloudflareTunnel: ${tunnel_label}
+tunnelHost: ${ARGO_DOMAIN}
 edgeServer: ${ARGO_EDGE_SERVER}
 localPort: ${ARGO_LOCAL_PORT}
 protocol: ${ARGO_PROTOCOL:-http2}
@@ -4249,7 +4399,7 @@ edgeIpVersion: ${ARGO_EDGE_IP_VERSION:-auto}
 uuid: ${ARGO_UUID}
 wsPath: ${ARGO_WS_PATH}
 client: VLESS over WebSocket + TLS
-note: 客户端连接地址固定为 ${ARGO_EDGE_SERVER}:443；SNI / Host 使用当前 Quick Tunnel 域名。
+note: ${mode_note}
 
 === Argo VLESS-WS URI ===
 $uri
@@ -4266,6 +4416,11 @@ EOF
 install_argo_core() {
   install_sing_box
   install_cloudflared_binary
+  normalize_argo_tunnel_state
+  if [[ "${ARGO_TUNNEL_MODE:-quick}" == "named" && -z "${ARGO_TUNNEL_TOKEN:-}" ]]; then
+    red "固定 Named Tunnel 缺少 Cloudflare Tunnel Token。"
+    return 1
+  fi
   generate_argo_identity
   ARGO_ENABLED="1"
   write_sing_box_config
@@ -4276,7 +4431,11 @@ install_argo_core() {
   systemctl restart "$ARGO_SERVICE"
 
   if ! refresh_argo_domain; then
-    yellow "cloudflared 已启动，但暂未抓到 trycloudflare.com 域名；稍后可在节点信息里刷新查看。"
+    if argo_is_named_tunnel; then
+      yellow "cloudflared 已启动，但固定域名状态未写入；请检查 Tunnel Token。"
+    else
+      yellow "cloudflared 已启动，但暂未抓到 trycloudflare.com 域名；稍后可在节点信息里刷新查看。"
+    fi
   fi
 
   build_argo_share_files "0" || true
@@ -4290,8 +4449,14 @@ install_argo() {
     return
   fi
 
-  yellow "将安装 / 重装 Argo（Cloudflare Quick Tunnel + VLESS-WS）"
-  yellow "订阅连接地址固定为 ${ARGO_EDGE_SERVER}:443；SNI / Host 使用当前 trycloudflare.com。"
+  prompt_argo_tunnel_config || return
+  if argo_is_named_tunnel; then
+    yellow "将安装 / 重装 Argo（Cloudflare Named Tunnel + VLESS-WS）"
+    yellow "固定域名：${ARGO_FIXED_DOMAIN}；Cloudflare Service: http://localhost:${ARGO_LOCAL_PORT}"
+  else
+    yellow "将安装 / 重装 Argo（Cloudflare Quick Tunnel + VLESS-WS）"
+    yellow "订阅连接地址固定为 ${ARGO_EDGE_SERVER}:443；SNI / Host 使用当前 trycloudflare.com。"
+  fi
   backup_existing_files
   arm_auto_rollback
   install_packages
@@ -4343,7 +4508,11 @@ apply_argo_tuning() {
   ARGO_DOMAIN=""
 
   yellow "将切换 Argo: protocol=${ARGO_PROTOCOL}, edge-ip-version=${ARGO_EDGE_IP_VERSION}"
-  yellow "Quick Tunnel 重启后会换 trycloudflare.com 域名，客户端需要重新导入新节点。"
+  if argo_is_named_tunnel; then
+    yellow "固定 Named Tunnel 域名保持为：${ARGO_FIXED_DOMAIN}"
+  else
+    yellow "Quick Tunnel 重启后会换 trycloudflare.com 域名，客户端需要重新导入新节点。"
+  fi
 
   if ! restart_argo_with_tuning "$protocol" "$edge_ip_version"; then
     yellow "cloudflared 已重启，但暂未抓到 trycloudflare.com 域名；稍后可再次查看节点信息。"
@@ -4375,7 +4544,11 @@ auto_tune_argo_core() {
   old_edge="$ARGO_EDGE_IP_VERSION"
 
   yellow "开始自动优选 Argo。"
-  yellow "脚本会逐个重启 Quick Tunnel 测速，完成后自动保留最低延迟组合。"
+  if argo_is_named_tunnel; then
+    yellow "脚本会逐个重启 Cloudflare Named Tunnel 测速，完成后自动保留最低延迟组合。"
+  else
+    yellow "脚本会逐个重启 Quick Tunnel 测速，完成后自动保留最低延迟组合。"
+  fi
   yellow "测速只代表 VPS 到 Cloudflare Tunnel 这一段；客户端本地线路仍可能有差异。"
   echo
 
@@ -4432,7 +4605,11 @@ auto_tune_argo_core() {
 
   yellow "最佳组合：${best_protocol} + ${ip_label}，本轮最低 ${best_ms} ms。"
   if ! restart_argo_with_tuning "$best_protocol" "$best_edge"; then
-    yellow "最佳组合已写入，但暂未抓到新域名；稍后可再次刷新节点信息。"
+    if argo_is_named_tunnel; then
+      yellow "最佳组合已写入，但 cloudflared 重启可能尚未稳定；稍后可再次刷新节点信息。"
+    else
+      yellow "最佳组合已写入，但暂未抓到新域名；稍后可再次刷新节点信息。"
+    fi
   fi
 
   build_argo_share_files "0" || true
@@ -4466,9 +4643,17 @@ refresh_argo_node() {
     return
   fi
 
-  yellow "正在重启 Quick Tunnel 并刷新 Argo 临时域名。"
+  if argo_is_named_tunnel; then
+    yellow "正在重启 Cloudflare Named Tunnel 并刷新 Argo 分享 / 订阅。"
+  else
+    yellow "正在重启 Quick Tunnel 并刷新 Argo 临时域名。"
+  fi
   if ! restart_argo_with_tuning "${ARGO_PROTOCOL:-http2}" "${ARGO_EDGE_IP_VERSION:-auto}"; then
-    yellow "cloudflared 已重启，但暂未抓到 trycloudflare.com 域名；稍后可再次刷新。"
+    if argo_is_named_tunnel; then
+      yellow "cloudflared 已重启，但固定隧道可能尚未稳定；稍后可再次刷新。"
+    else
+      yellow "cloudflared 已重启，但暂未抓到 trycloudflare.com 域名；稍后可再次刷新。"
+    fi
   fi
   build_argo_share_files "0" || true
   save_state
@@ -4603,7 +4788,7 @@ argo_manual_tuning_menu() {
   echo "4) http2 + auto"
   echo "5) http2 + IPv4"
   echo "6) http2 + IPv6"
-  echo "7) 仅刷新 Argo 域名 / 分享 / 订阅"
+  echo "7) 仅刷新 Argo 分享 / 订阅"
   echo "0) 返回"
   read -r -p "请选择 [0-7]: " choice
 
@@ -4632,7 +4817,7 @@ argo_tuning_menu() {
   echo "当前 Argo 参数：protocol=${ARGO_PROTOCOL}, edge-ip-version=${ARGO_EDGE_IP_VERSION}"
   echo
   echo "1) 自动优选并应用（推荐）"
-  echo "2) 仅刷新 Argo 域名 / 分享 / 订阅"
+  echo "2) 仅刷新 Argo 分享 / 订阅"
   echo "3) 高级手动切换"
   echo "0) 返回"
   read -r -p "请选择 [0-3]: " choice
@@ -5156,6 +5341,7 @@ show_status() {
   echo "ss2022       : $(has_ss2022_install && printf 'enabled' || printf 'disabled')"
   echo "subscription : ${sub_status:-unknown}"
   echo "argo         : ${argo_status:-unknown}"
+  echo "argo_mode    : ${ARGO_TUNNEL_MODE:-quick}${ARGO_FIXED_DOMAIN:+ (${ARGO_FIXED_DOMAIN})}"
   echo "argo_refresh : timer=${argo_refresh_status:-unknown}, path=${argo_refresh_path_status:-unknown}"
   echo "tcp_cc       : ${bbr_cc:-unknown}"
   echo "qdisc        : ${bbr_qdisc:-unknown}"
@@ -5285,7 +5471,7 @@ prompt_install_profile() {
 1) VLESS-TCP-REALITY（sing-box）
 2) Hysteria2（sing-box）
 3) AnyTLS（sing-box 服务端 / Clash 系客户端）
-4) Argo / Cloudflare Quick Tunnel
+4) Argo / Cloudflare Tunnel（固定域名优先）
 5) Shadowsocks-2022（sing-box 服务端 / TCP+UDP）
 6) VLESS + Hysteria2 + AnyTLS + Argo + Shadowsocks-2022（不强制换内核）
 7) VLESS + Hysteria2 + AnyTLS + Argo + Shadowsocks-2022 + BBRv3（推荐，回车默认）
@@ -5364,6 +5550,14 @@ full_install() {
     return
   fi
 
+  if [[ "$INSTALL_WANT_ARGO" == "1" ]]; then
+    prompt_argo_tunnel_config || return
+    if argo_is_named_tunnel && [[ "$INSTALL_WANT_VLESS" == "1" || "$INSTALL_WANT_HY2" == "1" || "$INSTALL_WANT_ANYTLS" == "1" || "$INSTALL_WANT_SS2022" == "1" ]]; then
+      yellow "提示：固定 Argo 使用开头输入的域名 ${ARGO_FIXED_DOMAIN} 作为 Cloudflare Tunnel Host/SNI。"
+      yellow "同一个域名不适合再同时作为直连高位端口节点的 DNS-only 域名；全协议场景建议给直连协议另用子域名。"
+    fi
+  fi
+
   if ! cert_matches_domain || ! cert_is_currently_valid; then
     need_cert_work=1
   fi
@@ -5399,8 +5593,13 @@ full_install() {
   fi
 
   if [[ "$INSTALL_WANT_ARGO" == "1" ]]; then
-    yellow "Argo：Cloudflare Quick Tunnel + VLESS-WS，本地后端为 sing-box。"
-    yellow "订阅连接地址固定为 ${ARGO_EDGE_SERVER}:443；SNI / Host 使用当前 trycloudflare.com。"
+    if argo_is_named_tunnel; then
+      yellow "Argo：Cloudflare Named Tunnel + VLESS-WS，本地后端为 sing-box。"
+      yellow "固定域名：${ARGO_FIXED_DOMAIN}；Cloudflare Service: http://localhost:${ARGO_LOCAL_PORT}"
+    else
+      yellow "Argo：Cloudflare Quick Tunnel + VLESS-WS，本地后端为 sing-box。"
+      yellow "订阅连接地址固定为 ${ARGO_EDGE_SERVER}:443；SNI / Host 使用当前 trycloudflare.com。"
+    fi
   fi
 
   if [[ "$INSTALL_WANT_SS2022" == "1" ]]; then

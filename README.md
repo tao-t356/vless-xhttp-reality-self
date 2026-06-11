@@ -3,7 +3,7 @@
 [![ShellCheck](https://github.com/tao-t356/vless-xhttp-reality-self/actions/workflows/shellcheck.yml/badge.svg)](https://github.com/tao-t356/vless-xhttp-reality-self/actions/workflows/shellcheck.yml)
 [![License: MIT](https://img.shields.io/badge/License-MIT-green.svg)](./LICENSE)
 
-一个面向 **Debian / Ubuntu** 的菜单脚本，用于快速部署 sing-box 服务端节点、Cloudflare Quick Tunnel 和智能订阅。
+一个面向 **Debian / Ubuntu** 的菜单脚本，用于快速部署 sing-box 服务端节点、Cloudflare Tunnel 和智能订阅。
 
 ## 当前核心
 
@@ -11,7 +11,7 @@
 - VLESS 使用 **TCP + REALITY**
 - REALITY 仍支持“偷自己”：握手目标指向本机 Nginx 伪装站 `127.0.0.1:8443`
 - Hysteria2 / AnyTLS / Shadowsocks-2022 / Argo 本地 VLESS-WS 入站都写入同一个 sing-box 配置
-- Argo 仍使用 `cloudflared`，转发到 sing-box 本机 VLESS-WS 入站
+- Argo 使用 `cloudflared`，支持 Cloudflare Named Tunnel 固定域名；也可回退 Quick Tunnel
 - Clash / Clash Verge / mihomo 智能订阅默认输出完整 YAML
 - Clash YAML 只有一个 `PROXY` 手选分组，不再生成额外 `AUTO` 测速组
 
@@ -23,7 +23,7 @@
 - Hysteria2
 - AnyTLS
 - Shadowsocks-2022
-- Argo / Cloudflare Quick Tunnel / VLESS-WS
+- Argo / Cloudflare Named Tunnel 或 Quick Tunnel / VLESS-WS
 - HTTPS 智能订阅
 
 ## 项目特点
@@ -37,7 +37,7 @@
 - Hysteria2 支持可选 `obfs: salamander`
 - AnyTLS 导出 Clash / mihomo YAML 和 `anytls://` URI
 - Shadowsocks-2022 自动按 CPU 选择 `2022-blake3-aes-128-gcm` 或 `2022-blake3-chacha20-poly1305`
-- Argo 会监听 cloudflared 日志并自动刷新临时域名和订阅，客户端连接地址固定导出为 `www.visa.com:443`
+- Argo 默认使用开头输入的域名作为 Cloudflare Named Tunnel 固定 Host/SNI，客户端连接地址固定导出为 `www.visa.com:443`
 - 维护操作失败时会尝试自动回滚到最近备份
 
 ## 架构说明
@@ -50,7 +50,7 @@ flowchart TD
   E["Hysteria2 Client"] --> F["High UDP / sing-box Hysteria2"]
   G["Clash / mihomo Client"] --> H["High TCP / sing-box AnyTLS"]
   I["SS2022 Client"] --> J["High TCP+UDP / sing-box Shadowsocks-2022"]
-  K["Cloudflare Edge"] --> L["cloudflared Quick Tunnel"]
+  K["Cloudflare Edge"] --> L["cloudflared Named / Quick Tunnel"]
   L --> M["127.0.0.1 High TCP / sing-box VLESS-WS"]
   N["Clash / v2rayN / Shadowrocket"] --> O["High HTTPS / Smart Subscription"]
 ```
@@ -76,7 +76,7 @@ flowchart TD
 1) VLESS-TCP-REALITY（sing-box）
 2) Hysteria2（sing-box）
 3) AnyTLS（sing-box 服务端 / Clash 系客户端）
-4) Argo / Cloudflare Quick Tunnel
+4) Argo / Cloudflare Tunnel（固定域名优先）
 5) Shadowsocks-2022（sing-box 服务端 / TCP+UDP）
 6) VLESS + Hysteria2 + AnyTLS + Argo + Shadowsocks-2022（不强制换内核）
 7) VLESS + Hysteria2 + AnyTLS + Argo + Shadowsocks-2022 + BBRv3（推荐，回车默认）
@@ -176,7 +176,8 @@ bash <(curl -fsSL https://raw.githubusercontent.com/tao-t356/vless-xhttp-reality
 - AnyTLS、Shadowsocks-2022、Hysteria2 是客户端直连高位端口，域名应使用 DNS-only / 灰云
 - Hysteria2 是 UDP 协议，需要放行脚本输出的 UDP 真端口；端口跳跃范围只给高级客户端使用，Clash / mihomo 智能订阅默认使用单端口
 - Cloudflare 橙云不适合直连高位端口节点；Argo 节点除外
-- Argo 使用 Quick Tunnel，`trycloudflare.com` 域名不是稳定域名，服务重启或重装后可能变化；订阅会用 `www.visa.com` 作为连接地址，SNI / Host 仍使用当前 Tunnel 域名
+- Argo 固定模式使用开头输入的域名作为 Cloudflare Named Tunnel Public Hostname，不需要重复填写 Argo 域名；Cloudflare Zero Trust 里的 Service 需要指向脚本提示的 `http://localhost:<本机端口>`
+- Argo 如果选择 Quick Tunnel，`trycloudflare.com` 域名不是稳定域名，服务重启或重装后可能变化；订阅会用 `www.visa.com` 作为连接地址，SNI / Host 仍使用当前 Tunnel 域名
 - Clash Verge 建议直接导入智能订阅主链接，或使用 `?target=clash`
 - 智能订阅服务监听随机高位 HTTPS 端口，需要放行服务器防火墙和云安全组
 
