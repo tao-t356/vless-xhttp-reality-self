@@ -105,15 +105,12 @@ https://你的域名:随机高位端口/sub-随机路径
 https://你的域名:端口/路径?target=clash
 https://你的域名:端口/路径?target=mihomo
 https://你的域名:端口/路径?target=clash-full
-https://你的域名:端口/路径?target=clash-stable
 https://你的域名:端口/路径?target=shadowrocket-full
 https://你的域名:端口/路径?target=v2rayn
 https://你的域名:端口/路径?target=raw
-https://你的域名:端口/路径?target=base64
-https://你的域名:端口/路径?target=html
 ```
 
-`target=clash` / `target=mihomo` 默认发布全量节点。`target=clash-stable` 只发布兼容性更高的 Argo / VLESS-WS 备用节点。
+`target=clash-full` / `target=mihomo` 默认发布全量节点。`target=clash-stable` 仍可手动使用，只发布兼容性更高的 Argo / VLESS-WS 备用节点。
 `target=shadowrocket-full` 作为 Shadowrocket 入口发布全量 Base64；`target=shadowrocket` 仍作为兼容别名返回同样内容。
 
 ## 快速开始

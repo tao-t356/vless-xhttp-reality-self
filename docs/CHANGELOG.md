@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.19.11 - 2026-06-14
+
+- 节点信息里的智能订阅输出精简为 Auto / Clash / mihomo / Shadowrocket / v2rayN / Raw URI 六项
+- HTML 索引同步隐藏 Stable、单独 Base64 和 HTML 自引用入口，减少重复格式干扰
+
 ## 0.19.10 - 2026-06-14
 
 - 菜单 3 和安装完成输出现在一次性打印全部智能订阅入口

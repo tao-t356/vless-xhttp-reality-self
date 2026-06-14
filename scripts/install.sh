@@ -2,7 +2,7 @@
 set -Eeuo pipefail
 
 APP_NAME="vless-xhttp-reality-self"
-APP_VERSION="0.19.10"
+APP_VERSION="0.19.11"
 INSTALL_SCRIPT="/usr/local/bin/${APP_NAME}.sh"
 INSTALL_SCRIPT_URL="https://raw.githubusercontent.com/tao-t356/vless-xhttp-reality-self/main/scripts/install.sh"
 
@@ -2562,15 +2562,11 @@ print_subscription_links() {
 
   echo "[智能订阅链接]"
   echo "Auto / 主链接: $sub_url"
-  echo "Clash / mihomo Full: ${sub_url}?target=clash"
-  echo "Clash Full: ${sub_url}?target=clash-full"
-  echo "Clash Stable / Argo Only: ${sub_url}?target=clash-stable"
-  echo "mihomo Full: ${sub_url}?target=mihomo"
+  echo "Clash: ${sub_url}?target=clash-full"
+  echo "mihomo: ${sub_url}?target=mihomo"
   echo "Shadowrocket: ${sub_url}?target=shadowrocket-full"
   echo "v2rayN / Base64: ${sub_url}?target=v2rayn"
-  echo "Base64: ${sub_url}?target=base64"
   echo "Raw URI: ${sub_url}?target=raw"
-  echo "HTML: ${sub_url}?target=html"
 }
 
 anytls_uri() {
@@ -3690,15 +3686,11 @@ build_subscription_index_html() {
     <h1>${APP_NAME}</h1>
     <p>主订阅链接会按客户端 User-Agent 自动返回 Clash / mihomo 全量 YAML、通用 Base64 URI 或浏览器页面。</p>
     <p><code>${url}</code></p>
-    <a href="${url}?target=clash">Clash / mihomo Full YAML</a>
-    <a href="${url}?target=clash-full">Clash Full YAML</a>
-    <a href="${url}?target=mihomo">mihomo Full YAML</a>
-    <a href="${url}?target=clash-stable">Clash Stable / Argo Only</a>
+    <a href="${url}?target=clash-full">Clash YAML</a>
+    <a href="${url}?target=mihomo">mihomo YAML</a>
     <a href="${url}?target=shadowrocket-full">Shadowrocket Base64</a>
     <a href="${url}?target=v2rayn">v2rayN / Base64 URI</a>
-    <a href="${url}?target=base64">Base64 URI</a>
     <a href="${url}?target=raw">Raw URI</a>
-    <a href="${url}?target=html">HTML Index</a>
   </main>
 </body>
 </html>
