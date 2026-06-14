@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.19.9 - 2026-06-14
+
+- 直连协议分享 URI 新增 IPv4 兜底：域名没有 A 记录时，自动尝试使用 VPS 公网 IPv4 作为连接地址，SNI / REALITY serverName 仍保留域名
+- Shadowrocket 专用订阅改为发布 Argo / VLESS Reality / Hysteria2 / Shadowsocks-2022，并排除 AnyTLS
+- VLESS TCP REALITY URI 补充 `headerType=none`，Hysteria2 URI 补充 `alpn=h3`
+- 全量 URI 订阅刷新时会重新生成各协议分享链接，避免继续发布旧连接地址
+
 ## 0.19.8 - 2026-06-14
 
 - 智能订阅新增 Shadowrocket 专用 Base64 输出：`target=shadowrocket` 优先发布 Argo 节点，避免 iOS 端导入不稳定直连协议后出现“有延迟但不能上网”

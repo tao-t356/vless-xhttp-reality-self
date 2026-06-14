@@ -94,7 +94,7 @@ https://你的域名:随机高位端口/sub-随机路径
 
 - Clash Verge / Clash / Stash：返回完整 YAML
 - mihomo / Clash Full：返回完整 YAML
-- Shadowrocket：返回保守 Base64（优先 Argo；没有 Argo 时退回 VLESS Reality）
+- Shadowrocket：返回 iOS 兼容 Base64（Argo / VLESS Reality / HY2 / SS2022；不发布 AnyTLS）
 - v2rayN / V2Ray 系：返回 Base64
 - 浏览器：返回 HTML 页面
 - 未识别客户端：默认返回 Base64
@@ -115,7 +115,7 @@ https://你的域名:端口/路径?target=html
 ```
 
 `target=clash` / `target=mihomo` 默认发布全量节点。`target=clash-stable` 只发布兼容性更高的 Argo / VLESS-WS 备用节点。
-`target=shadowrocket` 发布 iOS 端更稳的保守 Base64；`target=shadowrocket-full` 保留全量 URI，便于手动排查直连协议。
+`target=shadowrocket` 发布 iOS 端兼容性更高的 Base64，排除 Shadowrocket 不稳定支持的 AnyTLS；`target=shadowrocket-full` 保留全量 URI，便于手动排查直连协议。
 
 ## 快速开始
 
@@ -180,6 +180,7 @@ bash <(curl -fsSL https://raw.githubusercontent.com/tao-t356/vless-xhttp-reality
 - AnyTLS、Shadowsocks-2022、Hysteria2 是客户端直连高位端口，域名应使用 DNS-only / 灰云
 - Hysteria2 是 UDP 协议，需要放行脚本输出的 UDP 真端口；端口跳跃范围只给高级客户端使用，Clash / mihomo 智能订阅默认使用单端口
 - Cloudflare 橙云不适合直连高位端口节点；Argo 节点除外
+- 如果域名没有 A 记录但 VPS 有公网 IPv4，脚本会在直连协议分享 URI 中优先使用公网 IPv4 作为连接地址，并继续保留域名作为 SNI / REALITY serverName
 - Argo 固定模式使用开头输入的域名作为 Cloudflare Named Tunnel Public Hostname，不需要重复填写 Argo 域名；Cloudflare Zero Trust 里的 Service 需要指向脚本提示的 `http://localhost:<本机端口>`
 - Argo 如果选择 Quick Tunnel，`trycloudflare.com` 域名不是稳定域名，服务重启或重装后可能变化；订阅会用 `www.visa.com` 作为连接地址，SNI / Host 仍使用当前 Tunnel 域名
 - Clash Verge 建议直接导入智能订阅主链接，或使用 `?target=clash`

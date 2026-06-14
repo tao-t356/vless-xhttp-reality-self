@@ -2,7 +2,7 @@
 set -Eeuo pipefail
 
 APP_NAME="vless-xhttp-reality-self"
-APP_VERSION="0.19.8"
+APP_VERSION="0.19.9"
 INSTALL_SCRIPT="/usr/local/bin/${APP_NAME}.sh"
 INSTALL_SCRIPT_URL="https://raw.githubusercontent.com/tao-t356/vless-xhttp-reality-self/main/scripts/install.sh"
 
@@ -201,6 +201,7 @@ ARGO_EDGE_IP_VERSION="auto"
 BBRV3_REBOOT_REQUIRED="0"
 SING_BOX_VERSION_PRINTED="0"
 ACME_HTTP01_HAS_AAAA="0"
+DIRECT_SERVER_ADDR=""
 declare -a ACME_STANDALONE_LISTEN_ARGS=()
 AUTO_ROLLBACK_ARMED="0"
 ROLLBACK_IN_PROGRESS="0"
@@ -1813,6 +1814,64 @@ for info in infos:
 PY
 }
 
+is_global_ipv4() {
+  local value="$1"
+  python3 - "$value" <<'PY'
+import ipaddress
+import sys
+
+try:
+    ip = ipaddress.ip_address(sys.argv[1])
+except ValueError:
+    sys.exit(1)
+
+sys.exit(0 if ip.version == 4 and ip.is_global else 1)
+PY
+}
+
+detect_public_ipv4() {
+  local ip url
+  for url in \
+    "https://api.ipify.org" \
+    "https://ipv4.icanhazip.com" \
+    "https://ifconfig.me/ip"; do
+    ip="$(curl -4 -fsS --connect-timeout 5 --max-time 10 "$url" 2>/dev/null | tr -d '[:space:]' || true)"
+    if [[ -n "$ip" ]] && is_global_ipv4 "$ip"; then
+      printf '%s\n' "$ip"
+      return 0
+    fi
+  done
+  return 1
+}
+
+preferred_direct_server_addr() {
+  local a_records ipv4
+
+  if [[ -n "${DIRECT_SERVER_ADDR:-}" ]]; then
+    printf '%s\n' "$DIRECT_SERVER_ADDR"
+    return 0
+  fi
+
+  if [[ -z "${DOMAIN:-}" ]]; then
+    return 1
+  fi
+
+  a_records="$(resolve_domain_ips 4 "$DOMAIN" || true)"
+  if [[ -n "$a_records" ]]; then
+    DIRECT_SERVER_ADDR="$DOMAIN"
+    printf '%s\n' "$DIRECT_SERVER_ADDR"
+    return 0
+  fi
+
+  if ipv4="$(detect_public_ipv4)"; then
+    DIRECT_SERVER_ADDR="$ipv4"
+  else
+    DIRECT_SERVER_ADDR="$DOMAIN"
+  fi
+
+  printf '%s\n' "$DIRECT_SERVER_ADDR"
+}
+
 local_global_ipv6_addresses() {
   command -v ip >/dev/null 2>&1 || return 0
   ip -o -6 addr show scope global 2>/dev/null \
@@ -2533,12 +2592,13 @@ calc_cert_public_key_pin_sha256() {
 }
 
 resolve_hy2_server_addr() {
-  HY2_SERVER_ADDR="$DOMAIN"
+  HY2_SERVER_ADDR="$(preferred_direct_server_addr || printf '%s\n' "$DOMAIN")"
   HY2_TLS_SNI="$DOMAIN"
 }
 
 build_client_files() {
-  local e_sni e_pbk e_sid e_spx e_label uri
+  local e_sni e_pbk e_sid e_spx e_label server_addr uri
+  server_addr="$(preferred_direct_server_addr || printf '%s\n' "$DOMAIN")"
   e_sni="$(urlenc "$DOMAIN")"
   e_pbk="$(urlenc "$PUBLIC_KEY")"
   e_sid="$(urlenc "$SHORT_ID")"
@@ -2553,7 +2613,7 @@ build_client_files() {
       "settings": {
         "vnext": [
           {
-            "address": "$DOMAIN",
+            "address": "$server_addr",
             "port": 443,
             "users": [
               {
@@ -2580,10 +2640,11 @@ build_client_files() {
 }
 EOF
 
-  uri="vless://${UUID}@${DOMAIN}:443?encryption=none&security=reality&sni=${e_sni}&fp=chrome&pbk=${e_pbk}&sid=${e_sid}&type=tcp&spx=${e_spx}#${e_label}"
+  uri="vless://${UUID}@${server_addr}:443?encryption=none&security=reality&sni=${e_sni}&fp=chrome&pbk=${e_pbk}&sid=${e_sid}&type=tcp&headerType=none&spx=${e_spx}#${e_label}"
 
   cat > "$SHARE_TXT" <<EOF
 domain: $DOMAIN
+serverAddress: $server_addr
 uuid: $UUID
 publicKey: $PUBLIC_KEY
 shortId: $SHORT_ID
@@ -2768,12 +2829,12 @@ generate_ss2022_password() {
 }
 
 resolve_anytls_server_addr() {
-  ANYTLS_SERVER_ADDR="$DOMAIN"
+  ANYTLS_SERVER_ADDR="$(preferred_direct_server_addr || printf '%s\n' "$DOMAIN")"
   ANYTLS_TLS_SNI="$DOMAIN"
 }
 
 resolve_ss2022_server_addr() {
-  SS2022_SERVER_ADDR="$DOMAIN"
+  SS2022_SERVER_ADDR="$(preferred_direct_server_addr || printf '%s\n' "$DOMAIN")"
 }
 
 detect_mihomo_asset() {
@@ -2835,6 +2896,7 @@ write_anytls_config() {
 
 build_anytls_share_files() {
   local label
+  resolve_anytls_server_addr
   label="$NODE_NAME_ANYTLS"
 
   cat > "$ANYTLS_CLIENT_YAML" <<EOF
@@ -2975,6 +3037,7 @@ write_ss2022_config() {
 
 build_ss2022_share_files() {
   local label
+  resolve_ss2022_server_addr
   label="$NODE_NAME_SS2022"
 
   cat > "$SS2022_CLIENT_YAML" <<EOF
@@ -3100,13 +3163,15 @@ write_hysteria2_config() {
 }
 
 build_hysteria2_share_files() {
-  local e_auth e_label e_obfs_pass nohop_uri uri pin_sha256 pubkey_pin_sha256
+  local e_auth e_label e_obfs_pass e_sni nohop_uri uri pin_sha256 pubkey_pin_sha256
+  resolve_hy2_server_addr
   pin_sha256="$(calc_cert_pin_sha256)"
   pubkey_pin_sha256="$(calc_cert_public_key_pin_sha256)"
   e_auth="$(urlenc "$HY2_PASSWORD")"
+  e_sni="$(urlenc "$HY2_TLS_SNI")"
   e_label="$(urlenc "$NODE_NAME_HY2")"
-  uri="hysteria2://${e_auth}@${HY2_SERVER_ADDR}:${HY2_PORT},${HY2_PORT_RANGE}/?insecure=1&sni=${HY2_TLS_SNI}"
-  nohop_uri="hysteria2://${e_auth}@${HY2_SERVER_ADDR}:${HY2_PORT}/?insecure=1&sni=${HY2_TLS_SNI}"
+  uri="hysteria2://${e_auth}@${HY2_SERVER_ADDR}:${HY2_PORT},${HY2_PORT_RANGE}/?insecure=1&sni=${e_sni}&alpn=h3"
+  nohop_uri="hysteria2://${e_auth}@${HY2_SERVER_ADDR}:${HY2_PORT}/?insecure=1&sni=${e_sni}&alpn=h3"
   if [[ "${HY2_OBFS_ENABLED:-0}" == "1" ]]; then
     e_obfs_pass="$(urlenc "$HY2_OBFS_PASSWORD")"
     uri="${uri}&obfs=salamander&obfs-password=${e_obfs_pass}"
@@ -3262,18 +3327,22 @@ write_uri_subscription_raw() {
 
   : > "$out_file"
 
-  if has_vless_install && [[ -f "$SUB_RAW_TXT" ]]; then
-    sed '/^[[:space:]]*$/d' "$SUB_RAW_TXT" >> "$out_file"
+  if has_vless_install; then
+    build_client_files
+    if [[ -f "$SUB_RAW_TXT" ]]; then
+      sed '/^[[:space:]]*$/d' "$SUB_RAW_TXT" >> "$out_file"
+    fi
   fi
 
-  if has_hy2_install && [[ -f "$HY2_SUB_RAW_TXT" ]]; then
-    sed '/^[[:space:]]*$/d' "$HY2_SUB_RAW_TXT" >> "$out_file"
+  if has_hy2_install; then
+    build_hysteria2_share_files
+    if [[ -f "$HY2_SUB_RAW_TXT" ]]; then
+      sed '/^[[:space:]]*$/d' "$HY2_SUB_RAW_TXT" >> "$out_file"
+    fi
   fi
 
   if has_anytls_install; then
-    if [[ ! -f "$ANYTLS_SUB_RAW_TXT" ]]; then
-      build_anytls_share_files
-    fi
+    build_anytls_share_files
     if [[ -f "$ANYTLS_SUB_RAW_TXT" ]]; then
       sed '/^[[:space:]]*$/d' "$ANYTLS_SUB_RAW_TXT" >> "$out_file"
     else
@@ -3283,9 +3352,7 @@ write_uri_subscription_raw() {
   fi
 
   if has_ss2022_install; then
-    if [[ ! -f "$SS2022_SUB_RAW_TXT" ]]; then
-      build_ss2022_share_files
-    fi
+    build_ss2022_share_files
     if [[ -f "$SS2022_SUB_RAW_TXT" ]]; then
       sed '/^[[:space:]]*$/d' "$SS2022_SUB_RAW_TXT" >> "$out_file"
     else
@@ -3316,9 +3383,8 @@ write_shadowrocket_subscription_raw() {
 
   : > "$out_file"
 
-  # Shadowrocket can import broad URI subscriptions, but newer or direct-only
-  # protocols often appear healthy in latency checks while failing real traffic.
-  # Prefer the Cloudflare Tunnel-backed node when available.
+  # AnyTLS is intentionally excluded: it is a mihomo/Clash Meta protocol, not a
+  # reliable Shadowrocket target. Keep the iOS feed to protocols it can use.
   if has_argo_install; then
     ensure_argo_quick_service
     resolve_argo_domain "0" || true
@@ -3333,8 +3399,25 @@ write_shadowrocket_subscription_raw() {
     fi
   fi
 
-  if [[ ! -s "$out_file" ]] && has_vless_install && [[ -f "$SUB_RAW_TXT" ]]; then
+  if has_vless_install; then
+    build_client_files
+  fi
+  if has_vless_install && [[ -f "$SUB_RAW_TXT" ]]; then
     sed '/^[[:space:]]*$/d' "$SUB_RAW_TXT" >> "$out_file"
+  fi
+
+  if has_hy2_install; then
+    build_hysteria2_share_files
+  fi
+  if has_hy2_install && [[ -f "$HY2_SUB_RAW_TXT" ]]; then
+    sed '/^[[:space:]]*$/d' "$HY2_SUB_RAW_TXT" >> "$out_file"
+  fi
+
+  if has_ss2022_install; then
+    build_ss2022_share_files
+  fi
+  if has_ss2022_install && [[ -f "$SS2022_SUB_RAW_TXT" ]]; then
+    sed '/^[[:space:]]*$/d' "$SS2022_SUB_RAW_TXT" >> "$out_file"
   fi
 
   [[ -s "$out_file" ]]
