@@ -94,7 +94,7 @@ https://你的域名:随机高位端口/sub-随机路径
 
 - Clash Verge / Clash / Stash：返回完整 YAML
 - mihomo / Clash Full：返回完整 YAML
-- Shadowrocket：返回 iOS 兼容 Base64（Argo / VLESS Reality / HY2 / SS2022；不发布 AnyTLS）
+- Shadowrocket：返回全量 Base64
 - v2rayN / V2Ray 系：返回 Base64
 - 浏览器：返回 HTML 页面
 - 未识别客户端：默认返回 Base64
@@ -106,7 +106,6 @@ https://你的域名:端口/路径?target=clash
 https://你的域名:端口/路径?target=mihomo
 https://你的域名:端口/路径?target=clash-full
 https://你的域名:端口/路径?target=clash-stable
-https://你的域名:端口/路径?target=shadowrocket
 https://你的域名:端口/路径?target=shadowrocket-full
 https://你的域名:端口/路径?target=v2rayn
 https://你的域名:端口/路径?target=raw
@@ -115,7 +114,7 @@ https://你的域名:端口/路径?target=html
 ```
 
 `target=clash` / `target=mihomo` 默认发布全量节点。`target=clash-stable` 只发布兼容性更高的 Argo / VLESS-WS 备用节点。
-`target=shadowrocket` 发布 iOS 端兼容性更高的 Base64，排除 Shadowrocket 不稳定支持的 AnyTLS；`target=shadowrocket-full` 保留全量 URI，便于手动排查直连协议。
+`target=shadowrocket-full` 作为 Shadowrocket 入口发布全量 Base64；`target=shadowrocket` 仍作为兼容别名返回同样内容。
 
 ## 快速开始
 

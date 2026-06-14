@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.19.10 - 2026-06-14
+
+- 菜单 3 和安装完成输出现在一次性打印全部智能订阅入口
+- Shadowrocket 输出只保留全量 Base64 入口，并以 `Shadowrocket` 名称展示；`target=shadowrocket` 保留为全量 Base64 兼容别名
+
 ## 0.19.9 - 2026-06-14
 
 - 直连协议分享 URI 新增 IPv4 兜底：域名没有 A 记录时，自动尝试使用 VPS 公网 IPv4 作为连接地址，SNI / REALITY serverName 仍保留域名

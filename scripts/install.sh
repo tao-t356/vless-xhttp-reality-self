@@ -2,7 +2,7 @@
 set -Eeuo pipefail
 
 APP_NAME="vless-xhttp-reality-self"
-APP_VERSION="0.19.9"
+APP_VERSION="0.19.10"
 INSTALL_SCRIPT="/usr/local/bin/${APP_NAME}.sh"
 INSTALL_SCRIPT_URL="https://raw.githubusercontent.com/tao-t356/vless-xhttp-reality-self/main/scripts/install.sh"
 
@@ -83,8 +83,6 @@ SS2022_QR_PNG="/root/${APP_NAME}-ss2022-node-qr.png"
 SUBSCRIPTION_DIR="${STATE_DIR}/subscription"
 SUB_URI_RAW_TXT="${SUBSCRIPTION_DIR}/raw.txt"
 SUB_URI_B64_TXT="${SUBSCRIPTION_DIR}/base64.txt"
-SUB_SHADOWROCKET_RAW_TXT="${SUBSCRIPTION_DIR}/shadowrocket-raw.txt"
-SUB_SHADOWROCKET_B64_TXT="${SUBSCRIPTION_DIR}/shadowrocket-base64.txt"
 SUB_CLASH_YAML="${SUBSCRIPTION_DIR}/clash.yaml"
 SUB_CLASH_STABLE_YAML="${SUBSCRIPTION_DIR}/clash-stable.yaml"
 SUB_INDEX_HTML="${SUBSCRIPTION_DIR}/index.html"
@@ -2554,6 +2552,27 @@ subscription_url() {
   fi
 }
 
+print_subscription_links() {
+  local sub_url="${1:-}"
+
+  if [[ -z "$sub_url" ]]; then
+    sub_url="$(subscription_url)"
+  fi
+  [[ -n "$sub_url" ]] || return 1
+
+  echo "[智能订阅链接]"
+  echo "Auto / 主链接: $sub_url"
+  echo "Clash / mihomo Full: ${sub_url}?target=clash"
+  echo "Clash Full: ${sub_url}?target=clash-full"
+  echo "Clash Stable / Argo Only: ${sub_url}?target=clash-stable"
+  echo "mihomo Full: ${sub_url}?target=mihomo"
+  echo "Shadowrocket: ${sub_url}?target=shadowrocket-full"
+  echo "v2rayN / Base64: ${sub_url}?target=v2rayn"
+  echo "Base64: ${sub_url}?target=base64"
+  echo "Raw URI: ${sub_url}?target=raw"
+  echo "HTML: ${sub_url}?target=html"
+}
+
 anytls_uri() {
   local e_pass e_sni e_label
   e_pass="$(urlenc "$ANYTLS_PASSWORD")"
@@ -2740,8 +2759,7 @@ show_node_info() {
   if has_subscription_service; then
     local sub_url
     sub_url="$(subscription_url)"
-    echo "[智能订阅链接]"
-    echo "$sub_url"
+    print_subscription_links "$sub_url"
     echo
     if command -v qrencode >/dev/null 2>&1 && [[ -n "$sub_url" ]]; then
       echo "----- 智能订阅二维码 -----"
@@ -3378,51 +3396,6 @@ write_uri_subscription_raw() {
   [[ -s "$out_file" ]]
 }
 
-write_shadowrocket_subscription_raw() {
-  local out_file="$1"
-
-  : > "$out_file"
-
-  # AnyTLS is intentionally excluded: it is a mihomo/Clash Meta protocol, not a
-  # reliable Shadowrocket target. Keep the iOS feed to protocols it can use.
-  if has_argo_install; then
-    ensure_argo_quick_service
-    resolve_argo_domain "0" || true
-    if [[ -n "${ARGO_DOMAIN:-}" ]]; then
-      build_argo_share_files "0" || true
-      if [[ -f "$ARGO_SUB_RAW_TXT" ]]; then
-        sed '/^[[:space:]]*$/d' "$ARGO_SUB_RAW_TXT" >> "$out_file"
-      else
-        argo_uri >> "$out_file"
-        printf '\n' >> "$out_file"
-      fi
-    fi
-  fi
-
-  if has_vless_install; then
-    build_client_files
-  fi
-  if has_vless_install && [[ -f "$SUB_RAW_TXT" ]]; then
-    sed '/^[[:space:]]*$/d' "$SUB_RAW_TXT" >> "$out_file"
-  fi
-
-  if has_hy2_install; then
-    build_hysteria2_share_files
-  fi
-  if has_hy2_install && [[ -f "$HY2_SUB_RAW_TXT" ]]; then
-    sed '/^[[:space:]]*$/d' "$HY2_SUB_RAW_TXT" >> "$out_file"
-  fi
-
-  if has_ss2022_install; then
-    build_ss2022_share_files
-  fi
-  if has_ss2022_install && [[ -f "$SS2022_SUB_RAW_TXT" ]]; then
-    sed '/^[[:space:]]*$/d' "$SS2022_SUB_RAW_TXT" >> "$out_file"
-  fi
-
-  [[ -s "$out_file" ]]
-}
-
 append_clash_proxy_names() {
   local name
   for name in "$@"; do
@@ -3716,12 +3689,14 @@ build_subscription_index_html() {
     <p>主订阅链接会按客户端 User-Agent 自动返回 Clash / mihomo 全量 YAML、通用 Base64 URI 或浏览器页面。</p>
     <p><code>${url}</code></p>
     <a href="${url}?target=clash">Clash / mihomo Full YAML</a>
-    <a href="${url}?target=clash-stable">Clash Stable / Argo Only</a>
+    <a href="${url}?target=clash-full">Clash Full YAML</a>
     <a href="${url}?target=mihomo">mihomo Full YAML</a>
-    <a href="${url}?target=shadowrocket">Shadowrocket Stable Base64</a>
-    <a href="${url}?target=shadowrocket-full">Shadowrocket Full Base64</a>
+    <a href="${url}?target=clash-stable">Clash Stable / Argo Only</a>
+    <a href="${url}?target=shadowrocket-full">Shadowrocket Base64</a>
     <a href="${url}?target=v2rayn">v2rayN / Base64 URI</a>
+    <a href="${url}?target=base64">Base64 URI</a>
     <a href="${url}?target=raw">Raw URI</a>
+    <a href="${url}?target=html">HTML Index</a>
   </main>
 </body>
 </html>
@@ -3755,7 +3730,7 @@ TARGETS = {
     "raw": ("raw.txt", "text/plain; charset=utf-8"),
     "base64": ("base64.txt", "text/plain; charset=utf-8"),
     "v2rayn": ("base64.txt", "text/plain; charset=utf-8"),
-    "shadowrocket": ("shadowrocket-base64.txt", "text/plain; charset=utf-8"),
+    "shadowrocket": ("base64.txt", "text/plain; charset=utf-8"),
     "shadowrocket-full": ("base64.txt", "text/plain; charset=utf-8"),
     "html": ("index.html", "text/html; charset=utf-8"),
 }
@@ -3848,7 +3823,7 @@ class SubscriptionHandler(http.server.BaseHTTPRequestHandler):
         if any(item in ua for item in CLASH_UA):
             return "clash"
         if any(item in ua for item in SHADOWROCKET_UA):
-            return "shadowrocket"
+            return "shadowrocket-full"
         if any(item in ua for item in BASE64_UA):
             return "base64"
         if any(item in ua for item in BROWSER_UA):
@@ -3930,16 +3905,11 @@ build_subscription_payload_files() {
   mkdir -p "$SUBSCRIPTION_DIR"
 
   if ! write_uri_subscription_raw "$SUB_URI_RAW_TXT"; then
-    rm -f "$SUB_URI_RAW_TXT" "$SUB_URI_B64_TXT" "$SUB_SHADOWROCKET_RAW_TXT" "$SUB_SHADOWROCKET_B64_TXT" "$SUB_CLASH_YAML" "$SUB_INDEX_HTML"
+    rm -f "$SUB_URI_RAW_TXT" "$SUB_URI_B64_TXT" "$SUB_CLASH_YAML" "$SUB_INDEX_HTML"
     return 1
   fi
 
   base64 -w 0 < "$SUB_URI_RAW_TXT" > "$SUB_URI_B64_TXT"
-  if write_shadowrocket_subscription_raw "$SUB_SHADOWROCKET_RAW_TXT"; then
-    base64 -w 0 < "$SUB_SHADOWROCKET_RAW_TXT" > "$SUB_SHADOWROCKET_B64_TXT"
-  else
-    rm -f "$SUB_SHADOWROCKET_RAW_TXT" "$SUB_SHADOWROCKET_B64_TXT"
-  fi
   build_subscription_clash_yaml
   build_subscription_clash_stable_yaml || true
   build_subscription_index_html
@@ -4804,9 +4774,6 @@ argo_subscription_needs_refresh() {
     if [[ ! -s "$SUB_URI_RAW_TXT" ]] || ! grep -Fq "$ARGO_DOMAIN" "$SUB_URI_RAW_TXT"; then
       return 0
     fi
-    if [[ ! -s "$SUB_SHADOWROCKET_RAW_TXT" ]] || ! grep -Fq "$ARGO_DOMAIN" "$SUB_SHADOWROCKET_RAW_TXT"; then
-      return 0
-    fi
     if [[ ! -s "$SUB_CLASH_YAML" ]] || ! grep -Fq "$ARGO_DOMAIN" "$SUB_CLASH_YAML"; then
       return 0
     fi
@@ -5102,16 +5069,7 @@ show_combined_subscription() {
   if has_subscription_service; then
     local sub_url
     sub_url="$(subscription_url)"
-    echo "智能订阅链接: $sub_url"
-    echo "Clash / mihomo Full: ${sub_url}?target=clash"
-    echo "Clash Stable / Argo Only: ${sub_url}?target=clash-stable"
-    echo "mihomo Full: ${sub_url}?target=mihomo"
-    echo "Clash Full: ${sub_url}?target=clash-full"
-    echo "v2rayN/Base64: ${sub_url}?target=v2rayn"
-    echo "Base64: ${sub_url}?target=base64"
-    echo "Shadowrocket: ${sub_url}?target=shadowrocket"
-    echo "Shadowrocket Full: ${sub_url}?target=shadowrocket-full"
-    echo "Raw URI: ${sub_url}?target=raw"
+    print_subscription_links "$sub_url"
   fi
   echo
   echo "----- 合并订阅原文 -----"
