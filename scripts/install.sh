@@ -2717,6 +2717,8 @@ show_node_info() {
   build_combined_subscription_files || true
 
   cyan "================ 节点信息 ================"
+  echo "脚本版本: ${APP_VERSION}"
+  echo
 
   if has_vless_install; then
     echo "[VLESS URL]"
