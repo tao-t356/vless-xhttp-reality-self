@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.19.8 - 2026-06-14
+
+- 智能订阅新增 Shadowrocket 专用 Base64 输出：`target=shadowrocket` 优先发布 Argo 节点，避免 iOS 端导入不稳定直连协议后出现“有延迟但不能上网”
+- 保留 `target=shadowrocket-full` 作为全量 URI Base64，方便手动排查 VLESS / HY2 / AnyTLS / SS2022
+- VLESS TCP REALITY 分享 URI 补充 `spx=/`，提高 Reality 客户端兼容性
+
 ## 0.19.7 - 2026-06-11
 
 - Argo 新增 Cloudflare Named Tunnel 固定域名模式，默认复用安装开头输入的域名，不再额外要求填写 Argo 域名

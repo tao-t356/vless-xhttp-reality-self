@@ -2,7 +2,7 @@
 set -Eeuo pipefail
 
 APP_NAME="vless-xhttp-reality-self"
-APP_VERSION="0.19.7"
+APP_VERSION="0.19.8"
 INSTALL_SCRIPT="/usr/local/bin/${APP_NAME}.sh"
 INSTALL_SCRIPT_URL="https://raw.githubusercontent.com/tao-t356/vless-xhttp-reality-self/main/scripts/install.sh"
 
@@ -83,6 +83,8 @@ SS2022_QR_PNG="/root/${APP_NAME}-ss2022-node-qr.png"
 SUBSCRIPTION_DIR="${STATE_DIR}/subscription"
 SUB_URI_RAW_TXT="${SUBSCRIPTION_DIR}/raw.txt"
 SUB_URI_B64_TXT="${SUBSCRIPTION_DIR}/base64.txt"
+SUB_SHADOWROCKET_RAW_TXT="${SUBSCRIPTION_DIR}/shadowrocket-raw.txt"
+SUB_SHADOWROCKET_B64_TXT="${SUBSCRIPTION_DIR}/shadowrocket-base64.txt"
 SUB_CLASH_YAML="${SUBSCRIPTION_DIR}/clash.yaml"
 SUB_CLASH_STABLE_YAML="${SUBSCRIPTION_DIR}/clash-stable.yaml"
 SUB_INDEX_HTML="${SUBSCRIPTION_DIR}/index.html"
@@ -2536,10 +2538,11 @@ resolve_hy2_server_addr() {
 }
 
 build_client_files() {
-  local e_sni e_pbk e_sid e_label uri
+  local e_sni e_pbk e_sid e_spx e_label uri
   e_sni="$(urlenc "$DOMAIN")"
   e_pbk="$(urlenc "$PUBLIC_KEY")"
   e_sid="$(urlenc "$SHORT_ID")"
+  e_spx="$(urlenc "/")"
   e_label="$(urlenc "$NODE_NAME_VLESS")"
 
   cat > "$CLIENT_JSON" <<EOF
@@ -2577,7 +2580,7 @@ build_client_files() {
 }
 EOF
 
-  uri="vless://${UUID}@${DOMAIN}:443?encryption=none&security=reality&sni=${e_sni}&fp=chrome&pbk=${e_pbk}&sid=${e_sid}&type=tcp#${e_label}"
+  uri="vless://${UUID}@${DOMAIN}:443?encryption=none&security=reality&sni=${e_sni}&fp=chrome&pbk=${e_pbk}&sid=${e_sid}&type=tcp&spx=${e_spx}#${e_label}"
 
   cat > "$SHARE_TXT" <<EOF
 domain: $DOMAIN
@@ -3308,6 +3311,35 @@ write_uri_subscription_raw() {
   [[ -s "$out_file" ]]
 }
 
+write_shadowrocket_subscription_raw() {
+  local out_file="$1"
+
+  : > "$out_file"
+
+  # Shadowrocket can import broad URI subscriptions, but newer or direct-only
+  # protocols often appear healthy in latency checks while failing real traffic.
+  # Prefer the Cloudflare Tunnel-backed node when available.
+  if has_argo_install; then
+    ensure_argo_quick_service
+    resolve_argo_domain "0" || true
+    if [[ -n "${ARGO_DOMAIN:-}" ]]; then
+      build_argo_share_files "0" || true
+      if [[ -f "$ARGO_SUB_RAW_TXT" ]]; then
+        sed '/^[[:space:]]*$/d' "$ARGO_SUB_RAW_TXT" >> "$out_file"
+      else
+        argo_uri >> "$out_file"
+        printf '\n' >> "$out_file"
+      fi
+    fi
+  fi
+
+  if [[ ! -s "$out_file" ]] && has_vless_install && [[ -f "$SUB_RAW_TXT" ]]; then
+    sed '/^[[:space:]]*$/d' "$SUB_RAW_TXT" >> "$out_file"
+  fi
+
+  [[ -s "$out_file" ]]
+}
+
 append_clash_proxy_names() {
   local name
   for name in "$@"; do
@@ -3603,6 +3635,8 @@ build_subscription_index_html() {
     <a href="${url}?target=clash">Clash / mihomo Full YAML</a>
     <a href="${url}?target=clash-stable">Clash Stable / Argo Only</a>
     <a href="${url}?target=mihomo">mihomo Full YAML</a>
+    <a href="${url}?target=shadowrocket">Shadowrocket Stable Base64</a>
+    <a href="${url}?target=shadowrocket-full">Shadowrocket Full Base64</a>
     <a href="${url}?target=v2rayn">v2rayN / Base64 URI</a>
     <a href="${url}?target=raw">Raw URI</a>
   </main>
@@ -3638,13 +3672,15 @@ TARGETS = {
     "raw": ("raw.txt", "text/plain; charset=utf-8"),
     "base64": ("base64.txt", "text/plain; charset=utf-8"),
     "v2rayn": ("base64.txt", "text/plain; charset=utf-8"),
-    "shadowrocket": ("base64.txt", "text/plain; charset=utf-8"),
+    "shadowrocket": ("shadowrocket-base64.txt", "text/plain; charset=utf-8"),
+    "shadowrocket-full": ("base64.txt", "text/plain; charset=utf-8"),
     "html": ("index.html", "text/html; charset=utf-8"),
 }
 
 MIHOMO_UA = ("mihomo", "meta")
 CLASH_UA = ("clash", "stash", "verge", "flclash")
-BASE64_UA = ("v2ray", "v2rayn", "shadowrocket", "streisand", "nekobox", "hiddify")
+SHADOWROCKET_UA = ("shadowrocket",)
+BASE64_UA = ("v2ray", "v2rayn", "streisand", "nekobox", "hiddify")
 BROWSER_UA = ("mozilla", "chrome", "safari", "firefox", "edge", "edg/", "opera")
 
 
@@ -3728,6 +3764,8 @@ class SubscriptionHandler(http.server.BaseHTTPRequestHandler):
             return "mihomo"
         if any(item in ua for item in CLASH_UA):
             return "clash"
+        if any(item in ua for item in SHADOWROCKET_UA):
+            return "shadowrocket"
         if any(item in ua for item in BASE64_UA):
             return "base64"
         if any(item in ua for item in BROWSER_UA):
@@ -3809,11 +3847,16 @@ build_subscription_payload_files() {
   mkdir -p "$SUBSCRIPTION_DIR"
 
   if ! write_uri_subscription_raw "$SUB_URI_RAW_TXT"; then
-    rm -f "$SUB_URI_RAW_TXT" "$SUB_URI_B64_TXT" "$SUB_CLASH_YAML" "$SUB_INDEX_HTML"
+    rm -f "$SUB_URI_RAW_TXT" "$SUB_URI_B64_TXT" "$SUB_SHADOWROCKET_RAW_TXT" "$SUB_SHADOWROCKET_B64_TXT" "$SUB_CLASH_YAML" "$SUB_INDEX_HTML"
     return 1
   fi
 
   base64 -w 0 < "$SUB_URI_RAW_TXT" > "$SUB_URI_B64_TXT"
+  if write_shadowrocket_subscription_raw "$SUB_SHADOWROCKET_RAW_TXT"; then
+    base64 -w 0 < "$SUB_SHADOWROCKET_RAW_TXT" > "$SUB_SHADOWROCKET_B64_TXT"
+  else
+    rm -f "$SUB_SHADOWROCKET_RAW_TXT" "$SUB_SHADOWROCKET_B64_TXT"
+  fi
   build_subscription_clash_yaml
   build_subscription_clash_stable_yaml || true
   build_subscription_index_html
@@ -4678,6 +4721,9 @@ argo_subscription_needs_refresh() {
     if [[ ! -s "$SUB_URI_RAW_TXT" ]] || ! grep -Fq "$ARGO_DOMAIN" "$SUB_URI_RAW_TXT"; then
       return 0
     fi
+    if [[ ! -s "$SUB_SHADOWROCKET_RAW_TXT" ]] || ! grep -Fq "$ARGO_DOMAIN" "$SUB_SHADOWROCKET_RAW_TXT"; then
+      return 0
+    fi
     if [[ ! -s "$SUB_CLASH_YAML" ]] || ! grep -Fq "$ARGO_DOMAIN" "$SUB_CLASH_YAML"; then
       return 0
     fi
@@ -4981,6 +5027,7 @@ show_combined_subscription() {
     echo "v2rayN/Base64: ${sub_url}?target=v2rayn"
     echo "Base64: ${sub_url}?target=base64"
     echo "Shadowrocket: ${sub_url}?target=shadowrocket"
+    echo "Shadowrocket Full: ${sub_url}?target=shadowrocket-full"
     echo "Raw URI: ${sub_url}?target=raw"
   fi
   echo
