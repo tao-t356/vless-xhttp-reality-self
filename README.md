@@ -127,7 +127,7 @@ sudo ./scripts/install.sh
 ### 一行命令运行
 
 ```bash
-bash <(curl -fsSL https://raw.githubusercontent.com/tao-t356/vless-xhttp-reality-self/main/scripts/install.sh)
+bash <(curl -Ls https://raw.githubusercontent.com/tao-t356/vless-xhttp-reality-self/main/install.sh)
 ```
 
 ## 安装前要求
