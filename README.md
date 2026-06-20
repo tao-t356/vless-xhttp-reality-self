@@ -11,7 +11,7 @@
 - VLESS 使用 **TCP + REALITY**
 - REALITY 仍支持“偷自己”：握手目标指向本机 Nginx 伪装站 `127.0.0.1:8443`
 - Hysteria2 / AnyTLS / Shadowsocks-2022 / Argo 本地 VLESS-WS 入站都写入同一个 sing-box 配置
-- Argo 使用 `cloudflared`，支持 Cloudflare Named Tunnel 固定域名；也可回退 Quick Tunnel
+- Argo 使用 `cloudflared` Quick Tunnel，免 Cloudflare 账号配置
 - Clash / Clash Verge / mihomo 智能订阅默认输出完整 YAML
 - Clash YAML 只有一个 `PROXY` 手选分组，不再生成额外 `AUTO` 测速组
 
@@ -23,7 +23,7 @@
 - Hysteria2
 - AnyTLS
 - Shadowsocks-2022
-- Argo / Cloudflare Named Tunnel 或 Quick Tunnel / VLESS-WS
+- Argo / Cloudflare Quick Tunnel / VLESS-WS
 - HTTPS 智能订阅
 
 ## 项目特点
@@ -33,11 +33,11 @@
 - 自动申请并安装 Let's Encrypt 证书
 - 自动部署本机伪装站
 - 自动检测并迁移现有 **Nginx 443 网站** 到 `127.0.0.1:8443`
-- 默认一键安装可同时部署五种协议并安装 BBRv3 内核
+- 默认一键安装可同时部署五种协议、BBRv3 内核和 VPNGate TOP20 出站
 - Hysteria2 支持可选 `obfs: salamander`
 - AnyTLS 导出 Clash / mihomo YAML 和 `anytls://` URI
 - Shadowsocks-2022 自动按 CPU 选择 `2022-blake3-aes-128-gcm` 或 `2022-blake3-chacha20-poly1305`
-- Argo 默认使用开头输入的域名作为 Cloudflare Named Tunnel 固定 Host/SNI，客户端连接地址固定导出为 `www.visa.com:443`
+- Argo 默认使用免账号 Quick Tunnel；客户端连接地址固定导出为 `www.visa.com:443`，SNI / Host 使用当前 trycloudflare.com 域名
 - 维护操作失败时会尝试自动回滚到最近备份
 
 ## 架构说明
@@ -76,10 +76,11 @@ flowchart TD
 1) VLESS-TCP-REALITY（sing-box）
 2) Hysteria2（sing-box）
 3) AnyTLS（sing-box 服务端 / Clash 系客户端）
-4) Argo / Cloudflare Tunnel（固定域名优先）
+4) Argo / Cloudflare Tunnel（免账号 Quick Tunnel）
 5) Shadowsocks-2022（sing-box 服务端 / TCP+UDP）
 6) VLESS + Hysteria2 + AnyTLS + Argo + Shadowsocks-2022（不强制换内核）
-7) VLESS + Hysteria2 + AnyTLS + Argo + Shadowsocks-2022 + BBRv3（推荐，回车默认）
+7) VLESS + Hysteria2 + AnyTLS + Argo + Shadowsocks-2022 + BBRv3
+8) VLESS + Hysteria2 + AnyTLS + Argo + Shadowsocks-2022 + BBRv3 + VPNGate TOP20 出站（推荐，回车默认）
 ```
 
 ## 智能订阅
@@ -112,6 +113,26 @@ https://你的域名:端口/路径?target=raw
 
 `target=clash-full` / `target=mihomo` 默认发布全量节点。`target=clash-stable` 仍可手动使用，只发布兼容性更高的 Argo / VLESS-WS 备用节点。
 `target=shadowrocket-full` 作为 Shadowrocket 入口发布全量 Base64；`target=shadowrocket` 仍作为兼容别名返回同样内容。
+
+### VPNGate TOP20 聚合订阅
+
+菜单 `10) VPNGate TOP20 聚合订阅` 会从 VPNGate 拉取 OpenVPN 节点，按全局延时优先、速度次优筛选 TOP 20。脚本会在 VPS 上同时维护这些 OpenVPN 隧道，并把每个隧道挂到一个仅本机可访问的 SOCKS5 出口。
+
+客户端订阅里不会暴露裸 SOCKS5。每个 VPNGate 节点都会包装成一个 VLESS/REALITY 节点，客户端先连到你的 VPS 加密入口，再由 sing-box 在 VPS 内部分流到对应的 VPNGate 出口。
+
+客户端里看到的节点名类似：
+
+```text
+VPN-JP-住宅1
+VPN-KR-机房1
+VPN-US-住宅1
+```
+
+国家和 `住宅/机房/移动` 只用于识别，不参与优先级。启用前需要先安装 VLESS-TCP-REALITY；不需要对公网放行 VPNGate 内部 SOCKS5 端口范围。
+
+## 闭源二进制发布
+
+如果不想公开源码，可以使用“私有源码仓库 + 公开安装器 + GitHub Release 二进制包”的模式，详见 [docs/CLOSED_SOURCE_RELEASE.md](docs/CLOSED_SOURCE_RELEASE.md)。
 
 ## 快速开始
 
@@ -177,8 +198,7 @@ bash <(curl -Ls https://raw.githubusercontent.com/tao-t356/vless-xhttp-reality-s
 - Hysteria2 是 UDP 协议，需要放行脚本输出的 UDP 真端口；端口跳跃范围只给高级客户端使用，Clash / mihomo 智能订阅默认使用单端口
 - Cloudflare 橙云不适合直连高位端口节点；Argo 节点除外
 - 如果域名没有 A 记录但 VPS 有公网 IPv4，脚本会在直连协议分享 URI 中优先使用公网 IPv4 作为连接地址，并继续保留域名作为 SNI / REALITY serverName
-- Argo 固定模式使用开头输入的域名作为 Cloudflare Named Tunnel Public Hostname，不需要重复填写 Argo 域名；Cloudflare Zero Trust 里的 Service 需要指向脚本提示的 `http://localhost:<本机端口>`
-- Argo 如果选择 Quick Tunnel，`trycloudflare.com` 域名不是稳定域名，服务重启或重装后可能变化；订阅会用 `www.visa.com` 作为连接地址，SNI / Host 仍使用当前 Tunnel 域名
+- Argo 使用 Quick Tunnel，`trycloudflare.com` 域名不是稳定域名，服务重启或重装后可能变化；订阅会用 `www.visa.com` 作为连接地址，SNI / Host 仍使用当前 Tunnel 域名
 - Clash Verge 建议直接导入智能订阅主链接，或使用 `?target=clash`
 - 智能订阅服务监听随机高位 HTTPS 端口，需要放行服务器防火墙和云安全组
 
