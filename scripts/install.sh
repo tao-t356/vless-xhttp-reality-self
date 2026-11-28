@@ -1,10 +1,939 @@
-#!/usr/bin/env bash
+#!/bin/bash
 set -Eeuo pipefail
 
+# ---------------------------------------------------------------------------
+# Service manager adaptation layer
+#
+# Every service lifecycle call in this installer goes through svc_*. The
+# systemd branch preserves the previous behaviour byte for byte; the OpenRC and
+# SysV branches are the seam that lets the same code drive Alpine and other
+# non-systemd hosts. Unit-file paths go through svc_unit_dir/svc_unit_path so a
+# later change can emit native OpenRC init scripts without touching callers.
+# ---------------------------------------------------------------------------
+
+INIT_SYSTEM=""
+
+detect_init_system() {
+  if [[ -n "$INIT_SYSTEM" ]]; then
+    printf '%s\n' "$INIT_SYSTEM"
+    return 0
+  fi
+
+  if [[ -d /run/systemd/system ]] && command -v systemctl >/dev/null 2>&1; then
+    INIT_SYSTEM="systemd"
+  elif command -v rc-service >/dev/null 2>&1; then
+    INIT_SYSTEM="openrc"
+  elif command -v systemctl >/dev/null 2>&1; then
+    INIT_SYSTEM="systemd"
+  elif command -v service >/dev/null 2>&1 && [[ -d /etc/init.d ]]; then
+    INIT_SYSTEM="sysvinit"
+  else
+    INIT_SYSTEM="unknown"
+  fi
+
+  printf '%s\n' "$INIT_SYSTEM"
+}
+
+init_system_is_systemd() { [[ "$(detect_init_system)" == "systemd" ]]; }
+
+# OpenRC service names carry no unit suffix; systemd needs the suffix kept.
+svc_unit_name() {
+  local name="$1"
+  case "$(detect_init_system)" in
+    systemd) printf '%s' "$name" ;;
+    *) printf '%s' "${name%.service}" | sed -E 's/[.](service|timer|path|socket|target)$//' ;;
+  esac
+}
+
+svc_unit_dir() {
+  case "$(detect_init_system)" in
+    openrc|sysvinit) printf '%s' "/etc/init.d" ;;
+    *) printf '%s' "/etc/systemd/system" ;;
+  esac
+}
+
+svc_unit_path() {
+  printf '%s/%s' "$(svc_unit_dir)" "$(svc_unit_name "$1")"
+}
+
+svc_supports_units() {
+  case "$(detect_init_system)" in
+    systemd) return 0 ;;
+    *) return 1 ;;
+  esac
+}
+
+# Native unit writers in this installer still emit systemd units. Refuse to
+# write them on a host whose init system cannot read them, instead of dropping
+# a systemd file into /etc/init.d. Native OpenRC/SysV emitters land in a later
+# change; until then non-systemd hosts must use the Alpine sidecar installer.
+svc_require_units() {
+  if svc_supports_units; then
+    return 0
+  fi
+  red "当前系统使用 $(detect_init_system)，本脚本尚未实现该 init 系统的服务单元生成。"
+  red "请改用 Alpine 独立脚本（菜单 17），或在 systemd 系统上运行。"
+  return 1
+}
+
+# Absolute path to systemctl for unit files that must invoke it directly
+# (ExecStartPost cannot rely on PATH lookup). Resolved once at load time.
+SYSTEMCTL_BIN="$(command -v systemctl 2>/dev/null || printf '%s' /usr/bin/systemctl)"
+
+svc_supports_credentials() {
+  local version
+  [[ "$(detect_init_system)" == "systemd" ]] || return 1
+  version="$(systemctl --version 2>/dev/null | awk 'NR == 1 { print $2; exit }')"
+  [[ "$version" =~ ^[0-9]+$ && "$version" -ge 247 ]]
+}
+
+svc_start() {
+  local name
+  case "$(detect_init_system)" in
+    systemd) systemctl start "$@" ;;
+    openrc)
+      for name in "$@"; do rc-service "$(svc_unit_name "$name")" start || return 1; done
+      ;;
+    sysvinit)
+      for name in "$@"; do service "$(svc_unit_name "$name")" start || return 1; done
+      ;;
+    *) return 1 ;;
+  esac
+}
+
+svc_stop() {
+  local name
+  case "$(detect_init_system)" in
+    systemd) systemctl stop "$@" ;;
+    openrc)
+      for name in "$@"; do rc-service "$(svc_unit_name "$name")" stop || return 1; done
+      ;;
+    sysvinit)
+      for name in "$@"; do service "$(svc_unit_name "$name")" stop || return 1; done
+      ;;
+    *) return 1 ;;
+  esac
+}
+
+svc_restart() {
+  local name
+  case "$(detect_init_system)" in
+    systemd) systemctl restart "$@" ;;
+    openrc)
+      for name in "$@"; do rc-service "$(svc_unit_name "$name")" restart || return 1; done
+      ;;
+    sysvinit)
+      for name in "$@"; do service "$(svc_unit_name "$name")" restart || return 1; done
+      ;;
+    *) return 1 ;;
+  esac
+}
+
+svc_try_restart() {
+  local name
+  case "$(detect_init_system)" in
+    systemd) systemctl try-restart "$@" ;;
+    openrc)
+      for name in "$@"; do
+        svc_is_active "$name" || continue
+        rc-service "$(svc_unit_name "$name")" restart || true
+      done
+      ;;
+    *) return 0 ;;
+  esac
+}
+
+svc_try_reload_or_restart() {
+  local name
+  case "$(detect_init_system)" in
+    systemd) systemctl try-reload-or-restart "$@" ;;
+    openrc)
+      for name in "$@"; do
+        svc_is_active "$name" || continue
+        rc-service "$(svc_unit_name "$name")" reload 2>/dev/null ||
+          rc-service "$(svc_unit_name "$name")" restart || true
+      done
+      ;;
+    *) return 0 ;;
+  esac
+}
+
+svc_enable() {
+  local name
+  case "$(detect_init_system)" in
+    systemd) systemctl enable "$@" ;;
+    openrc)
+      for name in "$@"; do rc-update add "$(svc_unit_name "$name")" default || return 1; done
+      ;;
+    sysvinit)
+      command -v update-rc.d >/dev/null 2>&1 || return 0
+      for name in "$@"; do update-rc.d "$(svc_unit_name "$name")" defaults >/dev/null 2>&1 || return 1; done
+      ;;
+    *) return 1 ;;
+  esac
+}
+
+svc_disable() {
+  local name
+  case "$(detect_init_system)" in
+    systemd) systemctl disable "$@" ;;
+    openrc)
+      for name in "$@"; do rc-update del "$(svc_unit_name "$name")" default >/dev/null 2>&1 || true; done
+      ;;
+    sysvinit)
+      command -v update-rc.d >/dev/null 2>&1 || return 0
+      for name in "$@"; do update-rc.d -f "$(svc_unit_name "$name")" remove >/dev/null 2>&1 || true; done
+      ;;
+    *) return 1 ;;
+  esac
+}
+
+svc_enable_now() {
+  local name rc=0
+  case "$(detect_init_system)" in
+    systemd) systemctl enable --now "$@" ;;
+    *)
+      for name in "$@"; do
+        svc_enable "$name" || rc=1
+        svc_start "$name" || rc=1
+      done
+      return "$rc"
+      ;;
+  esac
+}
+
+svc_disable_now() {
+  local name rc=0
+  case "$(detect_init_system)" in
+    systemd) systemctl disable --now "$@" ;;
+    *)
+      for name in "$@"; do
+        svc_stop "$name" >/dev/null 2>&1 || true
+        svc_disable "$name" || rc=1
+      done
+      return "$rc"
+      ;;
+  esac
+}
+
+svc_is_active() {
+  local name
+  case "$(detect_init_system)" in
+    systemd) systemctl is-active --quiet "$@" ;;
+    openrc)
+      for name in "$@"; do
+        rc-service "$(svc_unit_name "$name")" status >/dev/null 2>&1 || return 1
+      done
+      ;;
+    sysvinit)
+      for name in "$@"; do
+        service "$(svc_unit_name "$name")" status >/dev/null 2>&1 || return 1
+      done
+      ;;
+    *) return 1 ;;
+  esac
+}
+
+# Human-readable state for status output ("active", "inactive", "unknown").
+svc_active_state() {
+  local name="${1:-}"
+  [[ -n "$name" ]] || { printf '%s' "unknown"; return 0; }
+
+  case "$(detect_init_system)" in
+    systemd)
+      systemctl is-active "$name" 2>/dev/null || true
+      ;;
+    openrc|sysvinit)
+      if svc_is_active "$name"; then printf '%s' "active"; else printf '%s' "inactive"; fi
+      ;;
+    *) printf '%s' "unknown" ;;
+  esac
+}
+
+# SysV start links are named S<NN><unit> in /etc/rc<level>.d. `[[ -e glob ]]`
+# does not expand, so probe the two common widths explicitly.
+sysvinit_has_start_link() {
+  local dir="$1" unit="$2" link
+  [[ -n "$unit" ]] || return 1
+  for link in "$dir"/S??"$unit" "$dir"/S???"$unit"; do
+    [[ -e "$link" ]] && return 0
+  done
+  return 1
+}
+
+svc_is_enabled() {
+  local name
+  case "$(detect_init_system)" in
+    systemd) systemctl is-enabled --quiet "$@" ;;
+    openrc)
+      for name in "$@"; do
+        rc-update show 2>/dev/null | awk '{print $1}' | grep -qx "$(svc_unit_name "$name")" || return 1
+      done
+      ;;
+    sysvinit)
+      for name in "$@"; do
+        sysvinit_has_start_link /etc/rc2.d "$(svc_unit_name "$name")" || return 1
+      done
+      ;;
+    *) return 1 ;;
+  esac
+}
+
+svc_is_masked() {
+  local name="${1:-}"
+  case "$(detect_init_system)" in
+    systemd) [[ "$(systemctl is-enabled "$name" 2>/dev/null || true)" == "masked" ]] ;;
+    *) return 1 ;;
+  esac
+}
+
+svc_mask() {
+  case "$(detect_init_system)" in
+    systemd) systemctl mask "$@" ;;
+    *) return 0 ;;
+  esac
+}
+
+svc_unmask() {
+  case "$(detect_init_system)" in
+    systemd) systemctl unmask "$@" ;;
+    *) return 0 ;;
+  esac
+}
+
+svc_daemon_reload() {
+  case "$(detect_init_system)" in
+    systemd) systemctl daemon-reload ;;
+    *) return 0 ;;
+  esac
+}
+
+svc_status() {
+  local name
+  case "$(detect_init_system)" in
+    systemd) SYSTEMD_COLORS=1 systemctl status "$@" ;;
+    openrc)
+      name="$(svc_unit_name "$1")"
+      rc-service "$name" status
+      ;;
+    sysvinit)
+      name="$(svc_unit_name "$1")"
+      service "$name" status
+      ;;
+    *) return 1 ;;
+  esac
+}
+
+svc_show_property() {
+  local property="$1" name="$2"
+  case "$(detect_init_system)" in
+    systemd) systemctl show -p "$property" --value "$name" 2>/dev/null || true ;;
+    *) printf '%s' "n/a" ;;
+  esac
+}
+
+svc_list_unit_files() {
+  case "$(detect_init_system)" in
+    systemd) systemctl list-unit-files 2>/dev/null ;;
+    openrc|sysvinit) ls -1 /etc/init.d 2>/dev/null || true ;;
+    *) return 0 ;;
+  esac
+}
+
+svc_reboot() {
+  case "$(detect_init_system)" in
+    systemd) systemctl reboot || reboot ;;
+    *) reboot ;;
+  esac
+}
+
+# Mirrors `svc_logs -u NAME ...`. Non-systemd hosts read the conventional
+# /var/log/<name>.log files instead of the journal.
+svc_logs() {
+  local name="" lines="50"
+  local -a names=()
+
+  if init_system_is_systemd; then
+    journalctl "$@"
+    return $?
+  fi
+
+  # Non-systemd: only "-u NAME" pairs are meaningful; "-n N" sets the tail
+  # length and every other flag is ignored.
+  while [[ $# -gt 0 ]]; do
+    case "$1" in
+      -u)
+        shift
+        [[ -n "${1:-}" ]] && names+=("$(svc_unit_name "$1")")
+        ;;
+      -n)
+        shift
+        [[ -n "${1:-}" ]] && lines="$1"
+        ;;
+    esac
+    shift || true
+  done
+
+  for name in "${names[@]:-}"; do
+    [[ -n "$name" ]] || continue
+    [[ -f "/var/log/${name}.log" ]] || continue
+    printf '===== /var/log/%s.log =====\n' "$name"
+    tail -n "$lines" "/var/log/${name}.log" || true
+  done
+}
+
+# ---------------------------------------------------------------------------
+# Package manager adaptation layer
+#
+# Every package operation in this installer goes through pkg_*. The apt branch
+# preserves the previous behaviour byte for byte, including the dpkg frontend
+# lock timeout. The dnf/yum/apk branches are the seam that lets the same code
+# drive non-Debian hosts later.
+#
+# Package *names* are deliberately not translated here: call sites still pass
+# Debian names, and a future port has to map them per distro.
+# ---------------------------------------------------------------------------
+
+PKG_MANAGER=""
+
+detect_pkg_manager() {
+  if [[ -n "$PKG_MANAGER" ]]; then
+    printf '%s\n' "$PKG_MANAGER"
+    return 0
+  fi
+
+  if command -v apt-get >/dev/null 2>&1; then
+    PKG_MANAGER="apt"
+  elif command -v dnf >/dev/null 2>&1; then
+    PKG_MANAGER="dnf"
+  elif command -v yum >/dev/null 2>&1; then
+    PKG_MANAGER="yum"
+  elif command -v apk >/dev/null 2>&1; then
+    PKG_MANAGER="apk"
+  else
+    PKG_MANAGER="unknown"
+  fi
+
+  printf '%s\n' "$PKG_MANAGER"
+}
+
+pkg_manager_is_apt() { [[ "$(detect_pkg_manager)" == "apt" ]]; }
+
+# The ID field of /etc/os-release, or an empty string when it is unreadable.
+host_os_id() {
+  [[ -r /etc/os-release ]] || return 0
+  # shellcheck disable=SC1091
+  . /etc/os-release
+  printf '%s' "${ID:-}"
+}
+
+# apt needs a root-owned /tmp and a non-interactive frontend; the other
+# managers have no equivalent prerequisite.
+pkg_prepare_host() {
+  ensure_standard_tmp_permissions
+  if pkg_manager_is_apt; then
+    export DEBIAN_FRONTEND=noninteractive
+  fi
+}
+
+# Refresh repository metadata. apt keeps the resilient retry that temporarily
+# disables sources without a Release file.
+pkg_refresh() {
+  case "$(detect_pkg_manager)" in
+    apt) apt_get_update_resilient ;;
+    dnf) dnf -y makecache ;;
+    yum) yum -y makecache ;;
+    apk) apk update ;;
+    *) return 1 ;;
+  esac
+}
+
+pkg_install() {
+  [[ $# -gt 0 ]] || return 0
+
+  case "$(detect_pkg_manager)" in
+    apt) apt_get install -y "$@" ;;
+    dnf) dnf install -y "$@" ;;
+    yum) yum install -y "$@" ;;
+    apk) apk add --no-cache "$@" ;;
+    *) return 1 ;;
+  esac
+}
+
+# True when the configured repositories can resolve the package.
+pkg_has_package() {
+  local package="${1:-}"
+  [[ -n "$package" ]] || return 1
+
+  case "$(detect_pkg_manager)" in
+    apt) apt-cache show "$package" >/dev/null 2>&1 ;;
+    dnf) dnf -q info "$package" >/dev/null 2>&1 ;;
+    yum) yum -q info "$package" >/dev/null 2>&1 ;;
+    apk) apk search -x "$package" >/dev/null 2>&1 ;;
+    *) return 1 ;;
+  esac
+}
+
+# Candidate version of a repository package, or an empty string when the
+# package has no installable candidate.
+pkg_candidate_version() {
+  local package="${1:-}"
+  [[ -n "$package" ]] || return 0
+
+  case "$(detect_pkg_manager)" in
+    apt)
+      apt-cache policy "$package" 2>/dev/null |
+        awk '/Candidate:/ { candidate = $2; exit } END { if (candidate != "(none)") print candidate }'
+      ;;
+    dnf) dnf -q list --available "$package" 2>/dev/null | awk 'NR == 2 { print $2 }' ;;
+    yum) yum -q list available "$package" 2>/dev/null | awk 'NR == 2 { print $2 }' ;;
+    apk) apk search -x "$package" 2>/dev/null | head -n 1 ;;
+    *) return 0 ;;
+  esac
+}
+
+# Ubuntu splits some packages into universe. Enabling a component is an apt
+# concept, so this is a no-op everywhere else.
+pkg_enable_universe() {
+  pkg_manager_is_apt || return 1
+  [[ "$(host_os_id)" == "ubuntu" ]] || return 1
+  command -v add-apt-repository >/dev/null 2>&1 || return 1
+  add-apt-repository -y universe
+}
+
+# APT wrapper that waits for the dpkg frontend lock instead of failing when
+# Ubuntu's unattended-upgrades still holds it during the first boot.
+apt_get() {
+  [[ "$APT_LOCK_TIMEOUT_SECONDS" =~ ^[0-9]+$ ]] || {
+    red "APT 锁等待时间无效：${APT_LOCK_TIMEOUT_SECONDS}"
+    return 2
+  }
+  command apt-get -o "DPkg::Lock::Timeout=${APT_LOCK_TIMEOUT_SECONDS}" "$@"
+}
+
+# ---------------------------------------------------------------------------
+# Service account adaptation layer
+#
+# Every system account and group operation goes through acct_*. The Debian
+# branch keeps the previous useradd/groupadd flags byte for byte. Lookups fall
+# back to parsing /etc/group and /etc/passwd when getent is unavailable, which
+# is the case on minimal images that do not ship libc-bin's getent.
+# ---------------------------------------------------------------------------
+
+acct_group_exists() {
+  local name="${1:-}"
+  [[ -n "$name" ]] || return 1
+  if command -v getent >/dev/null 2>&1; then
+    getent group "$name" >/dev/null 2>&1
+  else
+    grep -q "^${name}:" /etc/group 2>/dev/null
+  fi
+}
+
+acct_user_exists() {
+  local name="${1:-}"
+  [[ -n "$name" ]] || return 1
+  if command -v getent >/dev/null 2>&1; then
+    getent passwd "$name" >/dev/null 2>&1
+  else
+    grep -q "^${name}:" /etc/passwd 2>/dev/null
+  fi
+}
+
+# Creates a system group unless it already exists. Returns 0 when the group is
+# present afterwards, so callers can set their "we created it" marker from the
+# return value.
+acct_ensure_group() {
+  local name="$1"
+  acct_group_exists "$name" && return 1
+  if command -v groupadd >/dev/null 2>&1; then
+    groupadd --system "$name"
+  elif command -v addgroup >/dev/null 2>&1; then
+    addgroup -S "$name"
+  else
+    red "缺少 groupadd / addgroup，无法创建系统组 ${name}。"
+    return 2
+  fi
+}
+
+# First nologin shell that exists on this host. Debian and Ubuntu resolve to
+# /usr/sbin/nologin, which is the value this installer used to hardcode.
+acct_nologin_shell() {
+  local candidate
+  for candidate in /usr/sbin/nologin /sbin/nologin /bin/false /usr/bin/false; do
+    if [[ -x "$candidate" ]]; then
+      printf '%s' "$candidate"
+      return 0
+    fi
+  done
+  printf '%s' /bin/false
+}
+
+# Creates a system user without a login shell. Returns 1 when it already
+# exists, 2 on a hard failure.
+acct_ensure_user() {
+  local name="$1" group="$2" home="${3:-/nonexistent}"
+  acct_user_exists "$name" && return 1
+  if command -v useradd >/dev/null 2>&1; then
+    useradd --system --gid "$group" --no-create-home \
+      --home-dir "$home" --shell "$(acct_nologin_shell)" "$name"
+  elif command -v adduser >/dev/null 2>&1; then
+    adduser -S -D -H -G "$group" -h "$home" -s "$(acct_nologin_shell)" "$name"
+  else
+    red "缺少 useradd / adduser，无法创建系统账户 ${name}。"
+    return 2
+  fi
+}
+
+# Call-site wrappers. They preserve the original `set -e` contract: creating a
+# required service account is fatal when it fails, while "already exists" is a
+# normal, non-fatal outcome the caller records in its *_CREATED marker.
+acct_ensure_group_created() {
+  local rc=0
+  acct_ensure_group "$1" || rc=$?
+  case "$rc" in
+    0) return 0 ;;
+    1) return 1 ;;
+    *) red "无法创建系统组 $1，安装中止。"; exit 1 ;;
+  esac
+}
+
+acct_ensure_user_created() {
+  local rc=0
+  acct_ensure_user "$1" "$2" "${3:-/nonexistent}" || rc=$?
+  case "$rc" in
+    0) return 0 ;;
+    1) return 1 ;;
+    *) red "无法创建系统账户 $1，安装中止。"; exit 1 ;;
+  esac
+}
+
+acct_delete_user() {
+  local name="${1:-}"
+  [[ -n "$name" ]] || return 0
+  acct_user_exists "$name" || return 0
+  userdel "$name" >/dev/null 2>&1 || true
+}
+
+acct_delete_group() {
+  local name="${1:-}"
+  [[ -n "$name" ]] || return 0
+  acct_group_exists "$name" || return 0
+  groupdel "$name" >/dev/null 2>&1 || true
+}
+
+# True when a service account can read a path, without needing a login shell.
+acct_can_read_as() {
+  local user="$1" path="$2"
+  command -v runuser >/dev/null 2>&1 || return 1
+  runuser -u "$user" -- test -r "$path"
+}
+
+
+
+# ---------------------------------------------------------------------------
+# sysctl adaptation layer
+#
+# Every kernel-parameter call goes through sysctl_*. Reading returns an empty
+# string when the tool or the key is missing so callers keep their previous
+# "unknown" fallbacks; the file loaders keep the strict/best-effort split that
+# the BBR and L2TP paths relied on.
+# ---------------------------------------------------------------------------
+
+sysctl_available() { command -v sysctl >/dev/null 2>&1; }
+
+# Read one key. Prints nothing when sysctl or the key is unavailable.
+sysctl_read() {
+  local key="${1:-}"
+  [[ -n "$key" ]] || return 0
+  sysctl_available || return 0
+  sysctl -n "$key" 2>/dev/null || true
+}
+
+# Apply a single key at runtime ("net.ipv4.ip_forward=0").
+sysctl_write() {
+  local assignment="${1:-}"
+  [[ -n "$assignment" ]] || return 1
+  sysctl_available || return 1
+  sysctl -w "$assignment" >/dev/null 2>&1
+}
+
+# Best-effort load of a sysctl.d file: "-e" ignores keys the kernel lacks.
+sysctl_apply_file() {
+  local file="${1:-}"
+  [[ -n "$file" ]] || return 1
+  sysctl_available || return 1
+  sysctl -e -p "$file" >/dev/null 2>&1
+}
+
+# Strict load of a sysctl.d file. A non-zero result must abort the caller.
+sysctl_load_file() {
+  local file="${1:-}"
+  [[ -n "$file" ]] || return 1
+  sysctl_available || return 1
+  sysctl -p "$file" >/dev/null 2>&1
+}
+
+# Reload every configured file, used after removing one of ours.
+sysctl_apply_all() {
+  sysctl_available || return 1
+  sysctl --system >/dev/null 2>&1
+}
+
+# ---------------------------------------------------------------------------
+# Firewall adaptation layer
+#
+# Every packet-filter and NAT operation goes through fw_*. The iptables backend
+# preserves the previous behaviour, including the standalone HY2 port-hopping
+# helpers that sing-box runs at ExecStartPre/ExecStopPost: those cannot source
+# this installer, so fw_emit_udp_redirect_helper owns their syntax too and is
+# the single place that spells out the rule text. The nftables backend covers
+# the filter-table subset and refuses NAT redirection with a clear message
+# instead of silently doing nothing. Alpine uses its own sidecar installer
+# (menu 17) and never reaches this layer.
+# ---------------------------------------------------------------------------
+
+FW_BACKEND=""
+FW_IPTABLES_WAIT_SECONDS="${VXR_FW_LOCK_WAIT_SECONDS:-5}"
+
+fw_detect_backend() {
+  if [[ -n "$FW_BACKEND" ]]; then
+    printf '%s\n' "$FW_BACKEND"
+    return 0
+  fi
+
+  if command -v iptables >/dev/null 2>&1; then
+    FW_BACKEND="iptables"
+  elif command -v nft >/dev/null 2>&1; then
+    FW_BACKEND="nftables"
+  else
+    FW_BACKEND="none"
+  fi
+
+  printf '%s\n' "$FW_BACKEND"
+}
+
+fw_backend_is_iptables() { [[ "$(fw_detect_backend)" == "iptables" ]]; }
+
+# The two dispatchers below are the only place that names the binaries. "-w"
+# serialises concurrent writers (iptables >= 1.4.20); the L2TP path already
+# used it and the other call sites now share the same lock wait.
+fw_iptables() {
+  iptables -w "$FW_IPTABLES_WAIT_SECONDS" "$@"
+}
+
+fw_ip6tables() {
+  ip6tables -w "$FW_IPTABLES_WAIT_SECONDS" "$@"
+}
+
+fw_available() { [[ "$(fw_detect_backend)" != "none" ]]; }
+
+# v6 rules only when the binary exists *and* the nat table is usable.
+fw_ipv6_available() {
+  fw_backend_is_iptables || return 1
+  command -v ip6tables >/dev/null 2>&1 || return 1
+  fw_ip6tables -t nat -L PREROUTING >/dev/null 2>&1
+}
+
+# Weaker probe used while deleting rules: match what the emitted del helper
+# did, which only checked for the binary.
+fw_ipv6_usable() {
+  fw_backend_is_iptables || return 1
+  command -v ip6tables >/dev/null 2>&1
+}
+
+fw_require() {
+  case "$(fw_detect_backend)" in
+    iptables) return 0 ;;
+    nftables)
+      yellow "仅检测到 nft：filter 规则回退到 nftables，UDP 端口跳跃暂不可用。"
+      return 0
+      ;;
+    *)
+      red "缺少 iptables / nft，无法应用转发与 NAT 规则。"
+      return 1
+      ;;
+  esac
+}
+
+fw_rule_exists() {
+  local table="$1" chain="$2"
+  shift 2
+  fw_backend_is_iptables || return 1
+  fw_iptables -t "$table" -C "$chain" "$@" >/dev/null 2>&1
+}
+
+fw_rule_insert() {
+  local table="$1" chain="$2"
+  shift 2
+  if ! fw_rule_exists "$table" "$chain" "$@"; then
+    fw_iptables -t "$table" -I "$chain" 1 "$@"
+  fi
+}
+
+fw_rule_append() {
+  local table="$1" chain="$2"
+  shift 2
+  fw_iptables -t "$table" -A "$chain" "$@"
+}
+
+fw_rule_delete() {
+  local table="$1" chain="$2"
+  shift 2
+  fw_iptables -t "$table" -D "$chain" "$@"
+}
+
+# Remove every copy of a rule, tolerating the duplicates left behind by older
+# append-only releases.
+fw_rule_delete_all() {
+  local table="$1" chain="$2"
+  shift 2
+  while fw_rule_exists "$table" "$chain" "$@"; do
+    fw_rule_delete "$table" "$chain" "$@" || return 1
+  done
+}
+
+# Accept an inbound TCP port in the filter table. Inserting at the head keeps
+# the rule effective on images whose INPUT chain already rejects first.
+fw_allow_input_tcp() {
+  local port="${1:-}"
+  [[ -n "$port" ]] || return 1
+  fw_rule_insert filter INPUT -p tcp --dport "$port" -j ACCEPT
+}
+
+fw_deny_input_tcp() {
+  local port="${1:-}"
+  [[ -n "$port" ]] || return 1
+  fw_rule_delete_all filter INPUT -p tcp --dport "$port" -j ACCEPT
+}
+
+# UDP range -> single port REDIRECT used by the Hysteria2 port-hopping setup.
+fw_redirect_udp_range() {
+  local range="${1:-}" to_port="${2:-}" comment="${3:-}" iptables_range
+  [[ -n "$range" && -n "$to_port" ]] || return 1
+  fw_backend_is_iptables || {
+    red "UDP 端口跳跃依赖 iptables；nftables 后端未实现该 REDIRECT。"
+    return 1
+  }
+  iptables_range="${range/-/:}"
+
+  while fw_iptables -t nat -D PREROUTING -p udp -m addrtype --dst-type LOCAL --dport "$iptables_range" -m comment --comment "$comment" -j REDIRECT --to-ports "$to_port" >/dev/null 2>&1; do :; done
+  while fw_iptables -t nat -D PREROUTING -p udp --dport "$iptables_range" -m comment --comment "$comment" -j REDIRECT --to-ports "$to_port" >/dev/null 2>&1; do :; done
+  fw_iptables -t nat -A PREROUTING -p udp -m addrtype --dst-type LOCAL --dport "$iptables_range" -m comment --comment "$comment" -j REDIRECT --to-ports "$to_port"
+
+  if fw_ipv6_available; then
+    while fw_ip6tables -t nat -D PREROUTING -p udp -m addrtype --dst-type LOCAL --dport "$iptables_range" -m comment --comment "$comment" -j REDIRECT --to-ports "$to_port" >/dev/null 2>&1; do :; done
+    while fw_ip6tables -t nat -D PREROUTING -p udp --dport "$iptables_range" -m comment --comment "$comment" -j REDIRECT --to-ports "$to_port" >/dev/null 2>&1; do :; done
+    fw_ip6tables -t nat -A PREROUTING -p udp -m addrtype --dst-type LOCAL --dport "$iptables_range" -m comment --comment "$comment" -j REDIRECT --to-ports "$to_port" || true
+  fi
+}
+
+fw_unredirect_udp_range() {
+  local range="${1:-}" to_port="${2:-}" comment="${3:-}" iptables_range
+  [[ -n "$range" && -n "$to_port" ]] || return 1
+  fw_backend_is_iptables || return 1
+  iptables_range="${range/-/:}"
+
+  while fw_iptables -t nat -D PREROUTING -p udp -m addrtype --dst-type LOCAL --dport "$iptables_range" -m comment --comment "$comment" -j REDIRECT --to-ports "$to_port" >/dev/null 2>&1; do :; done
+  while fw_iptables -t nat -D PREROUTING -p udp --dport "$iptables_range" -m comment --comment "$comment" -j REDIRECT --to-ports "$to_port" >/dev/null 2>&1; do :; done
+
+  if fw_ipv6_usable; then
+    while fw_ip6tables -t nat -D PREROUTING -p udp -m addrtype --dst-type LOCAL --dport "$iptables_range" -m comment --comment "$comment" -j REDIRECT --to-ports "$to_port" >/dev/null 2>&1; do :; done
+    while fw_ip6tables -t nat -D PREROUTING -p udp --dport "$iptables_range" -m comment --comment "$comment" -j REDIRECT --to-ports "$to_port" >/dev/null 2>&1; do :; done
+  fi
+}
+
+# Print the standalone helper that sing-box runs for Hysteria2 port hopping.
+# "add" installs the REDIRECT rules, anything else removes them. The script
+# must stay self-contained, so the rule text is emitted literally.
+fw_emit_udp_redirect_helper() {
+  local mode="${1:-add}" range="${2:-}" to_port="${3:-}" comment="${4:-}"
+  local iptables_range
+
+  [[ -n "$range" && -n "$to_port" ]] || return 1
+  iptables_range="${range/-/:}"
+
+  if [[ "$mode" != "add" ]]; then
+    cat <<EOF
+#!/usr/bin/env bash
+set -euo pipefail
+while iptables -w ${FW_IPTABLES_WAIT_SECONDS} -t nat -D PREROUTING -p udp -m addrtype --dst-type LOCAL --dport "${iptables_range}" -m comment --comment "${comment}" -j REDIRECT --to-ports "${to_port}" >/dev/null 2>&1; do :; done
+while iptables -w ${FW_IPTABLES_WAIT_SECONDS} -t nat -D PREROUTING -p udp --dport "${iptables_range}" -m comment --comment "${comment}" -j REDIRECT --to-ports "${to_port}" >/dev/null 2>&1; do :; done
+if command -v ip6tables >/dev/null 2>&1; then
+  while ip6tables -w ${FW_IPTABLES_WAIT_SECONDS} -t nat -D PREROUTING -p udp -m addrtype --dst-type LOCAL --dport "${iptables_range}" -m comment --comment "${comment}" -j REDIRECT --to-ports "${to_port}" >/dev/null 2>&1; do :; done
+  while ip6tables -w ${FW_IPTABLES_WAIT_SECONDS} -t nat -D PREROUTING -p udp --dport "${iptables_range}" -m comment --comment "${comment}" -j REDIRECT --to-ports "${to_port}" >/dev/null 2>&1; do :; done
+fi
+EOF
+    return 0
+  fi
+
+  cat <<EOF
+#!/usr/bin/env bash
+set -euo pipefail
+while iptables -w ${FW_IPTABLES_WAIT_SECONDS} -t nat -D PREROUTING -p udp -m addrtype --dst-type LOCAL --dport "${iptables_range}" -m comment --comment "${comment}" -j REDIRECT --to-ports "${to_port}" >/dev/null 2>&1; do :; done
+while iptables -w ${FW_IPTABLES_WAIT_SECONDS} -t nat -D PREROUTING -p udp --dport "${iptables_range}" -m comment --comment "${comment}" -j REDIRECT --to-ports "${to_port}" >/dev/null 2>&1; do :; done
+iptables -w ${FW_IPTABLES_WAIT_SECONDS} -t nat -A PREROUTING -p udp -m addrtype --dst-type LOCAL --dport "${iptables_range}" -m comment --comment "${comment}" -j REDIRECT --to-ports "${to_port}"
+if command -v ip6tables >/dev/null 2>&1 && ip6tables -t nat -L PREROUTING >/dev/null 2>&1; then
+  while ip6tables -w ${FW_IPTABLES_WAIT_SECONDS} -t nat -D PREROUTING -p udp -m addrtype --dst-type LOCAL --dport "${iptables_range}" -m comment --comment "${comment}" -j REDIRECT --to-ports "${to_port}" >/dev/null 2>&1; do :; done
+  while ip6tables -w ${FW_IPTABLES_WAIT_SECONDS} -t nat -D PREROUTING -p udp --dport "${iptables_range}" -m comment --comment "${comment}" -j REDIRECT --to-ports "${to_port}" >/dev/null 2>&1; do :; done
+  ip6tables -w ${FW_IPTABLES_WAIT_SECONDS} -t nat -A PREROUTING -p udp -m addrtype --dst-type LOCAL --dport "${iptables_range}" -m comment --comment "${comment}" -j REDIRECT --to-ports "${to_port}" || true
+fi
+EOF
+}
+
+# ---------------------------------------------------------------------------
+# Tool path resolution
+#
+# systemd Exec* directives and the emitted helper scripts cannot use PATH
+# lookup, so the absolute paths they need are resolved here instead of being
+# hardcoded. The fallback keeps the previous path when the tool is not on PATH
+# yet, which is the normal case before its package is installed.
+# ---------------------------------------------------------------------------
+
+tool_path() {
+  local name="${1:-}" fallback="${2:-}" resolved
+  [[ -n "$name" ]] || return 1
+  resolved="$(command -v "$name" 2>/dev/null || true)"
+  if [[ -n "$resolved" ]]; then
+    printf '%s' "$resolved"
+  else
+    printf '%s' "$fallback"
+  fi
+}
+
+
 APP_NAME="vless-xhttp-reality-self"
-APP_VERSION="0.19.11"
+APP_VERSION="0.23.36"
+FSCARMEN_SING_BOX_URL="${FSCARMEN_SING_BOX_URL:-https://raw.githubusercontent.com/fscarmen/sing-box/main/sing-box.sh}"
+FSCARMEN_HY2_PORT_HOPPING_RANGE="${FSCARMEN_HY2_PORT_HOPPING_RANGE:-50000:51000}"
+THREE_X_UI_INSTALL_URL="https://raw.githubusercontent.com/mhsanaei/3x-ui/master/install.sh"
+S_UI_INSTALL_URL="https://raw.githubusercontent.com/alireza0/s-ui/master/install.sh"
 INSTALL_SCRIPT="/usr/local/bin/${APP_NAME}.sh"
-INSTALL_SCRIPT_URL="https://raw.githubusercontent.com/tao-t356/vless-xhttp-reality-self/main/scripts/install.sh"
+ALPINE_NAT_SCRIPT_INSTALL="/usr/local/lib/${APP_NAME}/install-alpine-nat.sh"
+INSTALL_LOCK_FILE="/run/lock/${APP_NAME}.lock"
+INSTALL_LOCK_MENU_WAIT_SECONDS="${VXR_INSTALL_LOCK_MENU_WAIT_SECONDS:-180}"
+# Ubuntu's unattended-upgrades may hold dpkg's frontend lock during the first
+# boot. Let APT wait for it instead of failing the whole installation.
+APT_LOCK_TIMEOUT_SECONDS="${VXR_APT_LOCK_TIMEOUT_SECONDS:-600}"
+
+# Absolute paths for systemd Exec* directives and emitted helper scripts. Those
+# contexts have no PATH lookup, so each one is resolved once through tool_path
+# with the Debian/Ubuntu location as the fallback.
+BASH_BIN="$(tool_path bash /bin/bash)"
+PYTHON_BIN="$(tool_path python3 /usr/bin/python3)"
+RM_BIN="$(tool_path rm /bin/rm)"
+INSTALL_BIN="$(tool_path install /usr/bin/install)"
+
+# Security-reviewed, reproducible upstream versions. Updating a version also
+# requires updating every architecture digest below.
+SING_BOX_VERSION="${SING_BOX_VERSION:-1.14.3}"
+SING_BOX_DEFAULT_VERSION="1.14.3"
+ACME_SH_VERSION="${ACME_SH_VERSION:-3.1.3}"
+ACME_SH_DEFAULT_VERSION="3.1.3"
+ACME_SH_ARCHIVE_SHA256="${ACME_SH_ARCHIVE_SHA256:-efd12b265252f8875269960b6b31830731ccce2b3e6ff8e7ecfbee21fde35ab4}"
+CLOUDFLARED_VERSION="${CLOUDFLARED_VERSION:-2026.7.1}"
+CLOUDFLARED_DEFAULT_VERSION="2026.7.1"
+XANMOD_KEY_FINGERPRINT="D38D7D1DA1349567ADED882D86F7D09EE734E623"
 
 NODE_NAME_VLESS="vless+tcp-reality"
 NODE_NAME_HY2="hy2"
@@ -12,12 +941,32 @@ NODE_NAME_ANYTLS="anytls"
 NODE_NAME_ARGO="argo"
 NODE_NAME_SS2022="ss2022"
 ARGO_CLIENT_FINGERPRINT="chrome"
-ARGO_EDGE_SERVER="www.visa.com"
+# Argo 客户端连接地址（Cloudflare 优选 IP / 域名）。这里只是内置兜底值，
+# 实际生效值按以下优先级解析：VXR_ARGO_EDGE_SERVER 环境变量 >
+# 状态文件 install.env 中的 ARGO_EDGE_SERVER > ${STATE_DIR}/argo-edge-server
+# > 本默认值。菜单 “Argo 优选地址 / SNI 设置” 可交互修改。
+ARGO_EDGE_SERVER_DEFAULT="mfa.gov.ua"
+ARGO_EDGE_SERVER=""
+# Candidate Cloudflare edge hostnames probed by menu 18 -> "auto pick".
+# Override with a space-separated list via VXR_ARGO_EDGE_CANDIDATES.
+ARGO_EDGE_CANDIDATES="${VXR_ARGO_EDGE_CANDIDATES:-www.visa.com saas.sin.fan csgo.com cf.090227.xyz cloudflare-ech.com mfa.gov.ua japan.com www.speedtest.net}"
 ARGO_NAMED_DEFAULT_LOCAL_PORT="18080"
+
+# Unit file location for this host's init system (systemd: /etc/systemd/system,
+# OpenRC/SysV: /etc/init.d). Resolved once through the svc_* adapter.
+UNIT_DIR="$(svc_unit_dir)"
 
 STATE_DIR="/etc/${APP_NAME}"
 STATE_FILE="${STATE_DIR}/install.env"
-ARGO_BOOT_LOG="${STATE_DIR}/argo.log"
+CHAIN_DIR="${STATE_DIR}/vless-socks5-chain"
+CHAIN_PROFILES_FILE="${CHAIN_DIR}/profiles.json"
+CHAIN_MAX_PROFILES=20
+CHAIN_DEFAULT_SNI="itunes.apple.com"
+ARGO_SERVICE_USER="vxr-argo"
+ARGO_SERVICE_GROUP="vxr-argo"
+ARGO_STATE_NAME="${APP_NAME}-argo"
+ARGO_STATE_DIR="/var/lib/${ARGO_STATE_NAME}"
+ARGO_BOOT_LOG="${ARGO_STATE_DIR}/argo.log"
 
 SING_BOX_BIN="/usr/local/bin/sing-box"
 SING_BOX_DIR="/etc/sing-box"
@@ -31,6 +980,7 @@ NGINX_REALIP_CFG="/etc/nginx/conf.d/${APP_NAME}-realip.conf"
 
 WEB_ROOT="/var/www/${APP_NAME}"
 SSL_DIR="/etc/ssl/${APP_NAME}"
+CERT_RELOAD_HOOK="/usr/local/sbin/${APP_NAME}-reload-cert-consumers"
 
 CLIENT_JSON="/root/${APP_NAME}-client.json"
 SHARE_TXT="/root/${APP_NAME}-share.txt"
@@ -39,6 +989,9 @@ SUB_B64_TXT="/root/${APP_NAME}-subscription-base64.txt"
 NODE_QR_PNG="/root/${APP_NAME}-node-qr.png"
 COMBO_SUB_RAW_TXT="/root/${APP_NAME}-all-subscription-raw.txt"
 COMBO_SUB_B64_TXT="/root/${APP_NAME}-all-subscription-base64.txt"
+COMBO_QR_PNG="/root/${APP_NAME}-all-subscription-qr.png"
+CHAIN_SUB_RAW_TXT="/root/${APP_NAME}-socks5-chain-subscription-raw.txt"
+CHAIN_SUB_B64_TXT="/root/${APP_NAME}-socks5-chain-subscription-base64.txt"
 
 HYSTERIA_CFG="/etc/hysteria/config.yaml"
 HY2_CLIENT_YAML="/root/${APP_NAME}-hy2-client.yaml"
@@ -50,20 +1003,14 @@ HY2_SUB_NOHOP_RAW_TXT="/root/${APP_NAME}-hy2-subscription-nohop-raw.txt"
 HY2_SUB_B64_TXT="/root/${APP_NAME}-hy2-subscription-base64.txt"
 HY2_QR_PNG="/root/${APP_NAME}-hy2-node-qr.png"
 HY2_SERVICE="hysteria-server.service"
-HY2_URI_ALPN_COMPAT="h3,h2,http/1.1"
 HY2_TLS_SNI=""
 HY2_CERT_FILE="/etc/hysteria/cert.crt"
 HY2_KEY_FILE="/etc/hysteria/private.key"
 HY2_CLIENT_UP_MBPS="100"
 HY2_CLIENT_DOWN_MBPS="1000"
 
-MIHOMO_BIN="/usr/local/bin/mihomo"
 MIHOMO_ANYTLS_DIR="/etc/mihomo-anytls"
-MIHOMO_ANYTLS_CFG="${MIHOMO_ANYTLS_DIR}/config.yaml"
-MIHOMO_ANYTLS_CERT="${MIHOMO_ANYTLS_DIR}/fullchain.cer"
-MIHOMO_ANYTLS_KEY="${MIHOMO_ANYTLS_DIR}/private.key"
 MIHOMO_ANYTLS_SERVICE="mihomo-anytls.service"
-MIHOMO_GITHUB_API="https://api.github.com/repos/MetaCubeX/mihomo/releases/latest"
 ANYTLS_CLIENT_YAML="/root/${APP_NAME}-anytls-clash-client.yaml"
 ANYTLS_SHARE_TXT="/root/${APP_NAME}-anytls-share.txt"
 ANYTLS_SUB_RAW_TXT="/root/${APP_NAME}-anytls-subscription-raw.txt"
@@ -71,7 +1018,6 @@ ANYTLS_SUB_B64_TXT="/root/${APP_NAME}-anytls-subscription-base64.txt"
 ANYTLS_QR_PNG="/root/${APP_NAME}-anytls-node-qr.png"
 
 MIHOMO_SS2022_DIR="/etc/mihomo-ss2022"
-MIHOMO_SS2022_CFG="${MIHOMO_SS2022_DIR}/config.yaml"
 MIHOMO_SS2022_SERVICE="mihomo-ss2022.service"
 SS2022_CIPHER="2022-blake3-aes-256-gcm"
 SS2022_CLIENT_YAML="/root/${APP_NAME}-ss2022-clash-client.yaml"
@@ -88,9 +1034,77 @@ SUB_CLASH_STABLE_YAML="${SUBSCRIPTION_DIR}/clash-stable.yaml"
 SUB_INDEX_HTML="${SUBSCRIPTION_DIR}/index.html"
 SUB_SERVER_SCRIPT="/usr/local/bin/${APP_NAME}-subscription-server.py"
 SUB_SERVICE="${APP_NAME}-subscription.service"
+SUB_SERVICE_USER="${APP_NAME}-sub"
+SUB_SERVICE_GROUP="${APP_NAME}-sub"
+
+VPNGATE_DIR="${STATE_DIR}/egress"
+VPNGATE_LEGACY_DIR="${STATE_DIR}/vpngate"
+VPNGATE_SCRIPT="/usr/local/bin/${APP_NAME}-egress-pool"
+VPNGATE_LEGACY_SCRIPT="/usr/local/bin/${APP_NAME}-vpngate-top20"
+VPNGATE_SERVICE="${APP_NAME}-egress-pool.service"
+VPNGATE_LEGACY_SERVICE="${APP_NAME}-vpngate-top20.service"
+VPNGATE_DEFAULT_TOP_N="20"
+VPNGATE_DEFAULT_PORT_START="33300"
+VPNGATE_DEFAULT_PORT_END="33499"
+VPNGATE_DEFAULT_MIN_UPTIME_DAYS="7"
+
+# Optional legacy VPN and authenticated SOCKS5 services.  These are kept in
+# their own state/configuration paths so they can be installed and removed
+# independently of the sing-box profile.
+L2TP_PPTP_DIR="${STATE_DIR}/l2tp-pptp"
+L2TP_PPTP_MARKER="${L2TP_PPTP_DIR}/installed"
+L2TP_PPTP_META="${L2TP_PPTP_DIR}/meta.env"
+L2TP_PPTP_USERS_FILE="/etc/ppp/chap-secrets"
+L2TP_PPTP_IPSEC_CONF="/etc/ipsec.conf"
+L2TP_PPTP_IPSEC_SECRETS="/etc/ipsec.secrets"
+L2TP_PPTP_XL2TPD_CONF="/etc/xl2tpd/xl2tpd.conf"
+L2TP_PPTP_XL2TPD_OPTIONS="/etc/ppp/options.xl2tpd"
+L2TP_PPTP_PPTPD_CONF="/etc/pptpd.conf"
+L2TP_PPTP_PPTPD_OPTIONS="/etc/ppp/pptpd-options"
+L2TP_PPTP_SYSCTL="/etc/sysctl.d/99-${APP_NAME}-l2tp-pptp.conf"
+L2TP_PPTP_USER_MARKER="# ${APP_NAME} l2tp-pptp"
+L2TP_PPTP_L2TP_SERVICE="xl2tpd.service"
+L2TP_PPTP_PPTP_SERVICE="pptpd.service"
+L2TP_PPTP_PPTPD_UNIT="${UNIT_DIR}/${L2TP_PPTP_PPTP_SERVICE}"
+L2TP_PPTP_PPTPD_SOURCE_MARKER="${L2TP_PPTP_DIR}/pptpd-source-installed"
+L2TP_PPTP_MODULES_FILE="/etc/modules-load.d/${APP_NAME}-l2tp-pptp.conf"
+L2TP_PPTP_FIREWALL_SERVICE="${APP_NAME}-l2tp-pptp-firewall.service"
+L2TP_PPTP_FIREWALL_UNIT="${UNIT_DIR}/${L2TP_PPTP_FIREWALL_SERVICE}"
+PPTPD_SOURCE_VERSION="1.4.0"
+PPTPD_SOURCE_URL="https://deb.debian.org/debian/pool/main/p/pptpd/pptpd_${PPTPD_SOURCE_VERSION}.orig.tar.gz"
+PPTPD_SOURCE_SHA256="8fcd8b8a42de2af59e9fe8cbaa9f894045c977f4d038bbd6346a8522bb7f06c0"
+L2TP_PPTP_PSK=""
+L2TP_PPTP_IFACE=""
+L2TP_PPTP_FORWARD_BEFORE=""
+OPTIONAL_ACCESS_DEFAULT_USERNAME="facker668"
+OPTIONAL_ACCESS_DEFAULT_PASSWORD="wohenshuai"
+L2TP_PPTP_INITIAL_USER_CREATED="0"
+
+SOCKS5_DIR="${STATE_DIR}/socks5"
+SOCKS5_MARKER="${SOCKS5_DIR}/installed"
+SOCKS5_META="${SOCKS5_DIR}/meta.env"
+SOCKS5_USERS_FILE="${SOCKS5_DIR}/users.tsv"
+SOCKS5_CONFIG="${SOCKS5_DIR}/config.json"
+SOCKS5_SERVICE="${APP_NAME}-socks5.service"
+SOCKS5_UNIT="${UNIT_DIR}/${SOCKS5_SERVICE}"
+SOCKS5_SERVICE_USER="${APP_NAME}-socks"
+SOCKS5_SERVICE_GROUP="${APP_NAME}-socks"
+SOCKS5_LEGACY_CONFIG="/etc/danted.conf"
+SOCKS5_LEGACY_CONFIG_BACKUP="${SOCKS5_DIR}/danted.conf.backup"
+SOCKS5_LEGACY_USERS_FILE="${SOCKS5_DIR}/users"
+SOCKS5_LEGACY_SERVICE="danted.service"
+SOCKS5_DEFAULT_PORT="1080"
+SOCKS5_PORT=""
+SOCKS5_SERVICE_USER_CREATED="0"
+SOCKS5_SERVICE_GROUP_CREATED="0"
+SOCKS5_INITIAL_USER_CREATED="0"
 
 CLOUDFLARED_BIN="/usr/local/bin/cloudflared"
-CLOUDFLARED_GITHUB_API="https://api.github.com/repos/cloudflare/cloudflared/releases/latest"
+ARGO_TOKEN_FILE="${STATE_DIR}/argo-token"
+ARGO_EDGE_SERVER_FILE="${STATE_DIR}/argo-edge-server"
+
+HY2_PORTHOP_ADD="/usr/local/sbin/${APP_NAME}-hy2-porthop-add"
+HY2_PORTHOP_DEL="/usr/local/sbin/${APP_NAME}-hy2-porthop-del"
 ARGO_SERVICE="${APP_NAME}-argo.service"
 ARGO_REFRESH_SERVICE="${APP_NAME}-argo-refresh.service"
 ARGO_REFRESH_TIMER="${APP_NAME}-argo-refresh.timer"
@@ -105,15 +1119,13 @@ BBR_SYSCTL="/etc/sysctl.d/99-${APP_NAME}-bbr.conf"
 DUAL_STACK_SYSCTL="/etc/sysctl.d/99-${APP_NAME}-dual-stack.conf"
 XANMOD_KEYRING="/etc/apt/keyrings/xanmod-archive-keyring.gpg"
 XANMOD_APT_LIST="/etc/apt/sources.list.d/xanmod-release.list"
-XANMOD_BBRV3_PACKAGE="linux-xanmod-x64v3"
-XANMOD_BBRV3_FALLBACK_PACKAGE="linux-xanmod-lts-x64v3"
-XRAY_SERVICE_TUNING_DIR="/etc/systemd/system/xray.service.d"
+XRAY_SERVICE_TUNING_DIR="${UNIT_DIR}/xray.service.d"
 XRAY_SERVICE_TUNING="${XRAY_SERVICE_TUNING_DIR}/10-${APP_NAME}-limits.conf"
-SING_BOX_SERVICE_TUNING_DIR="/etc/systemd/system/${SING_BOX_SERVICE}.d"
+SING_BOX_SERVICE_TUNING_DIR="${UNIT_DIR}/${SING_BOX_SERVICE}.d"
 SING_BOX_SERVICE_TUNING="${SING_BOX_SERVICE_TUNING_DIR}/10-${APP_NAME}-limits.conf"
-MIHOMO_ANYTLS_SERVICE_TUNING_DIR="/etc/systemd/system/${MIHOMO_ANYTLS_SERVICE}.d"
+MIHOMO_ANYTLS_SERVICE_TUNING_DIR="${UNIT_DIR}/${MIHOMO_ANYTLS_SERVICE}.d"
 MIHOMO_ANYTLS_SERVICE_TUNING="${MIHOMO_ANYTLS_SERVICE_TUNING_DIR}/10-${APP_NAME}-limits.conf"
-MIHOMO_SS2022_SERVICE_TUNING_DIR="/etc/systemd/system/${MIHOMO_SS2022_SERVICE}.d"
+MIHOMO_SS2022_SERVICE_TUNING_DIR="${UNIT_DIR}/${MIHOMO_SS2022_SERVICE}.d"
 MIHOMO_SS2022_SERVICE_TUNING="${MIHOMO_SS2022_SERVICE_TUNING_DIR}/10-${APP_NAME}-limits.conf"
 
 DEFAULT_TARGET_PORT="8443"
@@ -128,6 +1140,11 @@ XHTTP_PATH=""
 SHORT_ID=""
 PRIVATE_KEY=""
 PUBLIC_KEY=""
+VLESS_SERVER_ADDR=""
+VLESS_SNI=""
+VLESS_FLOW=""
+VLESS_HANDSHAKE_SERVER=""
+VLESS_HANDSHAKE_PORT=""
 
 DEFAULT_JSHOOK="123"
 
@@ -138,8 +1155,144 @@ get_effective_jshook() {
 curl_fsSL() {
   local url="$1"
   shift
-  curl -fsSL --connect-timeout 15 --retry 3 --retry-delay 2 \
+  curl -fsSL --proto '=https' --proto-redir '=https' --tlsv1.2 \
+    --connect-timeout 15 --retry 3 --retry-delay 2 \
     -H "jshook: $(get_effective_jshook)" "$url" "$@"
+}
+
+verify_sha256() {
+  local file="$1" expected="${2,,}" label="${3:-download}"
+  local actual
+
+  [[ "$expected" =~ ^[0-9a-f]{64}$ ]] || {
+    red "${label} 缺少合法的 SHA256，拒绝安装。"
+    return 1
+  }
+  actual="$(sha256sum "$file" | awk '{print tolower($1)}')"
+  if [[ "$actual" != "$expected" ]]; then
+    red "${label} SHA256 校验失败。"
+    red "expected: ${expected}"
+    red "actual:   ${actual}"
+    return 1
+  fi
+}
+
+read_sha256_file() {
+  local file="$1" expected_name="${2:-}" hash name
+  read -r hash name < "$file" || return 1
+  hash="${hash,,}"
+  name="${name#\*}"
+  [[ "$hash" =~ ^[0-9a-f]{64}$ ]] || return 1
+  if [[ -n "$expected_name" && -n "$name" && "$name" != "$expected_name" ]]; then
+    return 1
+  fi
+  printf '%s' "$hash"
+}
+
+acquire_install_lock() {
+  local wait_seconds="${1:-0}"
+
+  require_root
+  command -v flock >/dev/null 2>&1 || {
+    red "缺少 flock（util-linux），无法安全执行并发安装/维护。"
+    return 1
+  }
+  [[ "$wait_seconds" =~ ^[0-9]+$ ]] || {
+    red "安装锁等待时间无效。"
+    return 1
+  }
+  mkdir -p "$(dirname "$INSTALL_LOCK_FILE")"
+  exec 199>"$INSTALL_LOCK_FILE"
+  if (( wait_seconds > 0 )); then
+    if ! flock -w "$wait_seconds" 199; then
+      red "等待另一个 ${APP_NAME} 安装或维护任务结束超时。"
+      return 1
+    fi
+  elif ! flock -n 199; then
+    red "另一个 ${APP_NAME} 安装或维护任务正在运行。"
+    return 1
+  fi
+}
+
+run_with_install_lock() {
+  (
+    # systemd may start the Argo refresh job immediately after an install.  A
+    # menu action must wait for that short-lived transaction instead of
+    # failing instantly and, with `set -e`, terminating the whole menu.
+    if ! acquire_install_lock "$INSTALL_LOCK_MENU_WAIT_SECONDS"; then
+      yellow "本次操作未执行，请稍后重试。"
+      return 0
+    fi
+    "$@"
+  )
+}
+
+normalize_and_validate_domain() {
+  local input="${1:-}" label
+  local -a labels=()
+
+  input="${input%.}"
+  input="${input,,}"
+  [[ -n "$input" && ${#input} -le 253 ]] || return 1
+  [[ "$input" == *.* ]] || return 1
+  [[ "$input" != *://* && "$input" != */* ]] || return 1
+  [[ "$input" != *$'\n'* && "$input" != *$'\r'* && "$input" != *$'\t'* && "$input" != *' '* ]] || return 1
+
+  IFS='.' read -r -a labels <<< "$input"
+  [[ ${#labels[@]} -ge 2 ]] || return 1
+  for label in "${labels[@]}"; do
+    [[ ${#label} -ge 1 && ${#label} -le 63 ]] || return 1
+    [[ "$label" =~ ^[a-z0-9]([a-z0-9-]*[a-z0-9])?$ ]] || return 1
+  done
+  printf '%s' "$input"
+}
+
+sing_box_asset_info() {
+  local arch
+  case "$(uname -m)" in
+    x86_64|amd64) arch="amd64" ;;
+    aarch64|arm64) arch="arm64" ;;
+    armv7l|armv7) arch="armv7" ;;
+    i386|i686) arch="386" ;;
+    riscv64) arch="riscv64" ;;
+    *) return 1 ;;
+  esac
+
+  if [[ "$SING_BOX_VERSION" != "$SING_BOX_DEFAULT_VERSION" ]]; then
+    [[ "${SING_BOX_SHA256:-}" =~ ^[0-9A-Fa-f]{64}$ ]] || return 1
+    printf '%s %s' "$arch" "${SING_BOX_SHA256,,}"
+    return 0
+  fi
+  case "$arch" in
+    amd64) printf '%s %s' "$arch" "e2bdf179c15a3652955dc44867e33ca0965c9c9b91b34267dcc5a5d639a5feee" ;;
+    arm64) printf '%s %s' "$arch" "29dae24d76bea3bc62d07dd3e60cfc12003de7debbd6b768df9be9c68360174e" ;;
+    armv7) printf '%s %s' "$arch" "8e81ee6bc1db6fec6e0342360e1de7bfabecec8d2e9c480a3563d129f84fb034" ;;
+    386) printf '%s %s' "$arch" "92dad4663615d2cb30fb8feba48787e8529b1940004341712b0d0d4548cb42ff" ;;
+    riscv64) printf '%s %s' "$arch" "fe3620f67cac8e8d69f911116e255cb4e301fe2883cecd4b478cbe5dd97e2ba8" ;;
+  esac
+}
+
+cloudflared_asset_info() {
+  local asset
+  case "$(uname -m)" in
+    x86_64|amd64) asset="cloudflared-linux-amd64" ;;
+    aarch64|arm64) asset="cloudflared-linux-arm64" ;;
+    armv7l|armv7|armv6l|armv6) asset="cloudflared-linux-arm" ;;
+    i386|i686) asset="cloudflared-linux-386" ;;
+    *) return 1 ;;
+  esac
+
+  if [[ "$CLOUDFLARED_VERSION" != "$CLOUDFLARED_DEFAULT_VERSION" ]]; then
+    [[ "${CLOUDFLARED_SHA256:-}" =~ ^[0-9A-Fa-f]{64}$ ]] || return 1
+    printf '%s %s' "$asset" "${CLOUDFLARED_SHA256,,}"
+    return 0
+  fi
+  case "$asset" in
+    cloudflared-linux-amd64) printf '%s %s' "$asset" "79a0ade7fc854f62c1aaef48424d9d979e8c2fcd039189d24db82b84cd146be1" ;;
+    cloudflared-linux-arm64) printf '%s %s' "$asset" "18f2c9bfc7a67a971bd96f1a5a1935def3c1e52aa386626f1566f04e9b5478d6" ;;
+    cloudflared-linux-arm) printf '%s %s' "$asset" "17cedcb83d8239c5f81f6d57b7d50a384f0d57fd523af2763f47ac6cade77bf9" ;;
+    cloudflared-linux-386) printf '%s %s' "$asset" "8452c2b93f2bfa89f1249bceaec128c90424e25a6ef600f57d92b1fbd0cb502f" ;;
+  esac
 }
 
 github_api_json() {
@@ -165,6 +1318,7 @@ github_api_json() {
 }
 INSTALL_MODE="fake"
 LAST_BACKUP_DIR=""
+MIGRATION_BACKUP_DIR=""
 HY2_ENABLED="0"
 HY2_PORT=""
 HY2_PASSWORD=""
@@ -182,10 +1336,14 @@ ANYTLS_TLS_SNI=""
 SS2022_ENABLED="0"
 SS2022_PORT=""
 SS2022_PASSWORD=""
+SS2022_ORIGIN_USER="origin"
+SS2022_ORIGIN_PASSWORD=""
 SS2022_SERVER_ADDR=""
 SUB_ENABLED="0"
 SUB_PORT=""
 SUB_PATH=""
+SUB_SERVICE_USER_CREATED="0"
+SUB_SERVICE_GROUP_CREATED="0"
 ARGO_ENABLED="0"
 ARGO_LOCAL_PORT=""
 ARGO_UUID=""
@@ -196,12 +1354,20 @@ ARGO_FIXED_DOMAIN=""
 ARGO_TUNNEL_TOKEN=""
 ARGO_PROTOCOL="http2"
 ARGO_EDGE_IP_VERSION="auto"
+ARGO_EDGE_SNI_MODE="tunnel"
+ARGO_EDGE_SNI=""
+ARGO_SERVICE_USER_CREATED="0"
+ARGO_SERVICE_GROUP_CREATED="0"
 BBRV3_REBOOT_REQUIRED="0"
 SING_BOX_VERSION_PRINTED="0"
+SING_BOX_BINARY_VERIFIED="0"
+CLOUDFLARED_BINARY_VERIFIED="0"
+ACME_BINARY_VERIFIED="0"
 ACME_HTTP01_HAS_AAAA="0"
 DIRECT_SERVER_ADDR=""
 declare -a ACME_STANDALONE_LISTEN_ARGS=()
 AUTO_ROLLBACK_ARMED="0"
+AUTO_ROLLBACK_DIR=""
 ROLLBACK_IN_PROGRESS="0"
 
 green()  { echo -e "\033[32m$*\033[0m"; }
@@ -209,19 +1375,49 @@ yellow() { echo -e "\033[33m$*\033[0m"; }
 red()    { echo -e "\033[31m$*\033[0m"; }
 cyan()   { echo -e "\033[36m$*\033[0m"; }
 
+colorize_service_state() {
+  case "${1:-unknown}" in
+    active|running|enabled) printf '\033[32m%s\033[0m' "$1" ;;
+    failed|dead|inactive|disabled|masked) printf '\033[31m%s\033[0m' "$1" ;;
+    *) printf '\033[33m%s\033[0m' "${1:-unknown}" ;;
+  esac
+}
+
 on_error() {
-  local exit_code=$?
+  local exit_code=$? restore_rc=0
 
   trap - ERR
-  red "脚本执行失败，行号: ${BASH_LINENO[0]:-unknown}，退出码: ${exit_code}"
+  # `set -E` makes this trap fire in subshells too, so a failure inside
+  # run_with_install_lock() is reported once by the inner shell (with the real
+  # command) and again here for the subshell itself, which only adds a
+  # confusing duplicate.  Keep the informative inner report.
+  if [[ "$BASH_COMMAND" == "("* ]]; then
+    exit "$exit_code"
+  fi
+  # A failed `read` almost always means stdin hit EOF (piped answers ran out,
+  # `curl | bash` without a TTY, `</dev/null`).  Report that honestly instead
+  # of a generic "script failed", which reads like an installer bug.
+  if [[ "$BASH_COMMAND" == read[[:space:]]* || "$BASH_COMMAND" == read ]]; then
+    red "标准输入已结束（EOF），无法继续交互式输入，已停止。"
+    red "请在交互终端中重新运行脚本，或确保自动化脚本提供了足够的输入。"
+  else
+    red "脚本执行失败，行号: ${BASH_LINENO[0]:-unknown}，退出码: ${exit_code}"
+  fi
 
-  if [[ "${AUTO_ROLLBACK_ARMED}" == "1" && "${ROLLBACK_IN_PROGRESS}" != "1" && -n "${LAST_BACKUP_DIR}" && -d "${LAST_BACKUP_DIR}" ]]; then
-    yellow "检测到安装/维护过程中断，尝试自动回滚到: ${LAST_BACKUP_DIR}"
+  if [[ "${AUTO_ROLLBACK_ARMED}" == "1" && "${ROLLBACK_IN_PROGRESS}" != "1" && -n "${AUTO_ROLLBACK_DIR}" && -d "${AUTO_ROLLBACK_DIR}" ]]; then
+    yellow "检测到安装/维护过程中断，尝试自动回滚到: ${AUTO_ROLLBACK_DIR}"
     ROLLBACK_IN_PROGRESS="1"
-    if restore_backup_dir "$LAST_BACKUP_DIR"; then
+    # Do not call the restore function as an `if` condition: Bash disables
+    # errexit inside functions used as conditions and could report a partial
+    # restore as successful.
+    set +e
+    ( set -Eeuo pipefail; restore_backup_dir "$AUTO_ROLLBACK_DIR" )
+    restore_rc=$?
+    set -e
+    if [[ "$restore_rc" -eq 0 ]]; then
       green "自动回滚完成"
     else
-      red "自动回滚失败，请手动检查备份: ${LAST_BACKUP_DIR}"
+      red "自动回滚失败，请手动检查备份: ${AUTO_ROLLBACK_DIR}"
     fi
   fi
 
@@ -230,8 +1426,46 @@ on_error() {
 
 trap on_error ERR
 
+on_exit() {
+  local exit_code=$? restore_rc=0
+
+  [[ "$exit_code" -ne 0 ]] || return 0
+  if declare -p ACME_STOPPED_WEB_SERVICES >/dev/null 2>&1 \
+    && [[ "${#ACME_STOPPED_WEB_SERVICES[@]}" -gt 0 ]]; then
+    restore_web_services_after_acme || red "ACME 中断后未能恢复全部 Web 服务。"
+  fi
+  if [[ "${AUTO_ROLLBACK_ARMED}" != "1" || "${ROLLBACK_IN_PROGRESS}" == "1" \
+    || -z "${AUTO_ROLLBACK_DIR}" || ! -d "${AUTO_ROLLBACK_DIR}" ]]; then
+    return 0
+  fi
+
+  trap - ERR EXIT INT TERM HUP
+  red "脚本以退出码 ${exit_code} 中断，开始执行事务清理。"
+  yellow "尝试自动回滚到: ${AUTO_ROLLBACK_DIR}"
+  ROLLBACK_IN_PROGRESS="1"
+  set +e
+  ( set -Eeuo pipefail; restore_backup_dir "$AUTO_ROLLBACK_DIR" )
+  restore_rc=$?
+  set -e
+  if [[ "$restore_rc" -eq 0 ]]; then
+    green "自动回滚完成"
+  else
+    red "自动回滚失败，请手动检查备份: ${AUTO_ROLLBACK_DIR}"
+  fi
+  return 0
+}
+
+trap on_exit EXIT
+trap 'exit 129' HUP
+trap 'exit 130' INT
+trap 'exit 143' TERM
+
 pause() {
-  read -r -p "按回车继续..." _
+  # stdin may already be at EOF (for example `install.sh menu </dev/null`,
+  # `curl | bash` without a TTY, or an automation pipeline that ran out of
+  # answers).  A skipped "press enter" must not trip the ERR trap and report
+  # a bogus failure after an otherwise successful action.
+  read -r -p "按回车继续..." _ || true
 }
 
 prompt_reboot_for_bbrv3() {
@@ -244,11 +1478,7 @@ prompt_reboot_for_bbrv3() {
   if [[ -z "$ans" || "$ans" =~ ^[Yy]$ ]]; then
     sync || true
     yellow "正在重启 VPS..."
-    if command -v systemctl >/dev/null 2>&1; then
-      systemctl reboot || reboot
-    else
-      reboot
-    fi
+    svc_reboot
     exit 0
   fi
 
@@ -262,34 +1492,100 @@ require_root() {
   fi
 }
 
+is_alpine_system() {
+  local ID=""
+
+  [[ -r /etc/os-release ]] || return 1
+  # shellcheck disable=SC1091
+  . /etc/os-release
+  [[ "${ID:-}" == "alpine" ]]
+}
+
+alpine_nat_installer() {
+  local script_path
+
+  script_path="$(alpine_nat_script_path || true)"
+  if [[ -z "$script_path" ]]; then
+    red "未找到 Alpine NAT 独立脚本。"
+    return 1
+  fi
+
+  if ! is_alpine_system; then
+    yellow "当前系统不是 Alpine Linux；此入口仅用于 Alpine NAT 机。"
+    printf '脚本位置: %s\n' "$script_path"
+    printf '请把该脚本复制到 Alpine 机器后直接运行。\n'
+    return 0
+  fi
+
+  sh "$script_path"
+}
+
+alpine_nat_script_path() {
+  local script_dir script_path
+
+  if [[ -f "$ALPINE_NAT_SCRIPT_INSTALL" && ! -L "$ALPINE_NAT_SCRIPT_INSTALL" ]]; then
+    printf '%s\n' "$ALPINE_NAT_SCRIPT_INSTALL"
+    return 0
+  fi
+
+  script_dir="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" >/dev/null 2>&1 && pwd)"
+  script_path="${script_dir}/install-alpine-nat.sh"
+  if [[ -f "$script_path" && ! -L "$script_path" ]]; then
+    printf '%s\n' "$script_path"
+    return 0
+  fi
+  return 1
+}
+
 require_supported_os() {
+  local ID="" ID_LIKE="" PRETTY_NAME=""
+  local os_id os_id_like os_pretty
+
   if [[ ! -r /etc/os-release ]]; then
     red "无法识别系统版本"
     exit 1
   fi
 
+  # The file is required above and is the standard distribution metadata.
   # shellcheck disable=SC1091
-  source /etc/os-release
+  . /etc/os-release
+  os_id="${ID:-}"
+  os_id_like="${ID_LIKE:-}"
+  os_pretty="${PRETTY_NAME:-unknown}"
 
-  if ! command -v apt-get >/dev/null 2>&1; then
+  # The installer still emits systemd units and passes Debian package names, so
+  # only Debian/Ubuntu are supported end to end. The pkg_* layer is the seam for
+  # a future port, not a claim of support today.
+  if ! pkg_manager_is_apt; then
     red "当前脚本仅支持 Debian / Ubuntu（apt 系）"
     exit 1
   fi
 
-  case "${ID:-}:${ID_LIKE:-}" in
+  case "${os_id}:${os_id_like}" in
     debian:*|ubuntu:*|*:debian*)
       ;;
     *)
-      yellow "检测到系统: ${PRETTY_NAME:-unknown}"
+      yellow "检测到系统: ${os_pretty}"
       yellow "当前脚本按 Debian / Ubuntu 适配，请自行确认兼容性。"
       ;;
   esac
 }
 
 install_self_script() {
-  local src src_real target_real tmp_file
+  local alpine_source binary_path src src_real target_real
 
   mkdir -p "$(dirname "$INSTALL_SCRIPT")"
+
+  if [[ "${VXR_BINARY_MODE:-0}" == "1" && -n "${VXR_BINARY_PATH:-}" && -x "$VXR_BINARY_PATH" ]]; then
+    binary_path="$(readlink -f "$VXR_BINARY_PATH" 2>/dev/null || printf '%s' "$VXR_BINARY_PATH")"
+    {
+      printf '#!/usr/bin/env bash\n'
+      printf 'exec %q "$@"\n' "$binary_path"
+    } > "$INSTALL_SCRIPT"
+    chmod 0755 "$INSTALL_SCRIPT"
+    return 0
+  fi
+
   src="${BASH_SOURCE[0]:-$0}"
 
   case "$src" in
@@ -306,21 +1602,17 @@ install_self_script() {
       return 0
     fi
     if install -m 0755 "$src" "$INSTALL_SCRIPT" 2>/dev/null; then
+      alpine_source="$(dirname "$src_real")/install-alpine-nat.sh"
+      if [[ -f "$alpine_source" && ! -L "$alpine_source" ]]; then
+        mkdir -p "$(dirname "$ALPINE_NAT_SCRIPT_INSTALL")"
+        install -m 0755 "$alpine_source" "$ALPINE_NAT_SCRIPT_INSTALL" || \
+          yellow "Alpine NAT 独立脚本复制失败: ${ALPINE_NAT_SCRIPT_INSTALL}"
+      fi
       return 0
     fi
   fi
 
-  if command -v curl >/dev/null 2>&1; then
-    tmp_file="$(mktemp)"
-    if curl -fsSL "$INSTALL_SCRIPT_URL" -o "$tmp_file" 2>/dev/null; then
-      install -m 0755 "$tmp_file" "$INSTALL_SCRIPT"
-      rm -f "$tmp_file"
-      return 0
-    fi
-    rm -f "$tmp_file"
-  fi
-
-  yellow "未能写入维护脚本副本 ${INSTALL_SCRIPT}，Argo 开机自动刷新将暂不可用。"
+  yellow "未能从当前已验证安装包写入维护入口 ${INSTALL_SCRIPT}，Argo 自动刷新将暂不可用。"
   return 1
 }
 
@@ -332,6 +1624,12 @@ load_state() {
 }
 
 normalize_loaded_state() {
+  [[ "${SUB_SERVICE_USER_CREATED:-0}" == "1" ]] || SUB_SERVICE_USER_CREATED="0"
+  [[ "${SUB_SERVICE_GROUP_CREATED:-0}" == "1" ]] || SUB_SERVICE_GROUP_CREATED="0"
+  [[ "${ARGO_SERVICE_USER_CREATED:-0}" == "1" ]] || ARGO_SERVICE_USER_CREATED="0"
+  [[ "${ARGO_SERVICE_GROUP_CREATED:-0}" == "1" ]] || ARGO_SERVICE_GROUP_CREATED="0"
+  normalize_argo_edge_server
+  normalize_argo_edge_sni
   [[ -n "${DOMAIN:-}" ]] || return 0
 
   normalize_argo_tunnel_state
@@ -355,6 +1653,99 @@ normalize_argo_host() {
   printf '%s' "$1" \
     | sed -E 's#^[[:space:]]+##; s#[[:space:]]+$##; s#^https?://##; s#/.*$##; s#:$##' \
     | tr '[:upper:]' '[:lower:]'
+}
+
+argo_is_valid_edge_server() {
+  local value="${1:-}"
+  [[ -n "$value" && ${#value} -le 253 ]] || return 1
+  [[ "$value" != *[[:space:]]* && "$value" != */* && "$value" != *:* ]] || return 1
+
+  # Anything made only of digits and dots must be a complete, valid IPv4
+  # literal; this rejects partial addresses such as 1.2.3 while still
+  # accepting real IPv4 edge addresses.
+  if [[ "$value" =~ ^[0-9.]+$ ]]; then
+    [[ "$value" =~ ^([0-9]{1,3}\.){3}[0-9]{1,3}$ ]] || return 1
+    local octet
+    local IFS='.'
+    # shellcheck disable=SC2206
+    local parts=($value)
+    for octet in "${parts[@]}"; do
+      [[ "$octet" -le 255 ]] || return 1
+    done
+    return 0
+  fi
+
+  # Domain name (at least two labels, RFC 1123 labels)
+  chain_is_valid_sni "$value"
+}
+
+normalize_argo_edge_server() {
+  local candidate="" file_value=""
+
+  if [[ -n "${VXR_ARGO_EDGE_SERVER:-}" ]]; then
+    if argo_is_valid_edge_server "$VXR_ARGO_EDGE_SERVER"; then
+      candidate="$VXR_ARGO_EDGE_SERVER"
+    else
+      yellow "忽略无效的 VXR_ARGO_EDGE_SERVER: ${VXR_ARGO_EDGE_SERVER}"
+    fi
+  fi
+
+  if [[ -z "$candidate" && -n "${ARGO_EDGE_SERVER:-}" ]]; then
+    if argo_is_valid_edge_server "$ARGO_EDGE_SERVER"; then
+      candidate="$ARGO_EDGE_SERVER"
+    else
+      yellow "状态中的 Argo 连接地址无效，已忽略: ${ARGO_EDGE_SERVER}"
+    fi
+  fi
+
+  if [[ -z "$candidate" && -r "${ARGO_EDGE_SERVER_FILE:-}" && ! -L "${ARGO_EDGE_SERVER_FILE:-}" ]]; then
+    file_value="$(head -n 1 "$ARGO_EDGE_SERVER_FILE" 2>/dev/null | tr -d '\r\n' || true)"
+    if argo_is_valid_edge_server "$file_value"; then
+      candidate="$file_value"
+    fi
+  fi
+
+  ARGO_EDGE_SERVER="${candidate:-$ARGO_EDGE_SERVER_DEFAULT}"
+}
+
+normalize_argo_edge_sni() {
+  ARGO_EDGE_SNI="$(normalize_argo_host "${ARGO_EDGE_SNI:-}")"
+  case "${ARGO_EDGE_SNI_MODE:-tunnel}" in
+    fixed)
+      # A fixed SNI only makes sense for a Named Tunnel: the certificate on
+      # the Cloudflare edge must cover the name the client presents.
+      if argo_is_named_tunnel && [[ -n "$ARGO_EDGE_SNI" ]] && chain_is_valid_sni "$ARGO_EDGE_SNI"; then
+        ARGO_EDGE_SNI_MODE="fixed"
+      else
+        ARGO_EDGE_SNI=""
+        ARGO_EDGE_SNI_MODE="tunnel"
+      fi
+      ;;
+    *)
+      ARGO_EDGE_SNI_MODE="tunnel"
+      ARGO_EDGE_SNI=""
+      ;;
+  esac
+}
+
+# SNI / WebSocket Host used by Argo clients.
+#
+# Quick Tunnel: the Cloudflare edge terminates TLS with the current
+# trycloudflare.com hostname, so SNI and Host must be that hostname and never
+# the preferred connection address.
+# Named Tunnel: the fixed tunnel hostname is used, unless the operator
+# explicitly pinned a different SNI via ARGO_EDGE_SNI_MODE=fixed.
+argo_client_sni() {
+  normalize_argo_edge_sni
+  if [[ "$ARGO_EDGE_SNI_MODE" == "fixed" && -n "$ARGO_EDGE_SNI" ]]; then
+    printf '%s' "$ARGO_EDGE_SNI"
+    return 0
+  fi
+  if [[ -n "${ARGO_DOMAIN:-}" ]]; then
+    printf '%s' "$ARGO_DOMAIN"
+    return 0
+  fi
+  return 1
 }
 
 normalize_argo_tunnel_state() {
@@ -403,8 +1794,190 @@ has_argo_install() {
   [[ "${ARGO_ENABLED:-0}" == "1" && -n "${ARGO_UUID:-}" && -n "${ARGO_WS_PATH:-}" && -n "${ARGO_LOCAL_PORT:-}" ]]
 }
 
+chain_profiles_json() {
+  if [[ -s "${CHAIN_PROFILES_FILE}" ]] && jq -e 'type == "array"' "${CHAIN_PROFILES_FILE}" >/dev/null 2>&1; then
+    cat "${CHAIN_PROFILES_FILE}"
+  else
+    printf '[]\n'
+  fi
+}
+
+has_chain_vless_install() {
+  [[ -s "${CHAIN_PROFILES_FILE}" ]] && jq -e 'type == "array" and length > 0' "${CHAIN_PROFILES_FILE}" >/dev/null 2>&1
+}
+
+chain_profile_count() {
+  chain_profiles_json | jq 'length'
+}
+
+chain_resolve_server_addr() {
+  local server_addr="${VLESS_SERVER_ADDR:-}"
+  if [[ -z "$server_addr" ]]; then
+    server_addr="$(detect_public_ipv4 || true)"
+  fi
+  [[ -n "$server_addr" ]] || return 1
+  VLESS_SERVER_ADDR="$server_addr"
+  printf '%s\n' "$server_addr"
+}
+
+chain_prepare_server_addr() {
+  local server_addr="" answer=""
+
+  server_addr="$(chain_resolve_server_addr || true)"
+  if [[ -n "$server_addr" ]]; then
+    CHAIN_SERVER_ADDR_VALUE="$server_addr"
+    return 0
+  fi
+
+  yellow "无法自动检测中转机公网 IPv4。"
+  read -r -p "请输入中转机对外使用的 IPv4 / 域名（回车取消）: " answer
+  [[ -n "$answer" ]] || {
+    red "未提供连接地址，已取消。"
+    return 1
+  }
+  chain_is_valid_host "$answer" || {
+    red "连接地址格式无效: $answer"
+    return 1
+  }
+  VLESS_SERVER_ADDR="$answer"
+  CHAIN_SERVER_ADDR_VALUE="$answer"
+}
+
+chain_profile_vless_uri() {
+  local profile="$1"
+  local server_addr="$2"
+  local port uuid sni public_key short_id label
+
+  port="$(jq -r '.listen_port' <<<"$profile")"
+  uuid="$(jq -r '.uuid' <<<"$profile")"
+  sni="$(jq -r '.sni' <<<"$profile")"
+  public_key="$(jq -r '.public_key' <<<"$profile")"
+  short_id="$(jq -r '.short_id' <<<"$profile")"
+  label="vless-reality-vision-chain-$port"
+  printf 'vless://%s@%s:%s?encryption=none&flow=xtls-rprx-vision&security=reality&sni=%s&fp=chrome&pbk=%s&sid=%s&type=tcp#%s\n' \
+    "$uuid" "$server_addr" "$port" "$(urlenc "$sni")" \
+    "$(urlenc "$public_key")" "$(urlenc "$short_id")" "$(urlenc "$label")"
+}
+
+chain_ensure_dependencies() {
+  require_root
+  if command -v jq >/dev/null 2>&1 \
+    && command -v openssl >/dev/null 2>&1 \
+    && (command -v curl >/dev/null 2>&1 || command -v wget >/dev/null 2>&1); then
+    return 0
+  fi
+  pkg_manager_is_apt || {
+    red "缺少链式代理依赖（jq / openssl / curl），且当前系统不是 Debian / Ubuntu（apt 系）。"
+    return 1
+  }
+  yellow "检测到链式代理依赖不完整，正在自动安装 jq / openssl / curl..."
+  pkg_refresh && pkg_install jq openssl curl ca-certificates iproute2
+}
+
+chain_inbound_tag() {
+  printf 'vless-chain-%s-in' "$1"
+}
+
+chain_outbound_tag() {
+  printf 'vless-chain-%s-out' "$1"
+}
+
+chain_is_valid_port() {
+  [[ "$1" =~ ^[0-9]+$ ]] && (( 1 <= 10#$1 && 10#$1 <= 65535 ))
+}
+
+chain_normalize_port() {
+  chain_is_valid_port "$1" || return 1
+  printf '%d\n' "$((10#$1))"
+}
+
+chain_is_valid_host() {
+  [[ -n "$1" && "$1" != *[[:space:]]* && "$1" =~ ^[A-Za-z0-9._:%-]+$ ]]
+}
+
+chain_is_valid_sni() {
+  [[ "$1" =~ ^[A-Za-z0-9]([A-Za-z0-9.-]{0,251}[A-Za-z0-9])?$ && "$1" == *.* ]]
+}
+
+chain_is_valid_secret() {
+  [[ -n "$1" && "$1" != *[$'\r\n\t']* ]]
+}
+
+chain_random_sni() {
+  local choices=(
+    "itunes.apple.com"
+    "www.apple.com"
+    "www.cloudflare.com"
+    "www.visa.com"
+    "www.nvidia.com"
+  )
+  printf '%s\n' "${choices[$((RANDOM % ${#choices[@]}))]}"
+}
+
+chain_random_port() {
+  local candidate=""
+  local i
+  for i in {1..100}; do
+    if command -v shuf >/dev/null 2>&1; then
+      candidate="$(shuf -i 20000-60000 -n 1)"
+    else
+      candidate="$((20000 + $(od -An -N2 -tu2 /dev/urandom) % 40001))"
+    fi
+    if port_in_use "$candidate"; then continue; fi
+    if chain_profiles_json | jq -e --argjson port "$candidate" 'any(.[]; .listen_port == $port)' >/dev/null 2>&1; then
+      continue
+    fi
+    printf '%s\n' "$candidate"
+    return 0
+  done
+  return 1
+}
+
+chain_open_firewall_port() {
+  local port="$1"
+  if command -v ufw >/dev/null 2>&1 && ufw status 2>/dev/null | grep -q 'Status: active'; then
+    ufw allow "${port}/tcp" >/dev/null || return 1
+    return 0
+  fi
+  if command -v firewall-cmd >/dev/null 2>&1 && firewall-cmd --state >/dev/null 2>&1; then
+    firewall-cmd --permanent --add-port="${port}/tcp" >/dev/null || return 1
+    firewall-cmd --reload >/dev/null || return 1
+    return 0
+  fi
+  yellow "未检测到已启用的 UFW / firewalld，请确认云防火墙已放行 TCP ${port}。"
+}
+
+chain_save_profiles() {
+  local source_file="$1"
+  local tmp_file
+  jq -e --argjson max "${CHAIN_MAX_PROFILES}" '
+    type == "array" and length <= $max and all(.[];
+      (.listen_port | type == "number" and . >= 1 and . <= 65535) and
+      (.uuid | type == "string" and length > 0) and
+      (.private_key | type == "string" and length > 0) and
+      (.public_key | type == "string" and length > 0) and
+      (.short_id | type == "string" and length > 0) and
+      (.sni | type == "string" and length > 0) and
+      (.handshake_server | type == "string" and length > 0) and
+      (.handshake_port | type == "number" and . >= 1 and . <= 65535) and
+      (.flow | type == "string" and length > 0) and
+      (.outbound | . == "direct" or . == "socks5")
+    )' "$source_file" >/dev/null
+  mkdir -p "$CHAIN_DIR"
+  tmp_file="$(mktemp "${CHAIN_PROFILES_FILE}.tmp.XXXXXX")"
+  jq -S . "$source_file" > "$tmp_file"
+  chmod 0600 "$tmp_file"
+  mv -f "$tmp_file" "$CHAIN_PROFILES_FILE"
+  chmod 0700 "$CHAIN_DIR"
+}
+
+has_vpngate_install() {
+  [[ -x "$VPNGATE_SCRIPT" && ( -s "${VPNGATE_DIR}/state.json" || -s "${VPNGATE_LEGACY_DIR}/state.json" ) ]] && \
+    "$VPNGATE_SCRIPT" names 2>/dev/null | grep -q .
+}
+
 has_sing_box_protocol_install() {
-  has_vless_install || has_hy2_install || has_anytls_install || has_ss2022_install || has_argo_install
+  has_vless_install || has_chain_vless_install || has_hy2_install || has_anytls_install || has_ss2022_install || has_argo_install
 }
 
 clear_vless_state_for_profile() {
@@ -413,14 +1986,20 @@ clear_vless_state_for_profile() {
   SHORT_ID=""
   PRIVATE_KEY=""
   PUBLIC_KEY=""
+  VLESS_SERVER_ADDR=""
+  VLESS_SNI=""
+  VLESS_FLOW=""
+  VLESS_HANDSHAKE_SERVER=""
+  VLESS_HANDSHAKE_PORT=""
   rm -f "$CLIENT_JSON" "$SHARE_TXT" "$SUB_RAW_TXT" "$SUB_B64_TXT" "$NODE_QR_PNG"
   cleanup_generated_nginx_files
 }
 
 clear_hy2_state_for_profile() {
   clear_hy2_port_hopping_rules
-  systemctl disable --now "$HY2_SERVICE" >/dev/null 2>&1 || true
-  rm -rf /etc/hysteria
+  svc_disable_now "$HY2_SERVICE" >/dev/null 2>&1 || true
+  rm -f "$HYSTERIA_CFG" "$HY2_CERT_FILE" "$HY2_KEY_FILE"
+  rmdir /etc/hysteria >/dev/null 2>&1 || true
   rm -f "$HY2_CLIENT_YAML" "$HY2_CLIENT_OFFICIAL_YAML" "$HY2_CLIENT_SINGBOX_JSON" "$HY2_SHARE_TXT" "$HY2_SUB_RAW_TXT" "$HY2_SUB_NOHOP_RAW_TXT" "$HY2_SUB_B64_TXT" "$HY2_QR_PNG"
   HY2_ENABLED="0"
   HY2_PORT=""
@@ -433,9 +2012,9 @@ clear_hy2_state_for_profile() {
 }
 
 clear_anytls_state_for_profile() {
-  systemctl disable --now "$MIHOMO_ANYTLS_SERVICE" >/dev/null 2>&1 || true
+  svc_disable_now "$MIHOMO_ANYTLS_SERVICE" >/dev/null 2>&1 || true
   rm -rf "$MIHOMO_ANYTLS_DIR"
-  rm -f "/etc/systemd/system/${MIHOMO_ANYTLS_SERVICE}" "$ANYTLS_CLIENT_YAML" "$ANYTLS_SHARE_TXT" "$ANYTLS_SUB_RAW_TXT" "$ANYTLS_SUB_B64_TXT" "$ANYTLS_QR_PNG"
+  rm -f "${UNIT_DIR}/${MIHOMO_ANYTLS_SERVICE}" "$ANYTLS_CLIENT_YAML" "$ANYTLS_SHARE_TXT" "$ANYTLS_SUB_RAW_TXT" "$ANYTLS_SUB_B64_TXT" "$ANYTLS_QR_PNG"
   ANYTLS_ENABLED="0"
   ANYTLS_PORT=""
   ANYTLS_PASSWORD=""
@@ -444,19 +2023,22 @@ clear_anytls_state_for_profile() {
 }
 
 clear_ss2022_state_for_profile() {
-  systemctl disable --now "$MIHOMO_SS2022_SERVICE" >/dev/null 2>&1 || true
+  svc_disable_now "$MIHOMO_SS2022_SERVICE" >/dev/null 2>&1 || true
   rm -rf "$MIHOMO_SS2022_DIR"
-  rm -f "/etc/systemd/system/${MIHOMO_SS2022_SERVICE}" "$SS2022_CLIENT_YAML" "$SS2022_SHARE_TXT" "$SS2022_SUB_RAW_TXT" "$SS2022_SUB_B64_TXT" "$SS2022_QR_PNG"
+  rm -f "${UNIT_DIR}/${MIHOMO_SS2022_SERVICE}" "$SS2022_CLIENT_YAML" "$SS2022_SHARE_TXT" "$SS2022_SUB_RAW_TXT" "$SS2022_SUB_B64_TXT" "$SS2022_QR_PNG"
   SS2022_ENABLED="0"
   SS2022_PORT=""
   SS2022_PASSWORD=""
+  SS2022_ORIGIN_USER="origin"
+  SS2022_ORIGIN_PASSWORD=""
   SS2022_SERVER_ADDR=""
 }
 
 clear_argo_state_for_profile() {
-  systemctl disable --now "$ARGO_REFRESH_PATH" "$ARGO_REFRESH_TIMER" "$ARGO_REFRESH_SERVICE" "$ARGO_SERVICE" >/dev/null 2>&1 || true
-  rm -f "/etc/systemd/system/${ARGO_SERVICE}" "/etc/systemd/system/${ARGO_REFRESH_SERVICE}" "/etc/systemd/system/${ARGO_REFRESH_TIMER}" "/etc/systemd/system/${ARGO_REFRESH_PATH}" \
-    "$ARGO_SHARE_TXT" "$ARGO_SUB_RAW_TXT" "$ARGO_SUB_B64_TXT" "$ARGO_QR_PNG" "$ARGO_BOOT_LOG"
+  svc_disable_now "$ARGO_REFRESH_PATH" "$ARGO_REFRESH_TIMER" "$ARGO_REFRESH_SERVICE" "$ARGO_SERVICE" >/dev/null 2>&1 || true
+  rm -f "${UNIT_DIR}/${ARGO_SERVICE}" "${UNIT_DIR}/${ARGO_REFRESH_SERVICE}" "${UNIT_DIR}/${ARGO_REFRESH_TIMER}" "${UNIT_DIR}/${ARGO_REFRESH_PATH}" \
+    "$ARGO_SHARE_TXT" "$ARGO_SUB_RAW_TXT" "$ARGO_SUB_B64_TXT" "$ARGO_QR_PNG" "$ARGO_BOOT_LOG" "$ARGO_TOKEN_FILE"
+  rm -rf "$ARGO_STATE_DIR"
   ARGO_ENABLED="0"
   ARGO_LOCAL_PORT=""
   ARGO_UUID=""
@@ -467,6 +2049,8 @@ clear_argo_state_for_profile() {
   ARGO_TUNNEL_TOKEN=""
   ARGO_PROTOCOL="http2"
   ARGO_EDGE_IP_VERSION="auto"
+  ARGO_EDGE_SNI_MODE="tunnel"
+  ARGO_EDGE_SNI=""
 }
 
 apply_install_profile_selection() {
@@ -494,13 +2078,35 @@ apply_install_profile_selection() {
   fi
 
   if [[ "$removed" == "1" ]]; then
-    systemctl daemon-reload >/dev/null 2>&1 || true
+    svc_daemon_reload >/dev/null 2>&1 || true
     yellow "已按本次选择清理未选协议的旧安装状态。"
   fi
 }
 
-save_state() {
+state_dir_allow_service_traversal() {
   mkdir -p "$STATE_DIR"
+  chown root:root "$STATE_DIR"
+  # Service-specific subdirectories and files remain group-restricted.  The
+  # execute-only parent permits traversal without exposing directory listings.
+  chmod 0711 "$STATE_DIR"
+}
+
+apply_state_dir_permissions() {
+  mkdir -p "$STATE_DIR"
+  if [[ "${SUB_ENABLED:-0}" == "1" ]] || has_socks5_install; then
+    state_dir_allow_service_traversal
+  else
+    chown root:root "$STATE_DIR"
+    chmod 0700 "$STATE_DIR"
+  fi
+}
+
+save_state() {
+  local tmp_state
+  normalize_argo_edge_server
+  normalize_argo_edge_sni
+  apply_state_dir_permissions
+  tmp_state="$(mktemp "${STATE_FILE}.tmp.XXXXXX")"
   {
     printf 'DOMAIN=%q\n' "$DOMAIN"
     printf 'EMAIL=%q\n' "$EMAIL"
@@ -509,9 +2115,15 @@ save_state() {
     printf 'SHORT_ID=%q\n' "$SHORT_ID"
     printf 'PRIVATE_KEY=%q\n' "$PRIVATE_KEY"
     printf 'PUBLIC_KEY=%q\n' "$PUBLIC_KEY"
+    printf 'VLESS_SERVER_ADDR=%q\n' "$VLESS_SERVER_ADDR"
+    printf 'VLESS_SNI=%q\n' "$VLESS_SNI"
+    printf 'VLESS_FLOW=%q\n' "$VLESS_FLOW"
+    printf 'VLESS_HANDSHAKE_SERVER=%q\n' "$VLESS_HANDSHAKE_SERVER"
+    printf 'VLESS_HANDSHAKE_PORT=%q\n' "$VLESS_HANDSHAKE_PORT"
     printf 'TARGET_PORT=%q\n' "$TARGET_PORT"
       printf 'INSTALL_MODE=%q\n' "$INSTALL_MODE"
       printf 'LAST_BACKUP_DIR=%q\n' "$LAST_BACKUP_DIR"
+      printf 'MIGRATION_BACKUP_DIR=%q\n' "$MIGRATION_BACKUP_DIR"
       printf 'HY2_ENABLED=%q\n' "$HY2_ENABLED"
       printf 'HY2_PORT=%q\n' "$HY2_PORT"
       printf 'HY2_PASSWORD=%q\n' "$HY2_PASSWORD"
@@ -530,10 +2142,14 @@ save_state() {
       printf 'SS2022_PORT=%q\n' "$SS2022_PORT"
       printf 'SS2022_CIPHER=%q\n' "$SS2022_CIPHER"
       printf 'SS2022_PASSWORD=%q\n' "$SS2022_PASSWORD"
+      printf 'SS2022_ORIGIN_USER=%q\n' "$SS2022_ORIGIN_USER"
+      printf 'SS2022_ORIGIN_PASSWORD=%q\n' "$SS2022_ORIGIN_PASSWORD"
       printf 'SS2022_SERVER_ADDR=%q\n' "$SS2022_SERVER_ADDR"
       printf 'SUB_ENABLED=%q\n' "$SUB_ENABLED"
       printf 'SUB_PORT=%q\n' "$SUB_PORT"
       printf 'SUB_PATH=%q\n' "$SUB_PATH"
+      printf 'SUB_SERVICE_USER_CREATED=%q\n' "$SUB_SERVICE_USER_CREATED"
+      printf 'SUB_SERVICE_GROUP_CREATED=%q\n' "$SUB_SERVICE_GROUP_CREATED"
       printf 'ARGO_ENABLED=%q\n' "$ARGO_ENABLED"
       printf 'ARGO_LOCAL_PORT=%q\n' "$ARGO_LOCAL_PORT"
       printf 'ARGO_UUID=%q\n' "$ARGO_UUID"
@@ -544,38 +2160,74 @@ save_state() {
       printf 'ARGO_TUNNEL_TOKEN=%q\n' "$ARGO_TUNNEL_TOKEN"
       printf 'ARGO_PROTOCOL=%q\n' "$ARGO_PROTOCOL"
       printf 'ARGO_EDGE_IP_VERSION=%q\n' "$ARGO_EDGE_IP_VERSION"
-    } > "$STATE_FILE"
-  chmod 600 "$STATE_FILE"
+      printf 'ARGO_EDGE_SERVER=%q\n' "$ARGO_EDGE_SERVER"
+      printf 'ARGO_EDGE_SNI_MODE=%q\n' "$ARGO_EDGE_SNI_MODE"
+      printf 'ARGO_EDGE_SNI=%q\n' "$ARGO_EDGE_SNI"
+      printf 'ARGO_SERVICE_USER_CREATED=%q\n' "$ARGO_SERVICE_USER_CREATED"
+      printf 'ARGO_SERVICE_GROUP_CREATED=%q\n' "$ARGO_SERVICE_GROUP_CREATED"
+    } > "$tmp_state"
+  chmod 0600 "$tmp_state"
+  mv -f "$tmp_state" "$STATE_FILE"
 }
 
 arm_auto_rollback() {
   if [[ -n "$LAST_BACKUP_DIR" && -d "$LAST_BACKUP_DIR" ]]; then
+    AUTO_ROLLBACK_DIR="$LAST_BACKUP_DIR"
     AUTO_ROLLBACK_ARMED="1"
   fi
 }
 
 disarm_auto_rollback() {
   AUTO_ROLLBACK_ARMED="0"
+  AUTO_ROLLBACK_DIR=""
   ROLLBACK_IN_PROGRESS="0"
 }
 
 stop_common_services() {
-  systemctl stop nginx 2>/dev/null || true
-  systemctl stop apache2 2>/dev/null || true
-  systemctl stop caddy 2>/dev/null || true
+  svc_stop nginx 2>/dev/null || true
+  svc_stop apache2 2>/dev/null || true
+  svc_stop caddy 2>/dev/null || true
+}
+
+declare -a ACME_STOPPED_WEB_SERVICES=()
+
+stop_web_services_for_acme() {
+  local service
+  ACME_STOPPED_WEB_SERVICES=()
+  for service in nginx apache2 caddy; do
+    if svc_is_active "$service" 2>/dev/null; then
+      ACME_STOPPED_WEB_SERVICES+=("$service")
+      if ! svc_stop "$service"; then
+        red "停止 ${service} 失败，正在恢复已停止的 Web 服务。"
+        restore_web_services_after_acme || true
+        return 1
+      fi
+    fi
+  done
+}
+
+restore_web_services_after_acme() {
+  local service rc=0
+  for service in "${ACME_STOPPED_WEB_SERVICES[@]}"; do
+    svc_start "$service" || rc=1
+  done
+  ACME_STOPPED_WEB_SERVICES=()
+  return "$rc"
 }
 
 stop_all_related() {
-  systemctl stop "$SING_BOX_SERVICE" 2>/dev/null || true
-  systemctl stop xray 2>/dev/null || true
-  systemctl stop "$HY2_SERVICE" 2>/dev/null || true
-  systemctl stop "$MIHOMO_ANYTLS_SERVICE" 2>/dev/null || true
-  systemctl stop "$MIHOMO_SS2022_SERVICE" 2>/dev/null || true
-  systemctl stop "$SUB_SERVICE" 2>/dev/null || true
-  systemctl stop "$ARGO_REFRESH_PATH" 2>/dev/null || true
-  systemctl stop "$ARGO_REFRESH_TIMER" 2>/dev/null || true
-  systemctl stop "$ARGO_REFRESH_SERVICE" 2>/dev/null || true
-  systemctl stop "$ARGO_SERVICE" 2>/dev/null || true
+  svc_stop "$SING_BOX_SERVICE" 2>/dev/null || true
+  svc_stop xray 2>/dev/null || true
+  svc_stop "$HY2_SERVICE" 2>/dev/null || true
+  svc_stop "$MIHOMO_ANYTLS_SERVICE" 2>/dev/null || true
+  svc_stop "$MIHOMO_SS2022_SERVICE" 2>/dev/null || true
+  svc_stop "$SUB_SERVICE" 2>/dev/null || true
+  svc_stop "$VPNGATE_SERVICE" 2>/dev/null || true
+  svc_stop "$VPNGATE_LEGACY_SERVICE" 2>/dev/null || true
+  svc_stop "$ARGO_REFRESH_PATH" 2>/dev/null || true
+  svc_stop "$ARGO_REFRESH_TIMER" 2>/dev/null || true
+  svc_stop "$ARGO_REFRESH_SERVICE" 2>/dev/null || true
+  svc_stop "$ARGO_SERVICE" 2>/dev/null || true
   stop_common_services
 }
 
@@ -586,7 +2238,19 @@ port_in_use() {
 
 port_in_use_udp() {
   local port="$1"
-  ss -lun | awk '{print $5}' | grep -Eq "(:|\\])${port}$"
+  ss -H -lun | awk '{print $4}' | grep -Eq "(:|\\])${port}$"
+}
+
+udp_range_in_use() {
+  local start="$1" end="$2" endpoint port
+  while IFS= read -r endpoint; do
+    port="${endpoint##*:}"
+    [[ "$port" =~ ^[0-9]+$ ]] || continue
+    if (( port >= start && port <= end )); then
+      return 0
+    fi
+  done < <(ss -H -lun | awk '{print $4}')
+  return 1
 }
 
 show_port_usage() {
@@ -684,7 +2348,7 @@ pick_hy2_port_range() {
     if [[ "$HY2_PORT" -ge "$start" && "$HY2_PORT" -le "$end" ]]; then
       continue
     fi
-    if ! port_in_use_udp "$HY2_PORT"; then
+    if ! port_in_use_udp "$HY2_PORT" && ! udp_range_in_use "$start" "$end"; then
       HY2_PORT_RANGE="${start}-${end}"
       return 0
     fi
@@ -694,24 +2358,31 @@ pick_hy2_port_range() {
 clear_hy2_port_hopping_rules() {
   local iptables_range
   if [[ -z "${HY2_PORT:-}" || -z "${HY2_PORT_RANGE:-}" ]]; then
+    if [[ -x "$HY2_PORTHOP_DEL" ]]; then
+      "$HY2_PORTHOP_DEL" >/dev/null 2>&1 || true
+    fi
+    rm -f "$HY2_PORTHOP_ADD" "$HY2_PORTHOP_DEL"
     return 0
   fi
 
-  iptables_range="${HY2_PORT_RANGE/-/:}"
-  iptables -t nat -D PREROUTING -p udp --dport "$iptables_range" -j DNAT --to-destination ":$HY2_PORT" >/dev/null 2>&1 || true
-  ip6tables -t nat -D PREROUTING -p udp --dport "$iptables_range" -j DNAT --to-destination ":$HY2_PORT" >/dev/null 2>&1 || true
+  if [[ -x "$HY2_PORTHOP_DEL" ]]; then
+    "$HY2_PORTHOP_DEL" >/dev/null 2>&1 || true
+  else
+    fw_unredirect_udp_range "$HY2_PORT_RANGE" "$HY2_PORT" "$APP_NAME-hy2" || true
+  fi
+  rm -f "$HY2_PORTHOP_ADD" "$HY2_PORTHOP_DEL"
 }
 
 apply_hy2_port_hopping_rules() {
-  local iptables_range
   if [[ -z "${HY2_PORT:-}" || -z "${HY2_PORT_RANGE:-}" ]]; then
     return 1
   fi
 
   clear_hy2_port_hopping_rules
-  iptables_range="${HY2_PORT_RANGE/-/:}"
-  iptables -t nat -A PREROUTING -p udp --dport "$iptables_range" -j DNAT --to-destination ":$HY2_PORT"
-  ip6tables -t nat -A PREROUTING -p udp --dport "$iptables_range" -j DNAT --to-destination ":$HY2_PORT" >/dev/null 2>&1 || true
+  fw_emit_udp_redirect_helper add "$HY2_PORT_RANGE" "$HY2_PORT" "$APP_NAME-hy2" > "$HY2_PORTHOP_ADD"
+  fw_emit_udp_redirect_helper del "$HY2_PORT_RANGE" "$HY2_PORT" "$APP_NAME-hy2" > "$HY2_PORTHOP_DEL"
+  chmod 0755 "$HY2_PORTHOP_ADD" "$HY2_PORTHOP_DEL"
+  "$HY2_PORTHOP_ADD"
 }
 
 
@@ -758,11 +2429,7 @@ nginx_active_config_has_target_port() {
 }
 
 determine_install_mode() {
-  local saved_mode=""
-
-  if load_state; then
-    saved_mode="${INSTALL_MODE:-}"
-  fi
+  local saved_mode="${1:-}"
 
   INSTALL_MODE="fake"
 
@@ -790,19 +2457,201 @@ determine_install_mode() {
     fi
     if ! nginx_active_config_mentions_domain; then
       yellow "未在当前 Nginx 有效配置中明确检测到域名 ${DOMAIN}"
-      yellow "仍会继续迁移 443 站点，但请确认该域名确实指向当前站点。"
+      if [[ "${VXR_ALLOW_UNMATCHED_NGINX_MIGRATION:-0}" != "1" ]]; then
+        local confirm_migration=""
+        red "自动迁移会修改所有有效的 Nginx 443 server 块。"
+        read -r -p "未匹配到当前域名，仍确认迁移？请输入完整域名 ${DOMAIN}: " confirm_migration || true
+        if [[ "$confirm_migration" != "$DOMAIN" ]]; then
+          red "已取消未匹配域名的 Nginx 迁移。"
+          return 1
+        fi
+      fi
     fi
   else
     green "未检测到现有 Nginx 443 站点，将部署本地伪装站。"
   fi
 }
 
-backup_existing_files() {
-  local ts copied=0
-  ts="$(date +%Y%m%d-%H%M%S)"
-  LAST_BACKUP_DIR="${BACKUP_ROOT}/${ts}"
+snapshot_service_states() {
+  local destination="$1" service active enabled masked
+  : > "$destination"
+  for service in nginx apache2 caddy "$SING_BOX_SERVICE" xray "$HY2_SERVICE" \
+    "$MIHOMO_ANYTLS_SERVICE" "$MIHOMO_SS2022_SERVICE" "$SUB_SERVICE" \
+    "$VPNGATE_SERVICE" "$VPNGATE_LEGACY_SERVICE" "$ARGO_SERVICE" \
+    "$ARGO_REFRESH_SERVICE" "$ARGO_REFRESH_TIMER" "$ARGO_REFRESH_PATH"; do
+    active=0
+    enabled=0
+    masked=0
+    if svc_is_active "$service" 2>/dev/null; then
+      active=1
+    fi
+    if svc_is_enabled "$service" 2>/dev/null; then
+      enabled=1
+    fi
+    if svc_is_masked "$service"; then
+      masked=1
+    fi
+    printf '%q %s %s %s\n' "$service" "$active" "$enabled" "$masked" >> "$destination"
+  done
+}
 
-  mkdir -p "$LAST_BACKUP_DIR"
+restore_service_states() {
+  local source="$1" service active enabled masked rc=0
+  [[ -f "$source" ]] || return 0
+  while read -r service active enabled masked; do
+    [[ -n "$service" ]] || continue
+    if [[ "$masked" == "1" ]]; then
+      svc_unmask "$service" >/dev/null 2>&1 || true
+      if [[ "$active" == "1" ]]; then
+        svc_start "$service" >/dev/null 2>&1 || rc=1
+      else
+        svc_stop "$service" >/dev/null 2>&1 || true
+      fi
+      svc_mask "$service" >/dev/null 2>&1 || rc=1
+    else
+      svc_unmask "$service" >/dev/null 2>&1 || true
+      if [[ "$enabled" == "1" ]]; then
+        svc_enable "$service" >/dev/null 2>&1 || rc=1
+      else
+        svc_disable "$service" >/dev/null 2>&1 || true
+      fi
+      if [[ "$active" == "1" ]]; then
+        svc_start "$service" >/dev/null 2>&1 || rc=1
+      else
+        svc_stop "$service" >/dev/null 2>&1 || true
+      fi
+    fi
+  done < "$source"
+  return "$rc"
+}
+
+restore_migration_backup() {
+  local backup_dir="$1" service active enabled masked rc=0
+
+  if [[ -z "$backup_dir" || ! -d "$backup_dir" ]]; then
+    red "迁移备份目录不存在: ${backup_dir:-<empty>}"
+    return 1
+  fi
+
+  # A migration uninstall must restore only the web stack that was displaced
+  # from port 443. Restoring the complete installation transaction here would
+  # also resurrect old proxy units/configuration after their state directory
+  # has been removed.
+  svc_stop nginx apache2 caddy >/dev/null 2>&1 || true
+
+  rm -rf /etc/nginx "$WEB_ROOT" "$SSL_DIR" /root/.acme.sh
+  if [[ -d "$backup_dir/etc/nginx" ]]; then
+    mkdir -p /etc
+    cp -a "$backup_dir/etc/nginx" /etc/
+  fi
+  if [[ -d "$backup_dir$WEB_ROOT" ]]; then
+    mkdir -p "$(dirname "$WEB_ROOT")"
+    cp -a "$backup_dir$WEB_ROOT" "$WEB_ROOT"
+  fi
+  if [[ -d "$backup_dir$SSL_DIR" ]]; then
+    mkdir -p "$(dirname "$SSL_DIR")"
+    cp -a "$backup_dir$SSL_DIR" "$SSL_DIR"
+  fi
+  if [[ -d "$backup_dir/root/.acme.sh" ]]; then
+    mkdir -p /root
+    cp -a "$backup_dir/root/.acme.sh" /root/
+  fi
+
+  svc_daemon_reload >/dev/null 2>&1 || true
+  if [[ -d /etc/nginx && -x "$(command -v nginx 2>/dev/null)" ]]; then
+    nginx -t || return 1
+  fi
+
+  if [[ -f "$backup_dir/.service-state" ]]; then
+    while read -r service active enabled masked; do
+      case "$service" in
+        nginx|apache2|caddy) ;;
+        *) continue ;;
+      esac
+      if [[ "$masked" == "1" ]]; then
+        svc_unmask "$service" >/dev/null 2>&1 || true
+        if [[ "$active" == "1" ]]; then
+          svc_start "$service" >/dev/null 2>&1 || rc=1
+        else
+          svc_stop "$service" >/dev/null 2>&1 || true
+        fi
+        svc_mask "$service" >/dev/null 2>&1 || rc=1
+        continue
+      fi
+      svc_unmask "$service" >/dev/null 2>&1 || true
+      if [[ "$enabled" == "1" ]]; then
+        svc_enable "$service" >/dev/null 2>&1 || rc=1
+      else
+        svc_disable "$service" >/dev/null 2>&1 || true
+      fi
+      if [[ "$active" == "1" ]]; then
+        svc_start "$service" >/dev/null 2>&1 || rc=1
+      else
+        svc_stop "$service" >/dev/null 2>&1 || true
+      fi
+    done < "$backup_dir/.service-state"
+  fi
+
+  return "$rc"
+}
+
+managed_share_files() {
+  # Canonical inventory of every root-owned single file this project writes.
+  # Backup, rollback and uninstall all iterate this list, so an artifact can
+  # never be added to one code path and silently forgotten in another.
+  printf '%s\n' \
+    "$CLIENT_JSON" "$SHARE_TXT" "$SUB_RAW_TXT" "$SUB_B64_TXT" "$NODE_QR_PNG" \
+    "$COMBO_SUB_RAW_TXT" "$COMBO_SUB_B64_TXT" "$COMBO_QR_PNG" \
+    "$CHAIN_SUB_RAW_TXT" "$CHAIN_SUB_B64_TXT" \
+    "$HY2_CLIENT_YAML" "$HY2_CLIENT_OFFICIAL_YAML" "$HY2_CLIENT_SINGBOX_JSON" \
+    "$HY2_SHARE_TXT" "$HY2_SUB_RAW_TXT" "$HY2_SUB_NOHOP_RAW_TXT" "$HY2_SUB_B64_TXT" "$HY2_QR_PNG" \
+    "$ANYTLS_CLIENT_YAML" "$ANYTLS_SHARE_TXT" "$ANYTLS_SUB_RAW_TXT" "$ANYTLS_SUB_B64_TXT" "$ANYTLS_QR_PNG" \
+    "$SS2022_CLIENT_YAML" "$SS2022_SHARE_TXT" "$SS2022_SUB_RAW_TXT" "$SS2022_SUB_B64_TXT" "$SS2022_QR_PNG" \
+    "$ARGO_SHARE_TXT" "$ARGO_SUB_RAW_TXT" "$ARGO_SUB_B64_TXT" "$ARGO_QR_PNG"
+}
+
+managed_transaction_files() {
+  # Helper scripts and tokens created mid-transaction: present only if this
+  # project installed them, so rollback removes them when they were absent.
+  printf '%s\n' "$ARGO_TOKEN_FILE" "$CERT_RELOAD_HOOK" "$HY2_PORTHOP_ADD" "$HY2_PORTHOP_DEL"
+}
+
+managed_unit_files() {
+  # Unit files this project owns. VPNGATE_* units are managed by the egress
+  # pool's own lifecycle and intentionally stay out of this list.
+  printf '%s\n' \
+    "$SING_BOX_SERVICE" "$MIHOMO_ANYTLS_SERVICE" "$MIHOMO_SS2022_SERVICE" \
+    "$SUB_SERVICE" "$ARGO_SERVICE" "$ARGO_REFRESH_SERVICE" "$ARGO_REFRESH_TIMER" "$ARGO_REFRESH_PATH"
+}
+
+backup_existing_files() {
+  local ts copied=0 transaction_file unit_file share_file
+  ts="$(date +%Y%m%d-%H%M%S)"
+  mkdir -p "$BACKUP_ROOT"
+  LAST_BACKUP_DIR="$(mktemp -d "${BACKUP_ROOT}/${ts}.XXXXXX")"
+  snapshot_service_states "${LAST_BACKUP_DIR}/.service-state"
+  {
+    if acct_user_exists "$SUB_SERVICE_USER"; then
+      echo "user:${SUB_SERVICE_USER}=1"
+    else
+      echo "user:${SUB_SERVICE_USER}=0"
+    fi
+    if acct_group_exists "$SUB_SERVICE_GROUP"; then
+      echo "group:${SUB_SERVICE_GROUP}=1"
+    else
+      echo "group:${SUB_SERVICE_GROUP}=0"
+    fi
+    if acct_user_exists "$ARGO_SERVICE_USER"; then
+      echo "user:${ARGO_SERVICE_USER}=1"
+    else
+      echo "user:${ARGO_SERVICE_USER}=0"
+    fi
+    if acct_group_exists "$ARGO_SERVICE_GROUP"; then
+      echo "group:${ARGO_SERVICE_GROUP}=1"
+    else
+      echo "group:${ARGO_SERVICE_GROUP}=0"
+    fi
+  } > "${LAST_BACKUP_DIR}/.user-state"
 
   if [[ -d /etc/nginx ]]; then
     mkdir -p "$LAST_BACKUP_DIR/etc"
@@ -834,9 +2683,33 @@ backup_existing_files() {
     copied=1
   fi
 
+  if [[ -d /root/.acme.sh ]]; then
+    mkdir -p "$LAST_BACKUP_DIR/root"
+    cp -a /root/.acme.sh "$LAST_BACKUP_DIR/root/"
+    copied=1
+  fi
+
+  if [[ -d "$ARGO_STATE_DIR" ]]; then
+    mkdir -p "$LAST_BACKUP_DIR$(dirname "$ARGO_STATE_DIR")"
+    cp -a "$ARGO_STATE_DIR" "$LAST_BACKUP_DIR$ARGO_STATE_DIR"
+    copied=1
+  fi
+
+  if [[ -d "$VPNGATE_DIR" ]]; then
+    mkdir -p "$LAST_BACKUP_DIR$(dirname "$VPNGATE_DIR")"
+    cp -a "$VPNGATE_DIR" "$LAST_BACKUP_DIR$VPNGATE_DIR"
+    copied=1
+  fi
+
   if [[ -f "$STATE_FILE" ]]; then
     mkdir -p "$LAST_BACKUP_DIR$(dirname "$STATE_FILE")"
     cp -a "$STATE_FILE" "$LAST_BACKUP_DIR$STATE_FILE"
+    copied=1
+  fi
+
+  if [[ -d "$CHAIN_DIR" ]]; then
+    mkdir -p "$LAST_BACKUP_DIR$(dirname "$CHAIN_DIR")"
+    cp -a "$CHAIN_DIR" "$LAST_BACKUP_DIR$CHAIN_DIR"
     copied=1
   fi
 
@@ -858,9 +2731,9 @@ backup_existing_files() {
     copied=1
   fi
 
-  if [[ -f "/etc/systemd/system/${SING_BOX_SERVICE}" ]]; then
-    mkdir -p "$LAST_BACKUP_DIR/etc/systemd/system"
-    cp -a "/etc/systemd/system/${SING_BOX_SERVICE}" "$LAST_BACKUP_DIR/etc/systemd/system/"
+  if [[ -f "${UNIT_DIR}/${SING_BOX_SERVICE}" ]]; then
+    mkdir -p "$LAST_BACKUP_DIR${UNIT_DIR}"
+    cp -a "${UNIT_DIR}/${SING_BOX_SERVICE}" "$LAST_BACKUP_DIR${UNIT_DIR}/"
     copied=1
   fi
 
@@ -870,15 +2743,15 @@ backup_existing_files() {
     copied=1
   fi
 
-  if [[ -f "/etc/systemd/system/${MIHOMO_ANYTLS_SERVICE}" ]]; then
-    mkdir -p "$LAST_BACKUP_DIR/etc/systemd/system"
-    cp -a "/etc/systemd/system/${MIHOMO_ANYTLS_SERVICE}" "$LAST_BACKUP_DIR/etc/systemd/system/"
+  if [[ -f "${UNIT_DIR}/${MIHOMO_ANYTLS_SERVICE}" ]]; then
+    mkdir -p "$LAST_BACKUP_DIR${UNIT_DIR}"
+    cp -a "${UNIT_DIR}/${MIHOMO_ANYTLS_SERVICE}" "$LAST_BACKUP_DIR${UNIT_DIR}/"
     copied=1
   fi
 
-  if [[ -f "/etc/systemd/system/${MIHOMO_SS2022_SERVICE}" ]]; then
-    mkdir -p "$LAST_BACKUP_DIR/etc/systemd/system"
-    cp -a "/etc/systemd/system/${MIHOMO_SS2022_SERVICE}" "$LAST_BACKUP_DIR/etc/systemd/system/"
+  if [[ -f "${UNIT_DIR}/${MIHOMO_SS2022_SERVICE}" ]]; then
+    mkdir -p "$LAST_BACKUP_DIR${UNIT_DIR}"
+    cp -a "${UNIT_DIR}/${MIHOMO_SS2022_SERVICE}" "$LAST_BACKUP_DIR${UNIT_DIR}/"
     copied=1
   fi
 
@@ -900,37 +2773,43 @@ backup_existing_files() {
     copied=1
   fi
 
-  for unit_file in "$SUB_SERVICE" "$ARGO_SERVICE" "$ARGO_REFRESH_SERVICE" "$ARGO_REFRESH_TIMER" "$ARGO_REFRESH_PATH"; do
-    if [[ -f "/etc/systemd/system/${unit_file}" ]]; then
-      mkdir -p "$LAST_BACKUP_DIR/etc/systemd/system"
-      cp -a "/etc/systemd/system/${unit_file}" "$LAST_BACKUP_DIR/etc/systemd/system/"
+  while IFS= read -r transaction_file; do
+    if [[ -f "$transaction_file" && ! -L "$transaction_file" ]]; then
+      mkdir -p "$LAST_BACKUP_DIR$(dirname "$transaction_file")"
+      cp -a "$transaction_file" "$LAST_BACKUP_DIR$transaction_file"
       copied=1
     fi
-  done
+  done < <(managed_transaction_files)
 
-  for share_file in "$HY2_CLIENT_YAML" "$HY2_CLIENT_OFFICIAL_YAML" "$HY2_CLIENT_SINGBOX_JSON" "$HY2_SHARE_TXT" "$HY2_SUB_RAW_TXT" "$HY2_SUB_NOHOP_RAW_TXT" "$HY2_SUB_B64_TXT" "$HY2_QR_PNG" \
-    "$ANYTLS_CLIENT_YAML" "$ANYTLS_SHARE_TXT" "$ANYTLS_SUB_RAW_TXT" "$ANYTLS_SUB_B64_TXT" "$ANYTLS_QR_PNG" \
-    "$SS2022_CLIENT_YAML" "$SS2022_SHARE_TXT" "$SS2022_SUB_RAW_TXT" "$SS2022_SUB_B64_TXT" "$SS2022_QR_PNG" \
-    "$ARGO_SHARE_TXT" "$ARGO_SUB_RAW_TXT" "$ARGO_SUB_B64_TXT" "$ARGO_QR_PNG" \
-    "$COMBO_SUB_RAW_TXT" "$COMBO_SUB_B64_TXT"; do
+  while IFS= read -r unit_file; do
+    if [[ -f "${UNIT_DIR}/${unit_file}" ]]; then
+      mkdir -p "$LAST_BACKUP_DIR${UNIT_DIR}"
+      cp -a "${UNIT_DIR}/${unit_file}" "$LAST_BACKUP_DIR${UNIT_DIR}/"
+      copied=1
+    fi
+  done < <(managed_unit_files)
+
+  while IFS= read -r share_file; do
     if [[ -f "$share_file" ]]; then
       mkdir -p "$LAST_BACKUP_DIR$(dirname "$share_file")"
       cp -a "$share_file" "$LAST_BACKUP_DIR$share_file"
       copied=1
     fi
-  done
+  done < <(managed_share_files)
 
   if [[ $copied -eq 1 ]]; then
     green "已备份现有配置到: $LAST_BACKUP_DIR"
   else
-    rm -rf "$LAST_BACKUP_DIR"
-    LAST_BACKUP_DIR=""
-    yellow "未检测到需要备份的旧配置"
+    # Keep an empty transaction snapshot as an explicit "previously absent"
+    # baseline. This lets automatic rollback clean files created by a failed
+    # first installation instead of being silently disabled.
+    printf 'fresh-install\n' > "${LAST_BACKUP_DIR}/.transaction-kind"
+    green "已创建全新安装事务快照: $LAST_BACKUP_DIR"
   fi
 }
 
 restore_backup_dir() {
-  local backup_dir="$1" restored_sing_box=0
+  local backup_dir="$1" transaction_file unit_file share_file managed_file managed_unit
 
   if [[ -z "$backup_dir" || ! -d "$backup_dir" ]]; then
     red "备份目录不存在: ${backup_dir:-<empty>}"
@@ -938,22 +2817,48 @@ restore_backup_dir() {
   fi
 
   stop_all_related
+  clear_hy2_port_hopping_rules || true
 
-  rm -f "$NGINX_CFG" "$NGINX_REALIP_CFG" "$CLIENT_JSON" "$SHARE_TXT" "$SUB_RAW_TXT" "$SUB_B64_TXT" "$NODE_QR_PNG" \
-    "$HY2_CLIENT_YAML" "$HY2_CLIENT_OFFICIAL_YAML" "$HY2_CLIENT_SINGBOX_JSON" "$HY2_SHARE_TXT" "$HY2_SUB_RAW_TXT" "$HY2_SUB_NOHOP_RAW_TXT" "$HY2_SUB_B64_TXT" "$HY2_QR_PNG" \
-    "$ANYTLS_CLIENT_YAML" "$ANYTLS_SHARE_TXT" "$ANYTLS_SUB_RAW_TXT" "$ANYTLS_SUB_B64_TXT" "$ANYTLS_QR_PNG" \
-    "$SS2022_CLIENT_YAML" "$SS2022_SHARE_TXT" "$SS2022_SUB_RAW_TXT" "$SS2022_SUB_B64_TXT" "$SS2022_QR_PNG" \
-    "$SUB_SERVER_SCRIPT" "$ARGO_SHARE_TXT" "$ARGO_SUB_RAW_TXT" "$ARGO_SUB_B64_TXT" "$ARGO_QR_PNG" \
-    "$COMBO_SUB_RAW_TXT" "$COMBO_SUB_B64_TXT"
-  rm -f "$SING_BOX_CFG"
-  rm -f "/etc/systemd/system/${SUB_SERVICE}" "/etc/systemd/system/${ARGO_SERVICE}" "/etc/systemd/system/${ARGO_REFRESH_SERVICE}" "/etc/systemd/system/${ARGO_REFRESH_TIMER}" "/etc/systemd/system/${ARGO_REFRESH_PATH}" \
-    "/etc/systemd/system/${SING_BOX_SERVICE}" "/etc/systemd/system/${MIHOMO_ANYTLS_SERVICE}" "/etc/systemd/system/${MIHOMO_SS2022_SERVICE}"
-  rm -rf "$WEB_ROOT" "$SSL_DIR" "$MIHOMO_ANYTLS_DIR" "$MIHOMO_SS2022_DIR" "$SUBSCRIPTION_DIR"
+  # Delete every artifact this project owns before restoring. The lists come
+  # from the same canonical inventories the backup iterated, so an artifact can
+  # no longer be backed up and then skipped here. The previous hand-written
+  # list here forgot the single-file VLESS share artifacts (client json, share
+  # and subscription text, the node QR image) plus the combo QR and the SOCKS5
+  # chain subscription pair, so a rollback left stale files behind.
+  rm -f "$NGINX_CFG" "$NGINX_REALIP_CFG" "$SING_BOX_CFG"
+  while IFS= read -r managed_file; do
+    rm -f "$managed_file"
+  done < <(managed_share_files)
+  rm -f "$SUB_SERVER_SCRIPT"
+  while IFS= read -r managed_file; do
+    rm -f "$managed_file"
+  done < <(managed_transaction_files)
+  while IFS= read -r managed_unit; do
+    rm -f "${UNIT_DIR}/${managed_unit}"
+  done < <(managed_unit_files)
+  rm -rf "$WEB_ROOT" "$SSL_DIR" "$MIHOMO_ANYTLS_DIR" "$MIHOMO_SS2022_DIR" "$SUBSCRIPTION_DIR" "$ARGO_STATE_DIR" "$VPNGATE_DIR"
 
   if [[ -d "$backup_dir/etc/nginx" ]]; then
     rm -rf /etc/nginx
     mkdir -p /etc
     cp -a "$backup_dir/etc/nginx" /etc/
+  else
+    # The transaction may have installed the nginx package after taking a
+    # fresh-host snapshot. Keep its package-owned defaults so a rollback does
+    # not leave dpkg reporting nginx as installed while nginx.conf is missing;
+    # project-owned files were removed above.
+    rm -f "$NGINX_CFG" "$NGINX_REALIP_CFG"
+  fi
+
+  rm -rf /root/.acme.sh
+  if [[ -d "$backup_dir/root/.acme.sh" ]]; then
+    mkdir -p /root
+    cp -a "$backup_dir/root/.acme.sh" /root/
+  fi
+
+  if [[ -d "$backup_dir$ARGO_STATE_DIR" ]]; then
+    mkdir -p "$(dirname "$ARGO_STATE_DIR")"
+    cp -a "$backup_dir$ARGO_STATE_DIR" "$ARGO_STATE_DIR"
   fi
 
   if [[ -f "$backup_dir$SING_BOX_CFG" ]]; then
@@ -987,6 +2892,18 @@ restore_backup_dir() {
     rm -rf "$STATE_DIR"
   fi
 
+  if [[ -d "$backup_dir$CHAIN_DIR" ]]; then
+    mkdir -p "$(dirname "$CHAIN_DIR")"
+    cp -a "$backup_dir$CHAIN_DIR" "$CHAIN_DIR"
+  else
+    rm -rf "$CHAIN_DIR"
+  fi
+
+  if [[ -d "$backup_dir$VPNGATE_DIR" ]]; then
+    mkdir -p "$(dirname "$VPNGATE_DIR")"
+    cp -a "$backup_dir$VPNGATE_DIR" "$VPNGATE_DIR"
+  fi
+
   if [[ -d "$backup_dir$SUBSCRIPTION_DIR" ]]; then
     mkdir -p "$(dirname "$SUBSCRIPTION_DIR")"
     cp -a "$backup_dir$SUBSCRIPTION_DIR" "$SUBSCRIPTION_DIR"
@@ -1010,32 +2927,11 @@ restore_backup_dir() {
     cp -a "$backup_dir$MIHOMO_SS2022_DIR" "$MIHOMO_SS2022_DIR"
   fi
 
-  if [[ -f "$backup_dir/etc/systemd/system/${SING_BOX_SERVICE}" ]]; then
-    mkdir -p /etc/systemd/system
-    cp -a "$backup_dir/etc/systemd/system/${SING_BOX_SERVICE}" "/etc/systemd/system/${SING_BOX_SERVICE}"
-  else
-    rm -f "/etc/systemd/system/${SING_BOX_SERVICE}"
-  fi
-
   if [[ -f "$backup_dir$SING_BOX_SERVICE_TUNING" ]]; then
     mkdir -p "$(dirname "$SING_BOX_SERVICE_TUNING")"
     cp -a "$backup_dir$SING_BOX_SERVICE_TUNING" "$SING_BOX_SERVICE_TUNING"
   else
     rm -f "$SING_BOX_SERVICE_TUNING"
-  fi
-
-  if [[ -f "$backup_dir/etc/systemd/system/${MIHOMO_ANYTLS_SERVICE}" ]]; then
-    mkdir -p /etc/systemd/system
-    cp -a "$backup_dir/etc/systemd/system/${MIHOMO_ANYTLS_SERVICE}" "/etc/systemd/system/${MIHOMO_ANYTLS_SERVICE}"
-  else
-    rm -f "/etc/systemd/system/${MIHOMO_ANYTLS_SERVICE}"
-  fi
-
-  if [[ -f "$backup_dir/etc/systemd/system/${MIHOMO_SS2022_SERVICE}" ]]; then
-    mkdir -p /etc/systemd/system
-    cp -a "$backup_dir/etc/systemd/system/${MIHOMO_SS2022_SERVICE}" "/etc/systemd/system/${MIHOMO_SS2022_SERVICE}"
-  else
-    rm -f "/etc/systemd/system/${MIHOMO_SS2022_SERVICE}"
   fi
 
   if [[ -f "$backup_dir$SUB_SERVER_SCRIPT" ]]; then
@@ -1048,92 +2944,64 @@ restore_backup_dir() {
     cp -a "$backup_dir$INSTALL_SCRIPT" "$INSTALL_SCRIPT"
   fi
 
-  for unit_file in "$SUB_SERVICE" "$ARGO_SERVICE" "$ARGO_REFRESH_SERVICE" "$ARGO_REFRESH_TIMER" "$ARGO_REFRESH_PATH"; do
-    if [[ -f "$backup_dir/etc/systemd/system/${unit_file}" ]]; then
-      mkdir -p /etc/systemd/system
-      cp -a "$backup_dir/etc/systemd/system/${unit_file}" "/etc/systemd/system/${unit_file}"
+  while IFS= read -r transaction_file; do
+    if [[ -f "$backup_dir$transaction_file" ]]; then
+      mkdir -p "$(dirname "$transaction_file")"
+      cp -a "$backup_dir$transaction_file" "$transaction_file"
     else
-      rm -f "/etc/systemd/system/${unit_file}"
+      rm -f "$transaction_file"
     fi
-  done
+  done < <(managed_transaction_files)
 
-  for share_file in "$HY2_CLIENT_YAML" "$HY2_CLIENT_OFFICIAL_YAML" "$HY2_CLIENT_SINGBOX_JSON" "$HY2_SHARE_TXT" "$HY2_SUB_RAW_TXT" "$HY2_SUB_NOHOP_RAW_TXT" "$HY2_SUB_B64_TXT" "$HY2_QR_PNG" \
-    "$ANYTLS_CLIENT_YAML" "$ANYTLS_SHARE_TXT" "$ANYTLS_SUB_RAW_TXT" "$ANYTLS_SUB_B64_TXT" "$ANYTLS_QR_PNG" \
-    "$SS2022_CLIENT_YAML" "$SS2022_SHARE_TXT" "$SS2022_SUB_RAW_TXT" "$SS2022_SUB_B64_TXT" "$SS2022_QR_PNG" \
-    "$ARGO_SHARE_TXT" "$ARGO_SUB_RAW_TXT" "$ARGO_SUB_B64_TXT" "$ARGO_QR_PNG" \
-    "$COMBO_SUB_RAW_TXT" "$COMBO_SUB_B64_TXT"; do
+  while IFS= read -r unit_file; do
+    if [[ -f "$backup_dir${UNIT_DIR}/${unit_file}" ]]; then
+      mkdir -p "${UNIT_DIR}"
+      cp -a "$backup_dir${UNIT_DIR}/${unit_file}" "${UNIT_DIR}/${unit_file}"
+    else
+      rm -f "${UNIT_DIR}/${unit_file}"
+    fi
+  done < <(managed_unit_files)
+
+  while IFS= read -r share_file; do
     if [[ -f "$backup_dir$share_file" ]]; then
       mkdir -p "$(dirname "$share_file")"
       cp -a "$backup_dir$share_file" "$share_file"
     else
       rm -f "$share_file"
     fi
-  done
+  done < <(managed_share_files)
 
-  systemctl daemon-reload >/dev/null 2>&1 || true
+  svc_daemon_reload >/dev/null 2>&1 || true
 
   if [[ -d /etc/nginx && -x "$(command -v nginx 2>/dev/null)" ]]; then
     nginx -t
-    systemctl enable nginx >/dev/null 2>&1 || true
-    systemctl restart nginx
   fi
 
-  if [[ -f "$SING_BOX_CFG" ]]; then
-    install_sing_box
+  if [[ -f "$SING_BOX_CFG" && -x "$SING_BOX_BIN" ]]; then
     "$SING_BOX_BIN" check -c "$SING_BOX_CFG"
-    systemctl enable "$SING_BOX_SERVICE" >/dev/null 2>&1 || true
-    systemctl restart "$SING_BOX_SERVICE"
-    restored_sing_box=1
-    disable_legacy_protocol_services
-  else
-    systemctl disable --now "$SING_BOX_SERVICE" >/dev/null 2>&1 || true
   fi
 
-  if [[ "$restored_sing_box" != "1" && -f "$XRAY_CFG" && -x "$(command -v xray 2>/dev/null)" ]]; then
+  if [[ -f "$XRAY_CFG" && -x "$(command -v xray 2>/dev/null)" ]]; then
     xray run -test -c "$XRAY_CFG"
-    systemctl enable xray >/dev/null 2>&1 || true
-    systemctl restart xray
-  else
-    systemctl disable --now xray >/dev/null 2>&1 || true
   fi
 
-  if [[ "$restored_sing_box" != "1" && -f "$HYSTERIA_CFG" && -x "$(command -v hysteria 2>/dev/null)" ]]; then
-    systemctl enable "$HY2_SERVICE" >/dev/null 2>&1 || true
-    systemctl restart "$HY2_SERVICE"
-  else
-    systemctl disable --now "$HY2_SERVICE" >/dev/null 2>&1 || true
-  fi
+  restore_service_states "${backup_dir}/.service-state"
 
-  if [[ "$restored_sing_box" != "1" && -f "$MIHOMO_ANYTLS_CFG" && -x "$MIHOMO_BIN" ]]; then
-    systemctl enable "$MIHOMO_ANYTLS_SERVICE" >/dev/null 2>&1 || true
-    systemctl restart "$MIHOMO_ANYTLS_SERVICE"
-  else
-    systemctl disable --now "$MIHOMO_ANYTLS_SERVICE" >/dev/null 2>&1 || true
-  fi
-
-  if [[ "$restored_sing_box" != "1" && -f "$MIHOMO_SS2022_CFG" && -x "$MIHOMO_BIN" ]]; then
-    systemctl enable "$MIHOMO_SS2022_SERVICE" >/dev/null 2>&1 || true
-    systemctl restart "$MIHOMO_SS2022_SERVICE"
-  else
-    systemctl disable --now "$MIHOMO_SS2022_SERVICE" >/dev/null 2>&1 || true
-  fi
-
-  if [[ -f "/etc/systemd/system/${SUB_SERVICE}" && -x "$SUB_SERVER_SCRIPT" && -d "$SUBSCRIPTION_DIR" && -s "$SSL_DIR/fullchain.cer" && -s "$SSL_DIR/private.key" ]]; then
-    systemctl enable "$SUB_SERVICE" >/dev/null 2>&1 || true
-    systemctl restart "$SUB_SERVICE"
-  else
-    systemctl disable --now "$SUB_SERVICE" >/dev/null 2>&1 || true
-  fi
-
-  if [[ -f "/etc/systemd/system/${ARGO_SERVICE}" && -x "$CLOUDFLARED_BIN" && ( -f "$SING_BOX_CFG" || -f "$XRAY_CFG" ) ]]; then
-    systemctl enable "$ARGO_SERVICE" >/dev/null 2>&1 || true
-    if [[ -f "/etc/systemd/system/${ARGO_REFRESH_SERVICE}" && -f "/etc/systemd/system/${ARGO_REFRESH_TIMER}" && -f "/etc/systemd/system/${ARGO_REFRESH_PATH}" ]]; then
-      enable_argo_refresh_automation
+  if [[ -f "${backup_dir}/.user-state" ]]; then
+    if grep -Fqx "user:${SUB_SERVICE_USER}=0" "${backup_dir}/.user-state" \
+      || grep -Fqx "${SUB_SERVICE_USER}=0" "${backup_dir}/.user-state"; then
+      acct_delete_user "$SUB_SERVICE_USER"
     fi
-    systemctl restart "$ARGO_SERVICE"
-  else
-    systemctl disable --now "$ARGO_REFRESH_PATH" "$ARGO_REFRESH_TIMER" "$ARGO_REFRESH_SERVICE" >/dev/null 2>&1 || true
-    systemctl disable --now "$ARGO_SERVICE" >/dev/null 2>&1 || true
+    if grep -Fqx "group:${SUB_SERVICE_GROUP}=0" "${backup_dir}/.user-state"; then
+      acct_delete_group "$SUB_SERVICE_GROUP"
+    fi
+    if grep -Fqx "user:${ARGO_SERVICE_USER}=0" "${backup_dir}/.user-state" \
+      || grep -Fqx "${ARGO_SERVICE_USER}=0" "${backup_dir}/.user-state"; then
+      acct_delete_user "$ARGO_SERVICE_USER"
+    fi
+    if grep -Fqx "group:${ARGO_SERVICE_GROUP}=0" "${backup_dir}/.user-state"; then
+      acct_delete_group "$ARGO_SERVICE_GROUP"
+    fi
   fi
 
   green "已恢复备份: $backup_dir"
@@ -1188,55 +3056,636 @@ check_ports_before_install() {
   fi
 }
 
+disable_apt_sources_without_release() {
+  local log_file="$1"
+
+  command -v python3 >/dev/null 2>&1 || return 1
+  python3 - "$log_file" <<'PY'
+import pathlib
+import re
+import shutil
+import sys
+import time
+
+log_path = pathlib.Path(sys.argv[1])
+try:
+    log = log_path.read_text(encoding="utf-8", errors="ignore")
+except OSError:
+    sys.exit(1)
+
+pairs = []
+for match in re.finditer(r"The repository '([^']+) Release' does not have a Release file", log):
+    parts = match.group(1).split()
+    if len(parts) >= 2:
+        pairs.append((parts[0], parts[1]))
+
+if not pairs:
+    sys.exit(1)
+
+sources = [pathlib.Path("/etc/apt/sources.list")]
+sources_dir = pathlib.Path("/etc/apt/sources.list.d")
+if sources_dir.is_dir():
+    sources.extend(sorted(sources_dir.glob("*.list")))
+    sources.extend(sorted(sources_dir.glob("*.sources")))
+
+stamp = time.strftime("%Y%m%d%H%M%S")
+changed = []
+
+def line_matches(line: str, uri: str, suite: str) -> bool:
+    stripped = line.strip()
+    if not stripped or stripped.startswith("#"):
+        return False
+    if not stripped.startswith(("deb ", "deb-src ")):
+        return False
+    return uri in stripped and re.search(r"(^|[ \t])" + re.escape(suite) + r"([ \t]|$)", stripped) is not None
+
+for path in sources:
+    if not path.exists() or not path.is_file():
+        continue
+    try:
+        text = path.read_text(encoding="utf-8", errors="ignore")
+    except OSError:
+        continue
+
+    if path.suffix == ".sources":
+        if any(uri in text and re.search(r"^Suites:\s+.*\b" + re.escape(suite) + r"\b", text, re.M) for uri, suite in pairs):
+            disabled = path.with_name(path.name + f".disabled-by-vxrs-{stamp}")
+            try:
+                path.rename(disabled)
+                changed.append(f"{path} -> {disabled}")
+            except OSError:
+                pass
+        continue
+
+    lines = text.splitlines(True)
+    out = []
+    file_changed = False
+    for line in lines:
+        if any(line_matches(line, uri, suite) for uri, suite in pairs):
+            out.append("# disabled by vless-xhttp-reality-self: apt source has no Release file\n")
+            out.append("# " + line)
+            file_changed = True
+        else:
+            out.append(line)
+    if file_changed:
+        backup = path.with_name(path.name + f".bak-vxrs-{stamp}")
+        try:
+            shutil.copy2(path, backup)
+            path.write_text("".join(out), encoding="utf-8")
+            changed.append(f"{path} (backup: {backup})")
+        except OSError:
+            pass
+
+for item in changed:
+    print(item)
+sys.exit(0 if changed else 1)
+PY
+}
+
+apt_get_update_resilient() {
+  local log_file disabled_sources
+
+  log_file="$(mktemp)"
+  if apt_get update 2>&1 | tee "$log_file"; then
+    rm -f "$log_file"
+    return 0
+  fi
+
+  disabled_sources="$(disable_apt_sources_without_release "$log_file" || true)"
+  if [[ -z "$disabled_sources" ]]; then
+    rm -f "$log_file"
+    return 100
+  fi
+
+  yellow "APT 源存在无 Release 文件的坏源，已临时禁用后重试："
+  printf '%s\n' "$disabled_sources" | sed 's/^/  - /'
+  rm -f "$log_file"
+  apt_get update
+}
+
+ensure_standard_tmp_permissions() {
+  local owner mode
+
+  [[ -d /tmp && ! -L /tmp ]] || {
+    red "/tmp 必须是实际目录，拒绝在符号链接或非目录路径上运行 APT。"
+    return 1
+  }
+  owner="$(stat -c '%u' /tmp 2>/dev/null || true)"
+  [[ "$owner" == "0" ]] || {
+    red "/tmp 必须由 root 拥有，当前 UID: ${owner:-unknown}"
+    return 1
+  }
+  mode="$(stat -c '%a' /tmp 2>/dev/null || true)"
+  if [[ "$mode" != "1777" ]]; then
+    yellow "检测到 /tmp 权限为 ${mode:-unknown}，修复为 Debian/Ubuntu 标准的 1777。"
+    chmod 1777 /tmp
+  fi
+}
+
 install_packages() {
-  export DEBIAN_FRONTEND=noninteractive
-  apt-get update
-  apt-get install -y curl wget socat openssl nginx jq ca-certificates python3 qrencode iptables nftables gzip cron kmod procps gnupg lsb-release || \
-    apt-get install -y curl wget socat openssl nginx jq ca-certificates python3 qrencode iptables nftables gzip kmod procps gnupg lsb-release
-  if command -v systemctl >/dev/null 2>&1; then
-    systemctl enable --now cron >/dev/null 2>&1 || systemctl enable --now crond >/dev/null 2>&1 || true
+  pkg_prepare_host
+  pkg_refresh
+  pkg_install curl wget socat openssl nginx jq ca-certificates python3 qrencode iproute2 iptables nftables gzip cron kmod procps gnupg lsb-release || \
+    pkg_install curl wget socat openssl nginx jq ca-certificates python3 qrencode iproute2 iptables nftables gzip kmod procps gnupg lsb-release
+  if [[ "$(detect_init_system)" != "unknown" ]]; then
+    svc_enable_now cron >/dev/null 2>&1 || svc_enable_now crond >/dev/null 2>&1 || true
   fi
-  if [[ "${1:-1}" == "1" ]]; then
-    enable_bbr
+}
+
+install_vpngate_deps() {
+  pkg_prepare_host
+  pkg_refresh
+  pkg_install openvpn iproute2 python3 ca-certificates curl jq procps || \
+    pkg_install openvpn iproute python3 ca-certificates curl jq procps
+}
+
+install_vpngate_manager_script() {
+  local arch repo release_version src src_bin script_dir url checksum_url asset
+  local tmp_dir expected
+
+  script_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" >/dev/null 2>&1 && pwd)"
+  src_bin="${script_dir}/${APP_NAME}-egress-pool"
+  # A bundled helper belongs to the same verified release and must replace an
+  # older installed helper before the early-return compatibility path.
+  if [[ -x "$src_bin" ]]; then
+    install -m 0755 "$src_bin" "$VPNGATE_SCRIPT"
+    return 0
   fi
+
+  src="${script_dir}/vpngate_top20.py"
+  if [[ -r "$src" ]]; then
+    install -m 0755 "$src" "$VPNGATE_SCRIPT"
+    return 0
+  fi
+
+  if [[ -x "$VPNGATE_SCRIPT" ]] && "$VPNGATE_SCRIPT" front-protocol >/dev/null 2>&1; then
+    return 0
+  fi
+
+  case "$(uname -m)" in
+    x86_64|amd64) arch="amd64" ;;
+    aarch64|arm64) arch="arm64" ;;
+    armv7l|armv7) arch="armv7" ;;
+    *) red "智能出口池暂不支持当前 CPU 架构: $(uname -m)"; return 1 ;;
+  esac
+  repo="${RELEASE_REPO:-tao-t356/vless-xhttp-reality-self}"
+  if [[ ! "$repo" =~ ^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$ ]]; then
+    yellow "忽略非法 Release 仓库名: ${repo}"
+    repo="tao-t356/vless-xhttp-reality-self"
+  fi
+  release_version="${VXR_RELEASE_VERSION:-${RELEASE_VERSION:-latest}}"
+  if [[ "$release_version" != "latest" && ! "$release_version" =~ ^[A-Za-z0-9._-]+$ ]]; then
+    yellow "忽略非法 Release 版本: ${release_version}"
+    release_version="latest"
+  fi
+  if [[ "$release_version" == "latest" ]]; then
+    url="https://github.com/${repo}/releases/latest/download/${APP_NAME}-egress-pool-linux-${arch}"
+  else
+    url="https://github.com/${repo}/releases/download/${release_version}/${APP_NAME}-egress-pool-linux-${arch}"
+  fi
+  asset="${APP_NAME}-egress-pool-linux-${arch}"
+  checksum_url="${url}.sha256"
+  tmp_dir="$(mktemp -d)"
+  if ! curl_fsSL "$url" -o "${tmp_dir}/${asset}" \
+    || ! curl_fsSL "$checksum_url" -o "${tmp_dir}/${asset}.sha256"; then
+    rm -rf "$tmp_dir"
+    red "智能出口池 helper 或强制校验文件下载失败。"
+    return 1
+  fi
+  expected="$(read_sha256_file "${tmp_dir}/${asset}.sha256" "$asset" || true)"
+  if ! verify_sha256 "${tmp_dir}/${asset}" "$expected" "智能出口池 helper"; then
+    rm -rf "$tmp_dir"
+    return 1
+  fi
+  install -m 0755 "${tmp_dir}/${asset}" "$VPNGATE_SCRIPT"
+  rm -rf "$tmp_dir"
+}
+
+write_vpngate_service() {
+  svc_require_units || return 1
+  svc_disable_now "$VPNGATE_LEGACY_SERVICE" >/dev/null 2>&1 || true
+  rm -f "${UNIT_DIR}/${VPNGATE_LEGACY_SERVICE}"
+  cat > "${UNIT_DIR}/${VPNGATE_SERVICE}" <<EOF
+[Unit]
+Description=${APP_NAME} smart egress pool
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+ExecStart=${VPNGATE_SCRIPT} run
+Restart=always
+RestartSec=8s
+UMask=0077
+LimitNOFILE=65536
+TasksMax=512
+MemoryMax=1G
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectHome=true
+ProtectSystem=strict
+ReadWritePaths=${VPNGATE_DIR} -${VPNGATE_LEGACY_DIR} /run
+CapabilityBoundingSet=CAP_NET_ADMIN CAP_NET_RAW
+AmbientCapabilities=CAP_NET_ADMIN CAP_NET_RAW
+LockPersonality=true
+RestrictRealtime=true
+RestrictSUIDSGID=true
+SystemCallArchitectures=native
+StandardOutput=journal
+StandardError=journal
+
+[Install]
+WantedBy=multi-user.target
+EOF
+}
+
+vpngate_front_protocol() {
+  if [[ -x "$VPNGATE_SCRIPT" ]]; then
+    "$VPNGATE_SCRIPT" front-protocol 2>/dev/null || printf 'vless\n'
+  else
+    printf 'vless\n'
+  fi
+}
+
+vpngate_front_protocol_label() {
+  case "${1:-$(vpngate_front_protocol)}" in
+    hy2) printf 'Hysteria2' ;;
+    anytls) printf 'AnyTLS' ;;
+    ss2022) printf 'Shadowsocks-2022' ;;
+    argo) printf 'Argo' ;;
+    *) printf 'VLESS/REALITY' ;;
+  esac
+}
+
+vpngate_front_protocol_installed() {
+  case "$1" in
+    vless) has_vless_install ;;
+    hy2) has_hy2_install ;;
+    anytls) has_anytls_install ;;
+    ss2022) has_ss2022_install ;;
+    argo) has_argo_install ;;
+    *) return 1 ;;
+  esac
+}
+
+vpngate_front_protocol_ready() {
+  local protocol="$1"
+  case "$protocol" in
+    vless)
+      has_vless_install || { red "请先安装 VLESS-TCP-REALITY。"; return 1; }
+      ;;
+    hy2)
+      has_hy2_install || { red "请先安装 Hysteria2。"; return 1; }
+      ;;
+    anytls)
+      has_anytls_install || { red "请先安装 AnyTLS。"; return 1; }
+      ;;
+    ss2022)
+      has_ss2022_install || { red "请先安装 Shadowsocks-2022。"; return 1; }
+      ;;
+    argo)
+      has_argo_install || { red "请先安装 Argo。"; return 1; }
+      ;;
+    *)
+      red "未知入口协议: $protocol"
+      return 1
+      ;;
+  esac
+}
+
+choose_vpngate_front_protocol() {
+  local choice current protocol
+
+  install_vpngate_manager_script
+  current="$(vpngate_front_protocol)"
+  echo
+  echo "请选择智能出口池客户端入口协议："
+  echo "1) Hysteria2（推荐）"
+  echo "2) VLESS/REALITY"
+  echo "3) AnyTLS"
+  echo "4) Shadowsocks-2022"
+  echo "5) Argo"
+  echo
+  read -r -p "请选择 [1-5，回车保持 $(vpngate_front_protocol_label "$current")]: " choice
+  case "$choice" in
+    1) protocol="hy2" ;;
+    2) protocol="vless" ;;
+    3) protocol="anytls" ;;
+    4) protocol="ss2022" ;;
+    5) protocol="argo" ;;
+    "") protocol="$current" ;;
+    *) yellow "无效选项，保持 $(vpngate_front_protocol_label "$current")"; protocol="$current" ;;
+  esac
+
+  vpngate_front_protocol_ready "$protocol" || return 1
+  "$VPNGATE_SCRIPT" set-front-protocol "$protocol" >/dev/null
+  VPNGATE_SELECTED_FRONT_PROTOCOL="$protocol"
+  green "智能出口池入口协议：$(vpngate_front_protocol_label "$protocol")"
+}
+
+choose_vpngate_front_protocol_for_full_install() {
+  local choice protocol
+
+  install_vpngate_manager_script
+  echo
+  echo "请选择智能出口池客户端入口协议："
+  echo "1) Hysteria2（推荐）"
+  echo "2) VLESS/REALITY"
+  echo "3) AnyTLS"
+  echo "4) Shadowsocks-2022"
+  echo "5) Argo"
+  echo
+  read -r -p "请选择 [默认: 1]: " choice
+  case "${choice:-1}" in
+    1) protocol="hy2" ;;
+    2) protocol="vless" ;;
+    3) protocol="anytls" ;;
+    4) protocol="ss2022" ;;
+    5) protocol="argo" ;;
+    *) yellow "无效选项，使用 Hysteria2"; protocol="hy2" ;;
+  esac
+
+  vpngate_front_protocol_ready "$protocol" || return 1
+  "$VPNGATE_SCRIPT" set-front-protocol "$protocol" >/dev/null
+  VPNGATE_SELECTED_FRONT_PROTOCOL="$protocol"
+  green "智能出口池入口协议：$(vpngate_front_protocol_label "$protocol")"
+}
+
+run_vpngate_top20_refresh() {
+  local service_was_active=0 legacy_was_active=0 sing_box_was_active=0
+  local refresh_snapshot service_unit had_egress=0 had_service_unit=0 had_sing_box_cfg=0
+
+  install_vpngate_deps || return 1
+  install_vpngate_manager_script || return 1
+
+  [[ ! -L "$VPNGATE_DIR" ]] || { red "拒绝刷新符号链接形式的出口池目录。"; return 1; }
+  install -d -m 0700 "$STATE_DIR" || return 1
+  refresh_snapshot="$(mktemp -d "${STATE_DIR}/.egress-refresh.XXXXXX")" || return 1
+  chmod 0700 "$refresh_snapshot"
+  service_unit="${UNIT_DIR}/${VPNGATE_SERVICE}"
+  if [[ -d "$VPNGATE_DIR" ]]; then
+    cp -a -- "$VPNGATE_DIR" "${refresh_snapshot}/egress" || { rm -rf -- "$refresh_snapshot"; return 1; }
+    had_egress=1
+  fi
+  if [[ -f "$service_unit" && ! -L "$service_unit" ]]; then
+    cp -p -- "$service_unit" "${refresh_snapshot}/egress.service" || { rm -rf -- "$refresh_snapshot"; return 1; }
+    had_service_unit=1
+  fi
+  if [[ -f "$SING_BOX_CFG" && ! -L "$SING_BOX_CFG" ]]; then
+    cp -p -- "$SING_BOX_CFG" "${refresh_snapshot}/sing-box.json" || { rm -rf -- "$refresh_snapshot"; return 1; }
+    had_sing_box_cfg=1
+  fi
+
+  if svc_is_active "$VPNGATE_SERVICE"; then
+    service_was_active=1
+  fi
+  if svc_is_active "$VPNGATE_LEGACY_SERVICE"; then
+    legacy_was_active=1
+  fi
+  if svc_is_active "$SING_BOX_SERVICE"; then
+    sing_box_was_active=1
+  fi
+
+  rollback_vpngate_refresh() {
+    svc_stop "$VPNGATE_SERVICE" >/dev/null 2>&1 || true
+    rm -rf -- "$VPNGATE_DIR"
+    if [[ "$had_egress" == "1" ]]; then
+      mv -T -- "${refresh_snapshot}/egress" "$VPNGATE_DIR" || true
+    fi
+    if [[ "$had_service_unit" == "1" ]]; then
+      cp -p -- "${refresh_snapshot}/egress.service" "$service_unit" || true
+    else
+      rm -f -- "$service_unit"
+    fi
+    if [[ "$had_sing_box_cfg" == "1" ]]; then
+      cp -p -- "${refresh_snapshot}/sing-box.json" "$SING_BOX_CFG" || true
+    else
+      rm -f -- "$SING_BOX_CFG"
+    fi
+    svc_daemon_reload >/dev/null 2>&1 || true
+    if [[ "$sing_box_was_active" == "1" ]]; then
+      svc_restart "$SING_BOX_SERVICE" >/dev/null 2>&1 || true
+    else
+      svc_stop "$SING_BOX_SERVICE" >/dev/null 2>&1 || true
+    fi
+    [[ "$service_was_active" == "0" ]] || svc_start "$VPNGATE_SERVICE" >/dev/null 2>&1 || true
+    [[ "$legacy_was_active" == "0" ]] || svc_start "$VPNGATE_LEGACY_SERVICE" >/dev/null 2>&1 || true
+    rm -rf -- "$refresh_snapshot"
+    unset -f rollback_vpngate_refresh
+  }
+
+  svc_stop "$VPNGATE_SERVICE" >/dev/null 2>&1 || true
+  svc_stop "$VPNGATE_LEGACY_SERVICE" >/dev/null 2>&1 || true
+  if ! mkdir -p "$VPNGATE_DIR"; then
+    rollback_vpngate_refresh
+    return 1
+  fi
+
+  if ! "$VPNGATE_SCRIPT" refresh \
+    --top "$VPNGATE_DEFAULT_TOP_N" \
+    --port-start "$VPNGATE_DEFAULT_PORT_START" \
+    --port-end "$VPNGATE_DEFAULT_PORT_END" \
+    --front-protocol "$VPNGATE_SELECTED_FRONT_PROTOCOL" \
+    --min-uptime-days "$VPNGATE_DEFAULT_MIN_UPTIME_DAYS" \
+    --progress; then
+    red "智能出口池刷新失败，正在恢复刷新前的服务状态。"
+    rollback_vpngate_refresh
+    return 1
+  fi
+
+  if ! write_sing_box_config || ! write_vpngate_service || ! svc_daemon_reload; then
+    red "出口池已生成，但服务配置写入失败；正在尝试恢复服务。"
+    rollback_vpngate_refresh
+    return 1
+  fi
+  svc_enable "$VPNGATE_SERVICE" >/dev/null 2>&1 || true
+  if ! svc_restart "$VPNGATE_SERVICE"; then
+    red "智能出口池服务启动失败。"
+    rollback_vpngate_refresh
+    return 1
+  fi
+
+  refresh_subscription_service || yellow "出口池已启动，但在线订阅刷新失败，请稍后重试。"
+  build_combined_subscription_files || yellow "出口池已启动，但本地聚合订阅生成失败，请稍后重试。"
+
+  rm -rf -- "$refresh_snapshot"
+  unset -f rollback_vpngate_refresh
+  green "智能出口池已刷新并启动。"
+  echo "已生成 TOP20 客户端节点；返回本菜单后选择 4 可查看节点 URI 和智能订阅链接。"
+}
+
+refresh_vpngate_top20() {
+  require_root
+
+  if ! load_state || [[ -z "${DOMAIN:-}" ]]; then
+    red "请先完成主安装，确保已有域名用于订阅中的出口池节点地址。"
+    return 1
+  fi
+
+  choose_vpngate_front_protocol || return 1
+  run_vpngate_top20_refresh
+}
+
+select_vpngate_front_protocol_menu() {
+  require_root
+
+  if ! load_state; then
+    red "请先完成主安装。"
+    return 1
+  fi
+
+  install_vpngate_manager_script
+  choose_vpngate_front_protocol || return 1
+  if has_vpngate_install; then
+    write_sing_box_config
+    refresh_subscription_service || true
+    build_combined_subscription_files || true
+  fi
+}
+
+show_vpngate_top20_status() {
+  local service_status
+
+  if [[ ! -x "$VPNGATE_SCRIPT" ]]; then
+    red "未安装智能出口池管理器"
+    return 1
+  fi
+  "$VPNGATE_SCRIPT" status || true
+  service_status="$(svc_active_state "$VPNGATE_SERVICE" 2>/dev/null || true)"
+  echo
+  echo -e "TOP20 服务状态: $(colorize_service_state "${service_status:-unknown}")"
+  echo
+  svc_status "$VPNGATE_SERVICE" --no-pager -l | sed -n '1,24p' || true
+}
+
+show_vpngate_top20_nodes() {
+  local protocol egress_uris sub_url
+
+  if [[ ! -x "$VPNGATE_SCRIPT" ]]; then
+    red "未安装智能出口池管理器"
+    return 1
+  fi
+
+  if load_state && has_vpngate_install; then
+    protocol="$(vpngate_front_protocol)"
+    echo
+    cyan "============== TOP20 客户端节点 =============="
+    echo "入口协议: $(vpngate_front_protocol_label "$protocol")"
+    echo "下面的链接才是导入代理软件使用的客户端节点；status 中的 port 是 VPS 内部出口端口，不能直接导入。"
+    echo
+    egress_uris="$(emit_vpngate_uri_nodes || true)"
+    if [[ -n "$egress_uris" ]]; then
+      printf '%s\n' "$egress_uris"
+    else
+      yellow "暂未生成 TOP20 客户端节点，请确认入口协议已安装并重新刷新订阅。"
+    fi
+    echo
+    if has_subscription_service && [[ -n "${DOMAIN:-}" && -n "${SUB_PORT:-}" && -n "${SUB_PATH:-}" ]]; then
+      sub_url="$(subscription_url)"
+      print_subscription_links "$sub_url"
+    elif [[ -f "$COMBO_SUB_RAW_TXT" || -f "$COMBO_SUB_B64_TXT" ]]; then
+      echo "合并订阅原文文件: $COMBO_SUB_RAW_TXT"
+      echo "合并订阅 Base64 文件: $COMBO_SUB_B64_TXT"
+    fi
+    cyan "==============================================="
+  else
+    yellow "未检测到可用的 TOP20 出口节点，请先安装 / 刷新 TOP20。"
+  fi
+}
+
+remove_vpngate_top20() {
+  require_root
+
+  yellow "将停止智能出口池服务，并删除其运行配置与订阅节点。"
+  read -r -p "确认移除？[y/N]: " ans
+  [[ "$ans" =~ ^[Yy]$ ]] || return 0
+
+  svc_disable_now "$VPNGATE_SERVICE" >/dev/null 2>&1 || true
+  svc_disable_now "$VPNGATE_LEGACY_SERVICE" >/dev/null 2>&1 || true
+  rm -f "${UNIT_DIR}/${VPNGATE_SERVICE}"
+  rm -f "${UNIT_DIR}/${VPNGATE_LEGACY_SERVICE}"
+  rm -rf "$VPNGATE_DIR" "$VPNGATE_LEGACY_DIR"
+  svc_daemon_reload >/dev/null 2>&1 || true
+
+  load_state || true
+  refresh_subscription_service || true
+  build_combined_subscription_files || true
+  green "智能出口池已移除。"
+}
+
+vpngate_top20_menu() {
+  while true; do
+    clear || true
+    cat <<EOF
+=============================================
+        智能出口池聚合订阅
+=============================================
+1) 安装 / 刷新 TOP20 ISP/住宅出口
+2) 选择 TOP20 入口协议
+3) 查看当前 TOP20 ISP/住宅状态
+4) 查看 TOP20 客户端节点信息
+5) 停止并移除 TOP20
+0) 返回
+=============================================
+EOF
+    read -r -p "请选择 [0-5]: " choice || break
+    case "$choice" in
+      1) run_with_install_lock refresh_vpngate_top20; pause ;;
+      2) run_with_install_lock select_vpngate_front_protocol_menu; pause ;;
+      3) show_vpngate_top20_status; pause ;;
+      4) show_vpngate_top20_nodes; pause ;;
+      5) run_with_install_lock remove_vpngate_top20; pause ;;
+      0) return 0 ;;
+      *) yellow "无效选项"; pause ;;
+    esac
+  done
 }
 
 download_xanmod_key() {
   local output="$1"
-  local url tmp
-  local urls=(
-    "https://dl.xanmod.org/archive.key"
-    "https://gitlab.com/afrd.gpg"
-  )
+  local url="https://dl.xanmod.org/archive.key" tmp fingerprint gpg_home
+  local -a fingerprints=()
 
-  for url in "${urls[@]}"; do
-    tmp="$(mktemp)"
-    yellow "尝试下载 XanMod GPG key: ${url}"
-
-    if curl -fsSL --retry 2 --connect-timeout 10 --max-time 30 -A "Mozilla/5.0" "$url" -o "$tmp" 2>/dev/null \
-      && grep -q "BEGIN PGP PUBLIC KEY BLOCK" "$tmp"; then
-      mv "$tmp" "$output"
-      return 0
-    fi
-
+  tmp="$(mktemp)"
+  gpg_home="$(mktemp -d)"
+  chmod 0700 "$gpg_home"
+  yellow "下载并验证 XanMod 官方 GPG key 指纹。"
+  if ! curl_fsSL "$url" -o "$tmp"; then
     rm -f "$tmp"
-    if command -v wget >/dev/null 2>&1; then
-      tmp="$(mktemp)"
-      if wget -q --tries=2 --timeout=30 --user-agent="Mozilla/5.0" -O "$tmp" "$url" \
-        && grep -q "BEGIN PGP PUBLIC KEY BLOCK" "$tmp"; then
-        mv "$tmp" "$output"
-        return 0
-      fi
-      rm -f "$tmp"
-    fi
-  done
-
-  red "XanMod GPG key 下载失败，可能是当前 VPS 到 dl.xanmod.org / gitlab.com 被阻断。"
-  return 1
+    rm -rf "$gpg_home"
+    red "XanMod GPG key 下载失败。"
+    return 1
+  fi
+  if ! gpg --homedir "$gpg_home" --batch --quiet --import "$tmp" >/dev/null 2>&1; then
+    rm -f "$tmp"
+    rm -rf "$gpg_home"
+    red "XanMod GPG key 导入隔离 keyring 失败。"
+    return 1
+  fi
+  mapfile -t fingerprints < <(
+    gpg --homedir "$gpg_home" --batch --with-colons --list-keys 2>/dev/null \
+      | awk -F: '$1 == "pub" {want=1; next} want && $1 == "fpr" {print toupper($10); want=0}'
+  )
+  fingerprint="${fingerprints[0]:-}"
+  if [[ "${#fingerprints[@]}" -ne 1 || "$fingerprint" != "$XANMOD_KEY_FINGERPRINT" ]]; then
+    rm -f "$tmp"
+    rm -rf "$gpg_home"
+    red "XanMod GPG key 指纹不匹配，拒绝添加内核仓库。"
+    red "expected: ${XANMOD_KEY_FINGERPRINT}"
+    red "actual:   ${fingerprint:-missing}"
+    return 1
+  fi
+  if ! gpg --homedir "$gpg_home" --batch --armor --export "$XANMOD_KEY_FINGERPRINT" > "$output"; then
+    rm -f "$tmp" "$output"
+    rm -rf "$gpg_home"
+    return 1
+  fi
+  rm -f "$tmp"
+  rm -rf "$gpg_home"
 }
 
 detect_apt_codename() {
-  local codename=""
+  local VERSION_CODENAME="" UBUNTU_CODENAME="" codename=""
 
   if command -v lsb_release >/dev/null 2>&1; then
     codename="$(lsb_release -sc 2>/dev/null || true)"
@@ -1244,7 +3693,7 @@ detect_apt_codename() {
 
   if [[ -z "$codename" && -r /etc/os-release ]]; then
     # shellcheck disable=SC1091
-    source /etc/os-release
+    . /etc/os-release
     codename="${VERSION_CODENAME:-${UBUNTU_CODENAME:-}}"
   fi
 
@@ -1329,8 +3778,9 @@ refresh_grub_config() {
 }
 
 xanmod_package_available() {
-  local pkg="$1"
-  apt-cache policy "$pkg" 2>/dev/null | awk '/Candidate:/ {print $2; exit}' | grep -vqE '^\(none\)$|^$'
+  local pkg="$1" candidate
+  candidate="$(pkg_candidate_version "$pkg")"
+  [[ -n "$candidate" ]]
 }
 
 select_xanmod_package() {
@@ -1408,9 +3858,9 @@ install_bbrv3_kernel() {
   fi
   rm -f "$key_tmp"
   chmod 0644 "$XANMOD_KEYRING"
-  printf 'deb [signed-by=%s] http://deb.xanmod.org %s main\n' "$XANMOD_KEYRING" "$codename" > "$XANMOD_APT_LIST"
+  printf 'deb [signed-by=%s] https://deb.xanmod.org %s main\n' "$XANMOD_KEYRING" "$codename" > "$XANMOD_APT_LIST"
 
-  if ! apt-get update; then
+  if ! apt_get_update_resilient; then
     yellow "XanMod 源刷新失败，将跳过强制更换内核并继续安装协议。"
     enable_bbr
     return 0
@@ -1427,7 +3877,7 @@ install_bbrv3_kernel() {
     yellow "说明：XanMod 当前常用包以 x64v3 为主，x86-64-v4 CPU 使用 x64v3 包。"
   fi
 
-  if ! apt-get install -y "$install_pkg"; then
+  if ! pkg_install "$install_pkg"; then
     yellow "${install_pkg} 安装失败，将跳过强制更换 XanMod 内核，继续安装协议。"
     enable_bbr
     return 0
@@ -1469,26 +3919,17 @@ calculate_bbr_buffer_mb() {
 clean_bbr_sysctl_conflicts() {
   local file="/etc/sysctl.conf"
 
-  if [[ -f "$file" ]]; then
-    if [[ ! -f "${file}.${APP_NAME}.bak" ]]; then
-      cp -a "$file" "${file}.${APP_NAME}.bak" 2>/dev/null || true
-    fi
-    sed -i -E '/^[[:space:]]*net\.(core\.(default_qdisc|rmem_max|wmem_max|optmem_max|somaxconn|netdev_max_backlog)|ipv4\.(tcp_congestion_control|tcp_rmem|tcp_wmem|tcp_fastopen|tcp_mtu_probing|tcp_notsent_lowat|tcp_tw_reuse|tcp_fin_timeout|tcp_max_tw_buckets|tcp_slow_start_after_idle|tcp_syncookies|udp_rmem_min|udp_wmem_min))[[:space:]]*=/s/^/# disabled by vless-xhttp-reality-self: /' "$file" 2>/dev/null || true
-  fi
-
-  if [[ -L /etc/sysctl.d/99-sysctl.conf ]]; then
-    rm -f /etc/sysctl.d/99-sysctl.conf 2>/dev/null || true
+  if [[ -f "$file" ]] && grep -Eq '^[[:space:]]*net\.(core\.(default_qdisc|rmem_max|wmem_max)|ipv4\.(tcp_congestion_control|tcp_rmem|tcp_wmem))[[:space:]]*=' "$file"; then
+    yellow "检测到 /etc/sysctl.conf 存在用户网络调优；本项目不会改写该文件。"
+    yellow "若参数冲突，请在确认后手动调整。"
   fi
 }
 
 clean_dual_stack_sysctl_conflicts() {
   local file="/etc/sysctl.conf"
 
-  if [[ -f "$file" ]]; then
-    if [[ ! -f "${file}.${APP_NAME}.bak" ]]; then
-      cp -a "$file" "${file}.${APP_NAME}.bak" 2>/dev/null || true
-    fi
-    sed -i -E '/^[[:space:]]*net\.ipv6\.bindv6only[[:space:]]*=/s/^/# disabled by vless-xhttp-reality-self: /' "$file" 2>/dev/null || true
+  if [[ -f "$file" ]] && grep -Eq '^[[:space:]]*net\.ipv6\.bindv6only[[:space:]]*=' "$file"; then
+    yellow "检测到 /etc/sysctl.conf 已定义 net.ipv6.bindv6only；本项目不会改写用户配置。"
   fi
 }
 
@@ -1513,7 +3954,7 @@ ensure_dual_stack_ipv6_bind() {
     return 0
   fi
 
-  if ! command -v sysctl >/dev/null 2>&1; then
+  if ! sysctl_available; then
     yellow "未找到 sysctl，无法自动设置 IPv6 双栈监听；将继续写入配置。"
     return 0
   fi
@@ -1525,7 +3966,7 @@ ensure_dual_stack_ipv6_bind() {
 net.ipv6.bindv6only = 0
 EOF
 
-  if ! sysctl -e -p "$DUAL_STACK_SYSCTL" >/dev/null 2>&1; then
+  if ! sysctl_apply_file "$DUAL_STACK_SYSCTL"; then
     yellow "IPv6 双栈监听参数应用失败；如域名使用 AAAA，请确认系统允许 IPv6 socket 接收 IPv4 映射连接。"
   fi
 }
@@ -1533,7 +3974,7 @@ EOF
 enable_bbr() {
   local buffer_bytes buffer_mb cc core_buffer_bytes optmem_bytes qdisc available want_bbr=0
 
-  if ! command -v sysctl >/dev/null 2>&1; then
+  if ! sysctl_available; then
     yellow "未找到 sysctl，已跳过 TCP/BBR 调优。"
     return 0
   fi
@@ -1551,7 +3992,7 @@ enable_bbr() {
   fi
 
   modprobe tcp_bbr >/dev/null 2>&1 || true
-  available="$(sysctl -n net.ipv4.tcp_available_congestion_control 2>/dev/null || true)"
+  available="$(sysctl_read net.ipv4.tcp_available_congestion_control)"
   if printf '%s\n' "$available" | grep -qw bbr; then
     want_bbr=1
   else
@@ -1593,10 +4034,10 @@ EOF
     printf 'net.ipv4.tcp_congestion_control = bbr\n' >> "$BBR_SYSCTL"
   fi
 
-  sysctl -e -p "$BBR_SYSCTL" >/dev/null 2>&1 || true
+  sysctl_apply_file "$BBR_SYSCTL" || true
 
-  cc="$(sysctl -n net.ipv4.tcp_congestion_control 2>/dev/null || true)"
-  qdisc="$(sysctl -n net.core.default_qdisc 2>/dev/null || true)"
+  cc="$(sysctl_read net.ipv4.tcp_congestion_control)"
+  qdisc="$(sysctl_read net.core.default_qdisc)"
   if [[ "$cc" == "bbr" ]]; then
     green "TCP/BBR 调优已应用：tcp_congestion_control=${cc}, default_qdisc=${qdisc:-unknown}, tcp_buffer=${buffer_mb}MB"
   else
@@ -1608,15 +4049,16 @@ write_service_limit_dropin() {
   local dir="$1"
   local file="$2"
 
-  if ! command -v systemctl >/dev/null 2>&1; then
+  # LimitNOFILE / TasksMax drop-ins are a systemd-only mechanism.
+  if ! svc_supports_units; then
     return 0
   fi
 
   mkdir -p "$dir"
   cat > "$file" <<EOF
 [Service]
-LimitNOFILE=1048576
-TasksMax=infinity
+LimitNOFILE=262144
+TasksMax=4096
 EOF
 }
 
@@ -1637,11 +4079,6 @@ write_ss2022_service_tuning() {
 }
 
 sing_box_cmd() {
-  if command -v sing-box >/dev/null 2>&1; then
-    command -v sing-box
-    return 0
-  fi
-
   if [[ -x "$SING_BOX_BIN" ]]; then
     printf '%s\n' "$SING_BOX_BIN"
     return 0
@@ -1651,13 +4088,50 @@ sing_box_cmd() {
 }
 
 install_sing_box() {
-  local bin version_line
+  local bin version_line asset arch expected info tmp_dir url extracted pending
 
-  if ! bin="$(sing_box_cmd 2>/dev/null)"; then
-    yellow "正在安装 sing-box..."
-    bash <(curl_fsSL https://sing-box.app/install.sh)
-    bin="$(sing_box_cmd 2>/dev/null || true)"
+  if [[ "${SING_BOX_BINARY_VERIFIED:-0}" == "1" && -x "$SING_BOX_BIN" ]]; then
+    return 0
   fi
+
+  info="$(sing_box_asset_info)" || {
+    red "当前架构不受支持，或自定义 SING_BOX_VERSION 时未提供 SING_BOX_SHA256。"
+    return 1
+  }
+  read -r arch expected <<< "$info"
+  asset="sing-box-${SING_BOX_VERSION}-linux-${arch}.tar.gz"
+  url="https://github.com/SagerNet/sing-box/releases/download/v${SING_BOX_VERSION}/${asset}"
+  tmp_dir="$(mktemp -d)"
+  yellow "正在安装经固定 SHA256 校验的 sing-box ${SING_BOX_VERSION}..."
+  if ! curl_fsSL "$url" -o "${tmp_dir}/${asset}" \
+    || ! verify_sha256 "${tmp_dir}/${asset}" "$expected" "sing-box ${SING_BOX_VERSION}" \
+    || ! tar -xzf "${tmp_dir}/${asset}" --no-same-owner --no-same-permissions -C "$tmp_dir"; then
+    rm -rf "$tmp_dir"
+    return 1
+  fi
+  extracted="${tmp_dir}/sing-box-${SING_BOX_VERSION}-linux-${arch}/sing-box"
+  if [[ ! -f "$extracted" || -L "$extracted" || ! -x "$extracted" ]]; then
+    rm -rf "$tmp_dir"
+    red "sing-box 发布包结构不符合预期。"
+    return 1
+  fi
+  version_line="$("$extracted" version | head -n 1 || true)"
+  [[ "$version_line" == *"${SING_BOX_VERSION}"* ]] || {
+    rm -rf "$tmp_dir"
+    red "sing-box 二进制版本与固定版本不一致。"
+    return 1
+  }
+  pending="${SING_BOX_BIN}.new.$$"
+  [[ ! -e "$pending" && ! -L "$pending" ]] || { rm -rf "$tmp_dir"; red "sing-box 暂存路径冲突"; return 1; }
+  if ! (
+    trap 'rm -f -- "$pending"; rm -rf -- "$tmp_dir"' EXIT INT TERM HUP
+    install -m 0755 "$extracted" "$pending"
+    mv -Tf "$pending" "$SING_BOX_BIN"
+  ); then
+    red "sing-box 原子安装失败。"
+    return 1
+  fi
+  bin="$SING_BOX_BIN"
 
   if [[ -z "$bin" || ! -x "$bin" ]]; then
     red "sing-box 安装失败：未找到可执行文件"
@@ -1665,6 +4139,7 @@ install_sing_box() {
   fi
 
   SING_BOX_BIN="$bin"
+  SING_BOX_BINARY_VERIFIED="1"
   if [[ "${SING_BOX_VERSION_PRINTED:-0}" != "1" ]]; then
     version_line="$("$SING_BOX_BIN" version | head -n 1 || true)"
     if [[ -n "$version_line" ]]; then
@@ -1679,29 +4154,41 @@ install_xray() {
 }
 
 install_acme() {
-  local tmp_dir=""
-  if [[ ! -x "$ACME_SH" ]]; then
-    yellow "正在安装 acme.sh..."
-    if ! curl_fsSL https://get.acme.sh | sh -s email="$EMAIL" --force; then
-      yellow "get.acme.sh 安装失败，尝试 GitHub archive 兜底安装。"
-    fi
+  local tmp_dir="" archive extracted expected
+  if [[ "${ACME_BINARY_VERIFIED:-0}" == "1" && -x "$ACME_SH" ]]; then
+    return 0
   fi
-
-  if [[ ! -x "$ACME_SH" ]]; then
-    tmp_dir="$(mktemp -d)"
-    curl_fsSL https://github.com/acmesh-official/acme.sh/archive/master.tar.gz -o "${tmp_dir}/acme.sh.tar.gz"
-    tar -xzf "${tmp_dir}/acme.sh.tar.gz" -C "$tmp_dir"
-    (
-      cd "${tmp_dir}/acme.sh-master"
-      ./acme.sh --install --force -m "$EMAIL"
-    )
+  if [[ "$ACME_SH_VERSION" != "$ACME_SH_DEFAULT_VERSION" && -z "${ACME_SH_ARCHIVE_SHA256:-}" ]]; then
+    red "自定义 ACME_SH_VERSION 时必须提供 ACME_SH_ARCHIVE_SHA256。"
+    return 1
+  fi
+  tmp_dir="$(mktemp -d)"
+  archive="${tmp_dir}/acme.sh-${ACME_SH_VERSION}.tar.gz"
+  expected="${ACME_SH_ARCHIVE_SHA256,,}"
+  yellow "正在安装经固定 SHA256 校验的 acme.sh ${ACME_SH_VERSION}..."
+  if ! curl_fsSL "https://codeload.github.com/acmesh-official/acme.sh/tar.gz/refs/tags/${ACME_SH_VERSION}" -o "$archive" \
+    || ! verify_sha256 "$archive" "$expected" "acme.sh ${ACME_SH_VERSION}" \
+    || ! tar -xzf "$archive" --no-same-owner --no-same-permissions -C "$tmp_dir"; then
     rm -rf "$tmp_dir"
+    return 1
   fi
+  extracted="${tmp_dir}/acme.sh-${ACME_SH_VERSION}"
+  [[ -f "${extracted}/acme.sh" && ! -L "${extracted}/acme.sh" && -x "${extracted}/acme.sh" ]] || {
+    rm -rf "$tmp_dir"
+    red "acme.sh 发布包结构不符合预期。"
+    return 1
+  }
+  (
+    cd "$extracted"
+    ./acme.sh --install --force -m "$EMAIL"
+  )
+  rm -rf "$tmp_dir"
 
   if [[ ! -x "$ACME_SH" ]]; then
     red "acme.sh 安装失败：未找到 ${ACME_SH}"
-    exit 1
+    return 1
   fi
+  ACME_BINARY_VERIFIED="1"
 }
 
 cert_files_exist() {
@@ -1722,7 +4209,7 @@ cert_is_currently_valid() {
     return 1
   fi
 
-  openssl x509 -checkend 0 -noout -in "$SSL_DIR/fullchain.cer" >/dev/null 2>&1
+  openssl x509 -checkend 2592000 -noout -in "$SSL_DIR/fullchain.cer" >/dev/null 2>&1
 }
 
 cert_pair_is_usable() {
@@ -1814,31 +4301,97 @@ PY
 
 is_global_ipv4() {
   local value="$1"
-  python3 - "$value" <<'PY'
-import ipaddress
-import sys
+  local a b c d extra octet na nb nc nd
 
-try:
-    ip = ipaddress.ip_address(sys.argv[1])
-except ValueError:
-    sys.exit(1)
+  # Do not depend on Python here.  The chain menu is intentionally usable on
+  # minimal VPS images where python3 has not been installed yet.
+  IFS=. read -r a b c d extra <<< "$value"
+  [[ -n "$a" && -n "$b" && -n "$c" && -n "$d" && -z "${extra:-}" ]] || return 1
+  for octet in "$a" "$b" "$c" "$d"; do
+    [[ "$octet" =~ ^[0-9]{1,3}$ ]] || return 1
+    (( 10#$octet <= 255 )) || return 1
+  done
 
-sys.exit(0 if ip.version == 4 and ip.is_global else 1)
-PY
+  na=$((10#$a))
+  nb=$((10#$b))
+  nc=$((10#$c))
+  nd=$((10#$d))
+
+  # Reject loopback, private, link-local, CGNAT, documentation, benchmark,
+  # multicast and other non-public ranges.  This mirrors the purpose of the
+  # old ipaddress.is_global check without requiring an interpreter.
+  (( na != 0 && na != 10 && na != 127 && na < 224 )) || return 1
+  if (( na == 100 && nb >= 64 && nb <= 127 )); then return 1; fi
+  if (( na == 169 && nb == 254 )); then return 1; fi
+  if (( na == 172 && nb >= 16 && nb <= 31 )); then return 1; fi
+  if (( na == 192 && nb == 168 )); then return 1; fi
+  if (( na == 192 && nb == 0 && nc == 0 )); then return 1; fi
+  if (( na == 192 && nb == 0 && nc == 2 )); then return 1; fi
+  if (( na == 198 && nb == 18 && nc <= 19 )); then return 1; fi
+  if (( na == 198 && nb == 51 && nc == 100 )); then return 1; fi
+  if (( na == 203 && nb == 0 && nc == 113 )); then return 1; fi
+  if (( na == 192 && nb == 88 && nc == 99 )); then return 1; fi
+  if (( na == 255 && nb == 255 && nc == 255 && nd == 255 )); then return 1; fi
+  return 0
 }
 
 detect_public_ipv4() {
-  local ip url
-  for url in \
+  local ip url route_ip
+  local -a urls=(
     "https://api.ipify.org" \
     "https://ipv4.icanhazip.com" \
-    "https://ifconfig.me/ip"; do
-    ip="$(curl -4 -fsS --connect-timeout 5 --max-time 10 "$url" 2>/dev/null | tr -d '[:space:]' || true)"
+    "https://ifconfig.me/ip" \
+    "https://checkip.amazonaws.com" \
+    "https://ifconfig.co/ip"
+  )
+
+  # First try external reflectors.  Different providers or firewalls block
+  # different services, so one failed endpoint must not end detection.
+  for url in "${urls[@]}"; do
+    if command -v curl >/dev/null 2>&1; then
+      ip="$(curl -4 -fsS --connect-timeout 5 --max-time 10 "$url" 2>/dev/null | tr -d '[:space:]' || true)"
+    elif command -v wget >/dev/null 2>&1; then
+      ip="$(wget -qO- -T 10 "$url" 2>/dev/null | tr -d '[:space:]' || true)"
+    else
+      ip=""
+    fi
     if [[ -n "$ip" ]] && is_global_ipv4 "$ip"; then
       printf '%s\n' "$ip"
       return 0
     fi
   done
+
+  # Some VPS providers block public-IP APIs, while the address is still
+  # visible on the local route/interface.  Prefer the route source because it
+  # is the address selected for outbound IPv4 traffic, then inspect global
+  # interface addresses.  These fallbacks also work without python3.
+  if command -v ip >/dev/null 2>&1; then
+    route_ip="$(ip -4 route get 1.1.1.1 2>/dev/null | awk '
+      { for (i = 1; i < NF; i++) if ($i == "src") { print $(i + 1); exit } }
+    ' | tr -d '[:space:]' || true)"
+    if [[ -n "$route_ip" ]] && is_global_ipv4 "$route_ip"; then
+      printf '%s\n' "$route_ip"
+      return 0
+    fi
+
+    while IFS= read -r ip; do
+      [[ -n "$ip" ]] || continue
+      if is_global_ipv4 "$ip"; then
+        printf '%s\n' "$ip"
+        return 0
+      fi
+    done < <(ip -4 -o addr show scope global 2>/dev/null | awk '{split($4, a, "/"); print a[1]}')
+  fi
+
+  if command -v hostname >/dev/null 2>&1; then
+    for ip in $(hostname -I 2>/dev/null || true); do
+      if is_global_ipv4 "$ip"; then
+        printf '%s\n' "$ip"
+        return 0
+      fi
+    done
+  fi
+
   return 1
 }
 
@@ -1941,15 +4494,49 @@ print_acme_http01_failure_hint() {
   fi
 }
 
+write_cert_reload_hook() {
+  # acme.sh runs this hook standalone, so it must not depend on functions from
+  # the installer. Keep a minimal self-contained service-manager dispatcher.
+  cat > "$CERT_RELOAD_HOOK" <<EOF
+#!/usr/bin/env bash
+set -euo pipefail
+
+hook_reload_or_restart() {
+  local name="\$1"
+  if [[ -d /run/systemd/system ]] && command -v systemctl >/dev/null 2>&1; then
+    systemctl try-reload-or-restart "\$name" >/dev/null 2>&1 || true
+  elif command -v rc-service >/dev/null 2>&1; then
+    rc-service "\${name%.service}" restart >/dev/null 2>&1 || true
+  fi
+}
+
+hook_try_restart() {
+  local name="\$1"
+  if [[ -d /run/systemd/system ]] && command -v systemctl >/dev/null 2>&1; then
+    systemctl try-restart "\$name" >/dev/null 2>&1 || true
+  elif command -v rc-service >/dev/null 2>&1; then
+    rc-service "\${name%.service}" status >/dev/null 2>&1 && \
+      rc-service "\${name%.service}" restart >/dev/null 2>&1 || true
+  fi
+}
+
+hook_reload_or_restart nginx.service
+hook_try_restart ${SING_BOX_SERVICE}
+hook_try_restart ${SUB_SERVICE}
+EOF
+  chmod 0755 "$CERT_RELOAD_HOOK"
+}
+
 install_cert_from_acme_cache() {
   if [[ ! -x "$ACME_SH" ]]; then
     return 1
   fi
 
+  write_cert_reload_hook
   "$ACME_SH" --install-cert -d "$DOMAIN" --ecc \
     --fullchain-file "$SSL_DIR/fullchain.cer" \
     --key-file "$SSL_DIR/private.key" \
-    --reloadcmd "systemctl reload nginx || true" >/dev/null 2>&1 || return 1
+    --reloadcmd "$CERT_RELOAD_HOOK" >/dev/null 2>&1 || return 1
 
   chmod 600 "$SSL_DIR/private.key" || true
   cert_matches_domain && cert_is_currently_valid
@@ -2007,39 +4594,53 @@ issue_cert() {
     return 0
   fi
 
-  stop_common_services
+  stop_web_services_for_acme
 
   if port_in_use 80; then
     red "申请证书前检测到 80 端口被占用"
     show_port_usage 80
-    exit 1
+    restore_web_services_after_acme || return 1
+    return 1
   fi
 
-  prepare_acme_http01 || return 1
+  if ! prepare_acme_http01; then
+    restore_web_services_after_acme || return 1
+    return 1
+  fi
 
   "$ACME_SH" --set-default-ca --server letsencrypt || true
   if ! "$ACME_SH" --issue -d "$DOMAIN" --standalone "${ACME_STANDALONE_LISTEN_ARGS[@]}" --keylength ec-256 --force; then
     yellow "证书申请失败，正在尝试复用 acme.sh 缓存或脚本备份中的旧证书。"
     if install_cert_from_acme_cache || restore_cert_from_known_locations; then
       green "已恢复可用证书，继续安装。"
+      restore_web_services_after_acme || return 1
       return 0
     fi
     print_acme_http01_failure_hint
     red "证书申请失败且未找到可复用证书。"
     red "如果是 Let's Encrypt exact set 限流，请等提示的 retry after 时间之后再重试，或临时换一个子域名。"
+    restore_web_services_after_acme || return 1
     return 1
   fi
 
+  write_cert_reload_hook
   if ! "$ACME_SH" --install-cert -d "$DOMAIN" --ecc \
     --fullchain-file "$SSL_DIR/fullchain.cer" \
     --key-file "$SSL_DIR/private.key" \
-    --reloadcmd "systemctl reload nginx || true"; then
+    --reloadcmd "$CERT_RELOAD_HOOK"; then
     yellow "证书安装到 ${SSL_DIR} 失败，尝试复用本机已有证书。"
-    restore_cert_from_known_locations || return 1
+    if ! restore_cert_from_known_locations; then
+      restore_web_services_after_acme || return 1
+      return 1
+    fi
   fi
 
   chmod 600 "$SSL_DIR/private.key" || true
-  cert_matches_domain && cert_is_currently_valid
+  if ! cert_matches_domain || ! cert_is_currently_valid; then
+    restore_web_services_after_acme || return 1
+    return 1
+  fi
+  restore_web_services_after_acme
 }
 
 cleanup_generated_nginx_files() {
@@ -2077,6 +4678,25 @@ write_fake_site() {
 EOF
 }
 
+nginx_supports_ssl_reject_handshake() {
+  local tmp_cfg rc
+
+  tmp_cfg="$(mktemp)"
+  cat > "$tmp_cfg" <<'EOF'
+events {}
+http {
+    server {
+        listen 127.0.0.1:1 ssl;
+        ssl_reject_handshake on;
+    }
+}
+EOF
+  nginx -t -c "$tmp_cfg" >/dev/null 2>&1
+  rc=$?
+  rm -f "$tmp_cfg"
+  return "$rc"
+}
+
 write_nginx_fake_conf() {
   mkdir -p /etc/nginx/conf.d
   rm -f /etc/nginx/sites-enabled/default /etc/nginx/conf.d/default.conf 2>/dev/null || true
@@ -2091,7 +4711,10 @@ server {
         return 301 https://\$host\$request_uri;
     }
 }
+EOF
 
+  if nginx_supports_ssl_reject_handshake; then
+    cat >> "$NGINX_CFG" <<EOF
 server {
     listen 127.0.0.1:${TARGET_PORT} ssl default_server;
     ssl_reject_handshake on;
@@ -2099,9 +4722,14 @@ server {
     ssl_session_timeout 1h;
     ssl_session_cache shared:SSL:10m;
 }
+EOF
+  else
+    yellow "当前 nginx 不支持 ssl_reject_handshake，已跳过默认 TLS 拒绝握手兼容块。"
+  fi
 
+  cat >> "$NGINX_CFG" <<EOF
 server {
-    listen 127.0.0.1:${TARGET_PORT} ssl http2;
+    listen 127.0.0.1:${TARGET_PORT} ssl;
     server_name ${DOMAIN};
 
     ssl_certificate     ${SSL_DIR}/fullchain.cer;
@@ -2118,8 +4746,8 @@ server {
 EOF
 
   nginx -t
-  systemctl enable nginx >/dev/null 2>&1 || true
-  systemctl restart nginx
+  svc_enable nginx >/dev/null 2>&1 || true
+  svc_restart nginx
 }
 
 write_nginx_realip_conf() {
@@ -2182,8 +4810,8 @@ migrate_existing_nginx_to_target_port() {
     write_nginx_realip_conf
     strip_nginx_proxy_protocol_for_target_port
     nginx -t
-    systemctl enable nginx >/dev/null 2>&1 || true
-    systemctl restart nginx
+    svc_enable nginx >/dev/null 2>&1 || true
+    svc_restart nginx
     return 0
   fi
 
@@ -2278,8 +4906,8 @@ PY
   strip_nginx_proxy_protocol_for_target_port
 
   nginx -t
-  systemctl enable nginx >/dev/null 2>&1 || true
-  systemctl restart nginx
+  svc_enable nginx >/dev/null 2>&1 || true
+  svc_restart nginx
 }
 
 generate_keys_and_ids() {
@@ -2306,11 +4934,12 @@ generate_keys_and_ids() {
 }
 
 disable_legacy_protocol_services() {
-  systemctl disable --now xray "$HY2_SERVICE" "$MIHOMO_ANYTLS_SERVICE" "$MIHOMO_SS2022_SERVICE" >/dev/null 2>&1 || true
+  svc_disable_now xray "$HY2_SERVICE" "$MIHOMO_ANYTLS_SERVICE" "$MIHOMO_SS2022_SERVICE" >/dev/null 2>&1 || true
 }
 
 sing_box_has_enabled_inbound() {
   [[ -n "${UUID:-}" && -n "${PRIVATE_KEY:-}" && -n "${PUBLIC_KEY:-}" && -n "${SHORT_ID:-}" ]] && return 0
+  has_chain_vless_install && return 0
   [[ "${HY2_ENABLED:-0}" == "1" && -n "${HY2_PORT:-}" && -n "${HY2_PASSWORD:-}" ]] && return 0
   [[ "${ANYTLS_ENABLED:-0}" == "1" && -n "${ANYTLS_PORT:-}" && -n "${ANYTLS_PASSWORD:-}" ]] && return 0
   [[ "${SS2022_ENABLED:-0}" == "1" && -n "${SS2022_PORT:-}" && -n "${SS2022_PASSWORD:-}" ]] && return 0
@@ -2319,7 +4948,17 @@ sing_box_has_enabled_inbound() {
 }
 
 write_sing_box_service() {
-  cat > "/etc/systemd/system/${SING_BOX_SERVICE}" <<EOF
+  svc_require_units || return 1
+  local porthop_directives=""
+  if [[ "${HY2_ENABLED:-0}" == "1" && -n "${HY2_PORT_RANGE:-}" ]]; then
+    [[ -x "$HY2_PORTHOP_ADD" && -x "$HY2_PORTHOP_DEL" ]] || {
+      red "HY2 端口跳跃 helper 缺失，拒绝写入不可恢复的服务配置。"
+      return 1
+    }
+    porthop_directives="ExecStartPre=+${HY2_PORTHOP_ADD}
+ExecStopPost=+${HY2_PORTHOP_DEL}"
+  fi
+  cat > "${UNIT_DIR}/${SING_BOX_SERVICE}" <<EOF
 [Unit]
 Description=${APP_NAME} sing-box service
 Documentation=https://sing-box.sagernet.org
@@ -2328,61 +4967,44 @@ Wants=network-online.target
 
 [Service]
 Type=simple
+${porthop_directives}
 ExecStart=${SING_BOX_BIN} run -c ${SING_BOX_CFG}
 Restart=on-failure
 RestartSec=5s
-LimitNOFILE=1048576
+UMask=0077
+LimitNOFILE=262144
+TasksMax=4096
+NoNewPrivileges=true
+PrivateTmp=true
+PrivateDevices=true
+ProtectHome=true
+ProtectSystem=strict
+ProtectControlGroups=true
+ProtectKernelModules=true
+ProtectKernelTunables=true
+ProtectKernelLogs=true
+CapabilityBoundingSet=CAP_NET_BIND_SERVICE
+AmbientCapabilities=CAP_NET_BIND_SERVICE
+LockPersonality=true
+MemoryDenyWriteExecute=true
+RestrictRealtime=true
+RestrictSUIDSGID=true
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6 AF_NETLINK
+SystemCallArchitectures=native
 
 [Install]
 WantedBy=multi-user.target
 EOF
 }
 
-write_sing_box_config() {
-  local public_listen tmp_cfg
-
-  install_sing_box
-  disable_legacy_protocol_services
-
-  if ! sing_box_has_enabled_inbound; then
-    systemctl disable --now "$SING_BOX_SERVICE" >/dev/null 2>&1 || true
-    rm -f "$SING_BOX_CFG"
-    return 0
-  fi
-
-  ensure_dual_stack_ipv6_bind
-  public_listen="$(public_sing_box_listen_addr)"
-  mkdir -p "$SING_BOX_DIR"
-  tmp_cfg="$(mktemp)"
-
-  jq -n \
-    --arg domain "${DOMAIN:-}" \
-    --arg uuid "${UUID:-}" \
-    --arg private_key "${PRIVATE_KEY:-}" \
-    --arg public_key "${PUBLIC_KEY:-}" \
-    --arg short_id "${SHORT_ID:-}" \
-    --arg target_port "${TARGET_PORT:-$DEFAULT_TARGET_PORT}" \
-    --arg cert_path "${SSL_DIR}/fullchain.cer" \
-    --arg key_path "${SSL_DIR}/private.key" \
-    --arg hy2_enabled "${HY2_ENABLED:-0}" \
-    --arg hy2_port "${HY2_PORT:-}" \
-    --arg hy2_password "${HY2_PASSWORD:-}" \
-    --arg hy2_tls_sni "${HY2_TLS_SNI:-${DOMAIN:-}}" \
-    --arg hy2_obfs_enabled "${HY2_OBFS_ENABLED:-0}" \
-    --arg hy2_obfs_password "${HY2_OBFS_PASSWORD:-}" \
-    --arg anytls_enabled "${ANYTLS_ENABLED:-0}" \
-    --arg anytls_port "${ANYTLS_PORT:-}" \
-    --arg anytls_password "${ANYTLS_PASSWORD:-}" \
-    --arg anytls_tls_sni "${ANYTLS_TLS_SNI:-${DOMAIN:-}}" \
-    --arg ss2022_enabled "${SS2022_ENABLED:-0}" \
-    --arg ss2022_port "${SS2022_PORT:-}" \
-    --arg ss2022_cipher "${SS2022_CIPHER:-}" \
-    --arg ss2022_password "${SS2022_PASSWORD:-}" \
-    --arg argo_enabled "${ARGO_ENABLED:-0}" \
-    --arg argo_local_port "${ARGO_LOCAL_PORT:-}" \
-    --arg argo_uuid "${ARGO_UUID:-}" \
-    --arg argo_ws_path "${ARGO_WS_PATH:-}" \
-    --arg public_listen "$public_listen" '
+sing_box_config_jq_program() {
+  # The sing-box configuration is one jq program.  Keeping it in a dedicated
+  # function lets write_sing_box_config() stay a short assembly step and makes
+  # the program readable on its own.
+  #
+  # Quoted heredoc: the program contains jq variables such as $uuid and must
+  # not be touched by the shell.
+  cat <<'JQ_PROGRAM'
 [
   (if $uuid != "" and $private_key != "" and $public_key != "" and $short_id != "" then
     {
@@ -2390,20 +5012,20 @@ write_sing_box_config() {
       "tag": "vless-tcp-reality-in",
       "listen": $public_listen,
       "listen_port": 443,
-      "users": [
-        {
+      "users": ([
+        ({
           "name": "vless",
           "uuid": $uuid
-        }
-      ],
+        } + (if $vless_flow != "" then {"flow": $vless_flow} else {} end))
+      ] + $vpngate_vless_users),
       "tls": {
         "enabled": true,
-        "server_name": $domain,
+        "server_name": $vless_sni,
         "reality": {
           "enabled": true,
           "handshake": {
-            "server": "127.0.0.1",
-            "server_port": ($target_port | tonumber)
+            "server": $vless_handshake_server,
+            "server_port": ($vless_handshake_port | tonumber)
           },
           "private_key": $private_key,
           "short_id": [
@@ -2419,12 +5041,12 @@ write_sing_box_config() {
       "tag": "hy2-in",
       "listen": $public_listen,
       "listen_port": ($hy2_port | tonumber),
-      "users": [
+      "users": ([
         {
           "name": "hy2",
           "password": $hy2_password
         }
-      ],
+      ] + $vpngate_hy2_users),
       "tls": {
         "enabled": true,
         "server_name": $hy2_tls_sni,
@@ -2449,12 +5071,12 @@ write_sing_box_config() {
       "tag": "anytls-in",
       "listen": $public_listen,
       "listen_port": ($anytls_port | tonumber),
-      "users": [
+      "users": ([
         {
           "name": "anytls",
           "password": $anytls_password
         }
-      ],
+      ] + $vpngate_anytls_users),
       "padding_scheme": [],
       "tls": {
         "enabled": true,
@@ -2464,15 +5086,19 @@ write_sing_box_config() {
       }
     }
   else empty end),
-  (if $ss2022_enabled == "1" and $ss2022_port != "" and $ss2022_cipher != "" and $ss2022_password != "" then
-    {
+  (if $ss2022_enabled == "1" and $ss2022_port != "" and $ss2022_cipher != "" and $ss2022_password != "" and $ss2022_origin_user != "" and $ss2022_origin_password != "" then
+    ({
       "type": "shadowsocks",
       "tag": "ss2022-in",
       "listen": $public_listen,
       "listen_port": ($ss2022_port | tonumber),
       "method": $ss2022_cipher,
-      "password": $ss2022_password
-    }
+      "password": $ss2022_password,
+      "users": ([{
+        "name": $ss2022_origin_user,
+        "password": $ss2022_origin_password
+      }] + $vpngate_ss2022_users)
+    })
   else empty end),
   (if $argo_enabled == "1" and $argo_local_port != "" and $argo_uuid != "" and $argo_ws_path != "" then
     {
@@ -2480,19 +5106,47 @@ write_sing_box_config() {
       "tag": "argo-vless-ws-in",
       "listen": "127.0.0.1",
       "listen_port": ($argo_local_port | tonumber),
-      "users": [
+      "users": ([
         {
           "name": "argo",
           "uuid": $argo_uuid
         }
-      ],
+      ] + $vpngate_argo_users),
       "transport": {
         "type": "ws",
         "path": $argo_ws_path
       }
     }
   else empty end)
-] as $inbounds
+] as $base_inbounds
+| ($base_inbounds + ($chain_profiles | map({
+    "type": "vless",
+    "tag": ("vless-chain-" + (.listen_port | tostring) + "-in"),
+    "listen": $public_listen,
+    "listen_port": .listen_port,
+    "users": [
+      {
+        "name": ("chain-" + (.listen_port | tostring)),
+        "uuid": .uuid,
+        "flow": .flow
+      }
+    ],
+    "tls": {
+      "enabled": true,
+      "server_name": .sni,
+      "reality": {
+        "enabled": true,
+        "handshake": {
+          "server": .handshake_server,
+          "server_port": .handshake_port
+        },
+        "private_key": .private_key,
+        "short_id": [
+          .short_id
+        ]
+      }
+    }
+  }))) as $inbounds
 | if ($inbounds | length) == 0 then
     error("no sing-box inbounds enabled")
   else
@@ -2502,22 +5156,148 @@ write_sing_box_config() {
         "timestamp": true
       },
       "inbounds": $inbounds,
-      "outbounds": [
+      "outbounds": ([
         {
           "type": "direct",
           "tag": "direct"
-        },
-        {
-          "type": "block",
-          "tag": "block"
         }
-      ],
-      "route": {
+      ] + $vpngate_outbounds + (
+        $chain_profiles
+        | map(select(.outbound == "socks5") | ({
+            "type": "socks",
+            "tag": ("vless-chain-" + (.listen_port | tostring) + "-out"),
+            "server": .socks_server,
+            "server_port": .socks_port,
+            "version": "5"
+          } + (if (.socks_username // "") != "" then {
+            "username": .socks_username,
+            "password": (.socks_password // "")
+          } else {} end)))
+      )),
+      "route": ({
         "final": "direct"
-      }
+      } + (
+        ([if $ss2022_enabled == "1" and $ss2022_origin_user != "" and $ss2022_origin_password != "" then
+          {
+            "inbound": [
+              "ss2022-in"
+            ],
+            "auth_user": [
+              $ss2022_origin_user
+            ],
+            "action": "route",
+            "outbound": "direct"
+          }
+        else empty end] + $vpngate_rules + (
+          $chain_profiles
+          | map({
+              "inbound": [
+                ("vless-chain-" + (.listen_port | tostring) + "-in")
+              ],
+              "action": "route",
+              "outbound": (if .outbound == "socks5"
+                then ("vless-chain-" + (.listen_port | tostring) + "-out")
+                else "direct"
+                end)
+            })
+        )) as $rules
+        | if ($rules | length) > 0 then {"rules": $rules} else {} end
+      ))
     }
   end
-' > "$tmp_cfg"
+JQ_PROGRAM
+}
+
+write_sing_box_config() {
+  local public_listen tmp_cfg vpngate_front_protocol vpngate_users_json vpngate_vless_users_json vpngate_hy2_users_json vpngate_anytls_users_json vpngate_ss2022_users_json vpngate_argo_users_json vpngate_outbounds_json vpngate_rules_json chain_profiles_json jq_program
+
+  install_sing_box
+  disable_legacy_protocol_services
+
+  if ! sing_box_has_enabled_inbound; then
+    svc_disable_now "$SING_BOX_SERVICE" >/dev/null 2>&1 || true
+    rm -f "$SING_BOX_CFG"
+    return 0
+  fi
+
+  ensure_dual_stack_ipv6_bind
+  public_listen="$(public_sing_box_listen_addr)"
+  mkdir -p "$SING_BOX_DIR"
+  tmp_cfg="$(mktemp)"
+  vpngate_front_protocol="vless"
+  vpngate_users_json="[]"
+  vpngate_vless_users_json="[]"
+  vpngate_hy2_users_json="[]"
+  vpngate_anytls_users_json="[]"
+  vpngate_ss2022_users_json="[]"
+  vpngate_argo_users_json="[]"
+  vpngate_outbounds_json="[]"
+  vpngate_rules_json="[]"
+  chain_profiles_json="$(chain_profiles_json)"
+  if has_vpngate_install; then
+    vpngate_front_protocol="$("$VPNGATE_SCRIPT" front-protocol 2>/dev/null || printf 'vless')"
+    if ! vpngate_users_json="$("$VPNGATE_SCRIPT" emit-singbox-users --ss2022-cipher "${SS2022_CIPHER:-2022-blake3-aes-256-gcm}" 2>/dev/null)"; then
+      vpngate_users_json="$("$VPNGATE_SCRIPT" emit-singbox-users)"
+    fi
+    case "$vpngate_front_protocol" in
+      hy2) vpngate_hy2_users_json="$vpngate_users_json" ;;
+      anytls) vpngate_anytls_users_json="$vpngate_users_json" ;;
+      ss2022) vpngate_ss2022_users_json="$vpngate_users_json" ;;
+      argo) vpngate_argo_users_json="$vpngate_users_json" ;;
+      *) vpngate_vless_users_json="$vpngate_users_json" ;;
+    esac
+    vpngate_outbounds_json="$("$VPNGATE_SCRIPT" emit-singbox-outbounds)"
+    vpngate_rules_json="$("$VPNGATE_SCRIPT" emit-singbox-rules)"
+  fi
+  if [[ "${SS2022_ENABLED:-0}" == "1" ]]; then
+    ensure_ss2022_origin_user
+  fi
+
+  local jq_program
+  jq_program="$(sing_box_config_jq_program)"
+  jq -n \
+    --arg domain "${DOMAIN:-}" \
+    --arg uuid "${UUID:-}" \
+    --arg private_key "${PRIVATE_KEY:-}" \
+    --arg public_key "${PUBLIC_KEY:-}" \
+    --arg short_id "${SHORT_ID:-}" \
+    --arg vless_sni "${VLESS_SNI:-${DOMAIN:-}}" \
+    --arg vless_flow "${VLESS_FLOW:-}" \
+    --arg vless_handshake_server "${VLESS_HANDSHAKE_SERVER:-127.0.0.1}" \
+    --arg vless_handshake_port "${VLESS_HANDSHAKE_PORT:-${TARGET_PORT:-$DEFAULT_TARGET_PORT}}" \
+    --arg target_port "${TARGET_PORT:-$DEFAULT_TARGET_PORT}" \
+    --arg cert_path "${SSL_DIR}/fullchain.cer" \
+    --arg key_path "${SSL_DIR}/private.key" \
+    --arg hy2_enabled "${HY2_ENABLED:-0}" \
+    --arg hy2_port "${HY2_PORT:-}" \
+    --arg hy2_password "${HY2_PASSWORD:-}" \
+    --arg hy2_tls_sni "${HY2_TLS_SNI:-${DOMAIN:-}}" \
+    --arg hy2_obfs_enabled "${HY2_OBFS_ENABLED:-0}" \
+    --arg hy2_obfs_password "${HY2_OBFS_PASSWORD:-}" \
+    --arg anytls_enabled "${ANYTLS_ENABLED:-0}" \
+    --arg anytls_port "${ANYTLS_PORT:-}" \
+    --arg anytls_password "${ANYTLS_PASSWORD:-}" \
+    --arg anytls_tls_sni "${ANYTLS_TLS_SNI:-${DOMAIN:-}}" \
+    --arg ss2022_enabled "${SS2022_ENABLED:-0}" \
+    --arg ss2022_port "${SS2022_PORT:-}" \
+    --arg ss2022_cipher "${SS2022_CIPHER:-}" \
+    --arg ss2022_password "${SS2022_PASSWORD:-}" \
+    --arg ss2022_origin_user "${SS2022_ORIGIN_USER:-origin}" \
+    --arg ss2022_origin_password "${SS2022_ORIGIN_PASSWORD:-}" \
+    --arg argo_enabled "${ARGO_ENABLED:-0}" \
+    --arg argo_local_port "${ARGO_LOCAL_PORT:-}" \
+    --arg argo_uuid "${ARGO_UUID:-}" \
+    --arg argo_ws_path "${ARGO_WS_PATH:-}" \
+    --arg public_listen "$public_listen" \
+    --argjson vpngate_vless_users "$vpngate_vless_users_json" \
+    --argjson vpngate_hy2_users "$vpngate_hy2_users_json" \
+    --argjson vpngate_anytls_users "$vpngate_anytls_users_json" \
+    --argjson vpngate_ss2022_users "$vpngate_ss2022_users_json" \
+    --argjson vpngate_argo_users "$vpngate_argo_users_json" \
+    --argjson vpngate_outbounds "$vpngate_outbounds_json" \
+    --argjson vpngate_rules "$vpngate_rules_json" \
+    --argjson chain_profiles "$chain_profiles_json" \
+    "$jq_program" > "$tmp_cfg"
 
   "$SING_BOX_BIN" check -c "$tmp_cfg"
   install -m 0600 "$tmp_cfg" "$SING_BOX_CFG"
@@ -2525,9 +5305,15 @@ write_sing_box_config() {
 
   write_sing_box_service
   write_sing_box_service_tuning
-  systemctl daemon-reload
-  systemctl enable "$SING_BOX_SERVICE" >/dev/null 2>&1 || true
-  systemctl restart "$SING_BOX_SERVICE"
+  svc_daemon_reload
+  svc_enable "$SING_BOX_SERVICE" >/dev/null 2>&1 || true
+  svc_restart "$SING_BOX_SERVICE"
+  sleep 1
+  if ! svc_is_active "$SING_BOX_SERVICE"; then
+    red "sing-box 启动后未保持 active，拒绝把安装标记为成功。"
+    svc_logs -u "$SING_BOX_SERVICE" --no-pager -n 30 >&2 || true
+    return 1
+  fi
 }
 
 write_xray_config() {
@@ -2580,19 +5366,134 @@ anytls_uri() {
 
 ss2022_uri() {
   local e_label userinfo
+  ensure_ss2022_origin_user
   e_label="$(urlenc "$NODE_NAME_SS2022")"
-  userinfo="$(printf '%s' "${SS2022_CIPHER}:${SS2022_PASSWORD}" | base64 -w 0 | tr '+/' '-_' | tr -d '=')"
+  userinfo="$(printf '%s' "${SS2022_CIPHER}:$(ss2022_client_password)" | base64 -w 0 | tr '+/' '-_' | tr -d '=')"
   printf 'ss://%s@%s:%s#%s' "$userinfo" "$SS2022_SERVER_ADDR" "$SS2022_PORT" "$e_label"
 }
 
 argo_uri() {
-  local e_host e_label e_path e_sni
-  e_sni="$(urlenc "$ARGO_DOMAIN")"
-  e_host="$(urlenc "$ARGO_DOMAIN")"
+  local e_host e_label e_path e_sni sni
+  normalize_argo_edge_server
+  sni="$(argo_client_sni)" || return 1
+  e_sni="$(urlenc "$sni")"
+  e_host="$(urlenc "$sni")"
   e_path="$(urlenc "$ARGO_WS_PATH")"
   e_label="$(urlenc "$NODE_NAME_ARGO")"
   printf 'vless://%s@%s:443?encryption=none&security=tls&sni=%s&fp=%s&insecure=0&allowInsecure=0&type=ws&host=%s&path=%s#%s' \
     "$ARGO_UUID" "$ARGO_EDGE_SERVER" "$e_sni" "$ARGO_CLIENT_FINGERPRINT" "$e_host" "$e_path" "$e_label"
+}
+
+emit_vpngate_uri_nodes() {
+  local protocol argo_sni
+
+  [[ -x "$VPNGATE_SCRIPT" ]] || return 0
+  protocol="$(vpngate_front_protocol)"
+  vpngate_front_protocol_installed "$protocol" || return 0
+  case "$protocol" in
+    hy2)
+      has_hy2_install || return 0
+      "$VPNGATE_SCRIPT" emit-uri \
+        --server "${HY2_SERVER_ADDR:-$DOMAIN}" \
+        --port "$HY2_PORT" \
+        --sni "${HY2_TLS_SNI:-$DOMAIN}" \
+        --hy2-obfs-enabled "${HY2_OBFS_ENABLED:-0}" \
+        --hy2-obfs-password "${HY2_OBFS_PASSWORD:-}"
+      ;;
+    anytls)
+      has_anytls_install || return 0
+      "$VPNGATE_SCRIPT" emit-uri \
+        --server "${ANYTLS_SERVER_ADDR:-$DOMAIN}" \
+        --port "$ANYTLS_PORT" \
+        --sni "${ANYTLS_TLS_SNI:-$DOMAIN}"
+      ;;
+    ss2022)
+      has_ss2022_install || return 0
+      "$VPNGATE_SCRIPT" emit-uri \
+        --server "${SS2022_SERVER_ADDR:-$DOMAIN}" \
+        --port "$SS2022_PORT" \
+        --ss2022-cipher "$SS2022_CIPHER" \
+        --ss2022-server-password "$SS2022_PASSWORD"
+      ;;
+    argo)
+      has_argo_install || return 0
+      ensure_argo_quick_service
+      resolve_argo_domain "0" || true
+      [[ -n "${ARGO_DOMAIN:-}" ]] || return 0
+      normalize_argo_edge_server
+      argo_sni="$(argo_client_sni)" || return 0
+      "$VPNGATE_SCRIPT" emit-uri \
+        --server "$ARGO_EDGE_SERVER" \
+        --port 443 \
+        --sni "$argo_sni" \
+        --host "$argo_sni" \
+        --path "$ARGO_WS_PATH"
+      ;;
+    *)
+      has_vless_install && [[ -n "${DOMAIN:-}" ]] || return 0
+      "$VPNGATE_SCRIPT" emit-uri \
+        --server "$DOMAIN" \
+        --sni "$DOMAIN" \
+        --public-key "$PUBLIC_KEY" \
+        --short-id "$SHORT_ID"
+      ;;
+  esac
+}
+
+emit_vpngate_clash_nodes() {
+  local protocol argo_sni
+
+  [[ -x "$VPNGATE_SCRIPT" ]] || return 0
+  protocol="$(vpngate_front_protocol)"
+  vpngate_front_protocol_installed "$protocol" || return 0
+  case "$protocol" in
+    hy2)
+      has_hy2_install || return 0
+      "$VPNGATE_SCRIPT" emit-clash \
+        --server "${HY2_SERVER_ADDR:-$DOMAIN}" \
+        --port "$HY2_PORT" \
+        --sni "${HY2_TLS_SNI:-$DOMAIN}" \
+        --hy2-obfs-enabled "${HY2_OBFS_ENABLED:-0}" \
+        --hy2-obfs-password "${HY2_OBFS_PASSWORD:-}"
+      ;;
+    anytls)
+      has_anytls_install || return 0
+      "$VPNGATE_SCRIPT" emit-clash \
+        --server "${ANYTLS_SERVER_ADDR:-$DOMAIN}" \
+        --port "$ANYTLS_PORT" \
+        --sni "${ANYTLS_TLS_SNI:-$DOMAIN}"
+      ;;
+    ss2022)
+      has_ss2022_install || return 0
+      "$VPNGATE_SCRIPT" emit-clash \
+        --server "${SS2022_SERVER_ADDR:-$DOMAIN}" \
+        --port "$SS2022_PORT" \
+        --ss2022-cipher "$SS2022_CIPHER" \
+        --ss2022-server-password "$SS2022_PASSWORD"
+      ;;
+    argo)
+      has_argo_install || return 0
+      ensure_argo_quick_service
+      resolve_argo_domain "0" || true
+      [[ -n "${ARGO_DOMAIN:-}" ]] || return 0
+      normalize_argo_edge_server
+      argo_sni="$(argo_client_sni)" || return 0
+      "$VPNGATE_SCRIPT" emit-clash \
+        --server "$ARGO_EDGE_SERVER" \
+        --port 443 \
+        --sni "$argo_sni" \
+        --host "$argo_sni" \
+        --path "$ARGO_WS_PATH"
+      ;;
+    *)
+      has_vless_install && [[ -n "${DOMAIN:-}" ]] || return 0
+      "$VPNGATE_SCRIPT" emit-clash \
+        --server "$DOMAIN" \
+        --sni "$DOMAIN" \
+        --public-key "$PUBLIC_KEY" \
+        --short-id "$SHORT_ID"
+      ;;
+  esac
 }
 
 calc_cert_pin_sha256() {
@@ -2611,14 +5512,37 @@ resolve_hy2_server_addr() {
   HY2_TLS_SNI="$DOMAIN"
 }
 
+print_terminal_qr() {
+  local source_file="$1"
+
+  command -v qrencode >/dev/null 2>&1 || return 0
+  qrencode -t ANSIUTF8 < "$source_file" || true
+}
+
 build_client_files() {
-  local e_sni e_pbk e_sid e_spx e_label server_addr uri
-  server_addr="$(preferred_direct_server_addr || printf '%s\n' "$DOMAIN")"
-  e_sni="$(urlenc "$DOMAIN")"
+  local e_sni e_pbk e_sid e_label server_addr uri flow_query user_flow_json sni node_label
+  sni="${VLESS_SNI:-$DOMAIN}"
+  if [[ -n "${VLESS_SERVER_ADDR:-}" ]]; then
+    server_addr="$VLESS_SERVER_ADDR"
+  elif [[ -n "${DOMAIN:-}" ]]; then
+    server_addr="$(preferred_direct_server_addr || printf '%s\n' "$DOMAIN")"
+  else
+    server_addr="$(detect_public_ipv4 || true)"
+  fi
+  [[ -n "$server_addr" ]] || { red "无法检测 VPS 公网 IPv4，无法生成 VLESS 客户端配置"; return 1; }
+  [[ -n "$sni" ]] || { red "VLESS REALITY SNI 为空，无法生成客户端配置"; return 1; }
+  e_sni="$(urlenc "$sni")"
   e_pbk="$(urlenc "$PUBLIC_KEY")"
   e_sid="$(urlenc "$SHORT_ID")"
-  e_spx="$(urlenc "/")"
-  e_label="$(urlenc "$NODE_NAME_VLESS")"
+  node_label="$NODE_NAME_VLESS"
+  [[ -n "${VLESS_FLOW:-}" ]] && node_label="vless-reality-vision"
+  e_label="$(urlenc "$node_label")"
+  flow_query=""
+  user_flow_json=""
+  if [[ -n "${VLESS_FLOW:-}" ]]; then
+    flow_query="&flow=$(urlenc "$VLESS_FLOW")"
+    user_flow_json=$(printf ',\n                "flow": "%s"' "$VLESS_FLOW")
+  fi
 
   cat > "$CLIENT_JSON" <<EOF
 {
@@ -2633,7 +5557,7 @@ build_client_files() {
             "users": [
               {
                 "id": "$UUID",
-                "encryption": "none"
+                "encryption": "none"${user_flow_json}
               }
             ]
           }
@@ -2644,7 +5568,7 @@ build_client_files() {
         "security": "reality",
         "realitySettings": {
           "fingerprint": "chrome",
-          "serverName": "$DOMAIN",
+          "serverName": "$sni",
           "publicKey": "$PUBLIC_KEY",
           "shortId": "$SHORT_ID",
           "spiderX": "/"
@@ -2655,17 +5579,18 @@ build_client_files() {
 }
 EOF
 
-  uri="vless://${UUID}@${server_addr}:443?encryption=none&security=reality&sni=${e_sni}&fp=chrome&pbk=${e_pbk}&sid=${e_sid}&type=tcp&headerType=none&spx=${e_spx}#${e_label}"
+  uri="vless://${UUID}@${server_addr}:443?encryption=none${flow_query}&security=reality&sni=${e_sni}&fp=chrome&pbk=${e_pbk}&sid=${e_sid}&type=tcp#${e_label}"
 
   cat > "$SHARE_TXT" <<EOF
-domain: $DOMAIN
+sni: $sni
 serverAddress: $server_addr
 uuid: $UUID
 publicKey: $PUBLIC_KEY
 shortId: $SHORT_ID
 transport: tcp
+flow: ${VLESS_FLOW:-none}
 mode: $INSTALL_MODE
-targetPort: $TARGET_PORT
+targetPort: ${VLESS_HANDSHAKE_PORT:-$TARGET_PORT}
 
 === VLESS URI ===
 $uri
@@ -2682,6 +5607,24 @@ EOF
   fi
 }
 
+build_chain_client_files() {
+  local server_addr="" profile="" uri=""
+
+  has_chain_vless_install || {
+    rm -f "$CHAIN_SUB_RAW_TXT" "$CHAIN_SUB_B64_TXT"
+    return 0
+  }
+  server_addr="$(chain_resolve_server_addr || true)"
+  [[ -n "$server_addr" ]] || { red "无法检测中转机公网 IPv4，无法生成链式代理节点"; return 1; }
+
+  : > "$CHAIN_SUB_RAW_TXT"
+  while IFS= read -r profile; do
+    uri="$(chain_profile_vless_uri "$profile" "$server_addr")"
+    printf '%s\n' "$uri" >> "$CHAIN_SUB_RAW_TXT"
+  done < <(chain_profiles_json | jq -c 'sort_by(.listen_port)[]')
+  base64 -w 0 < "$CHAIN_SUB_RAW_TXT" > "$CHAIN_SUB_B64_TXT"
+}
+
 show_node_info() {
   if ! load_state; then
     red "未检测到安装记录"
@@ -2690,6 +5633,9 @@ show_node_info() {
 
   if has_vless_install; then
     build_client_files
+  fi
+  if has_chain_vless_install; then
+    build_chain_client_files
   fi
 
   if has_hy2_install; then
@@ -2719,12 +5665,25 @@ show_node_info() {
   if has_vless_install; then
     echo "[VLESS URL]"
     sed -n '/^=== VLESS URI ===$/ {n;p;}' "$SHARE_TXT"
+    if command -v qrencode >/dev/null 2>&1 && [[ -f "$SUB_RAW_TXT" ]]; then
+      echo
+      echo "----- 节点二维码 -----"
+      print_terminal_qr "$SUB_RAW_TXT"
+    fi
+    echo
+  fi
+
+  if has_chain_vless_install; then
+    echo "[VLESS + Reality + Vision SK5链式代理 URL]"
+    sed '/^[[:space:]]*$/d' "$CHAIN_SUB_RAW_TXT"
+    echo "链式代理节点数: $(chain_profile_count)"
     echo
   fi
 
   if has_hy2_install; then
     echo "[Hysteria2 URL]"
     sed -n '/^=== Hysteria2 URI ===$/ {n;p;}' "$HY2_SHARE_TXT"
+    [[ -f "$HY2_QR_PNG" ]] && echo "节点二维码 PNG: $HY2_QR_PNG"
     echo
   fi
 
@@ -2733,6 +5692,7 @@ show_node_info() {
     if [[ -f "$ANYTLS_SUB_RAW_TXT" ]]; then
       sed -n '1p' "$ANYTLS_SUB_RAW_TXT"
     fi
+    [[ -f "$ANYTLS_QR_PNG" ]] && echo "节点二维码 PNG: $ANYTLS_QR_PNG"
     echo
   fi
 
@@ -2741,6 +5701,7 @@ show_node_info() {
     if [[ -f "$SS2022_SUB_RAW_TXT" ]]; then
       sed -n '1p' "$SS2022_SUB_RAW_TXT"
     fi
+    [[ -f "$SS2022_QR_PNG" ]] && echo "节点二维码 PNG: $SS2022_QR_PNG"
     echo
   fi
 
@@ -2748,6 +5709,7 @@ show_node_info() {
     echo "[Argo / Cloudflare Tunnel URL]"
     if [[ -f "$ARGO_SUB_RAW_TXT" ]]; then
       sed '/^[[:space:]]*$/d' "$ARGO_SUB_RAW_TXT"
+      [[ -f "$ARGO_QR_PNG" ]] && echo "节点二维码 PNG: $ARGO_QR_PNG"
     else
       yellow "暂未获取到 trycloudflare.com 域名，请查看 cloudflared 日志。"
     fi
@@ -2758,6 +5720,7 @@ show_node_info() {
     local sub_url
     sub_url="$(subscription_url)"
     print_subscription_links "$sub_url"
+    [[ -f "$COMBO_QR_PNG" ]] && echo "智能订阅二维码 PNG: $COMBO_QR_PNG"
     echo
     if command -v qrencode >/dev/null 2>&1 && [[ -n "$sub_url" ]]; then
       echo "----- 智能订阅二维码 -----"
@@ -2842,6 +5805,23 @@ ss2022_key_bytes() {
 generate_ss2022_password() {
   select_ss2022_cipher
   SS2022_PASSWORD="$(openssl rand -base64 "$(ss2022_key_bytes)")"
+  generate_ss2022_origin_password
+}
+
+generate_ss2022_origin_password() {
+  SS2022_ORIGIN_PASSWORD="$(openssl rand -base64 "$(ss2022_key_bytes)")"
+}
+
+ensure_ss2022_origin_user() {
+  SS2022_ORIGIN_USER="${SS2022_ORIGIN_USER:-origin}"
+  if [[ -z "${SS2022_ORIGIN_PASSWORD:-}" ]]; then
+    generate_ss2022_origin_password
+  fi
+}
+
+ss2022_client_password() {
+  ensure_ss2022_origin_user
+  printf '%s:%s' "$SS2022_PASSWORD" "$SS2022_ORIGIN_PASSWORD"
 }
 
 resolve_anytls_server_addr() {
@@ -3020,7 +6000,7 @@ install_anytls() {
   install_packages
   install_anytls_core
   save_state
-  install_subscription_service || refresh_subscription_service
+  ensure_subscription_service
   save_state
   disarm_auto_rollback
 
@@ -3052,8 +6032,14 @@ write_ss2022_config() {
 }
 
 build_ss2022_share_files() {
-  local label
+  local label old_origin_user old_origin_password
   resolve_ss2022_server_addr
+  old_origin_user="${SS2022_ORIGIN_USER:-}"
+  old_origin_password="${SS2022_ORIGIN_PASSWORD:-}"
+  ensure_ss2022_origin_user
+  if [[ "$old_origin_user" != "$SS2022_ORIGIN_USER" || "$old_origin_password" != "$SS2022_ORIGIN_PASSWORD" ]]; then
+    save_state
+  fi
   label="$NODE_NAME_SS2022"
 
   cat > "$SS2022_CLIENT_YAML" <<EOF
@@ -3077,7 +6063,7 @@ proxies:
     server: "${SS2022_SERVER_ADDR}"
     port: ${SS2022_PORT}
     cipher: "${SS2022_CIPHER}"
-    password: "${SS2022_PASSWORD}"
+    password: "$(ss2022_client_password)"
     udp: true
     tfo: true
     ip-version: ipv4-prefer
@@ -3101,7 +6087,7 @@ domain: $DOMAIN
 serverAddress: ${SS2022_SERVER_ADDR}
 serverPort: ${SS2022_PORT}
 cipher: ${SS2022_CIPHER}
-password: ${SS2022_PASSWORD}
+password: $(ss2022_client_password)
 client: mihomo / Clash Meta compatible
 uri: $(ss2022_uri)
 note: 需要放行 TCP/UDP ${SS2022_PORT}，域名应直连服务器 IP（Cloudflare DNS-only/灰云），不能走橙云代理。
@@ -3147,7 +6133,7 @@ install_ss2022() {
   install_packages
   install_ss2022_core
   save_state
-  install_subscription_service || refresh_subscription_service
+  ensure_subscription_service
   save_state
   disarm_auto_rollback
 
@@ -3179,15 +6165,14 @@ write_hysteria2_config() {
 }
 
 build_hysteria2_share_files() {
-  local e_auth e_label e_obfs_pass e_sni nohop_uri uri pin_sha256 pubkey_pin_sha256
+  local e_auth e_label e_obfs_pass e_sni nohop_uri uri pin_sha256
   resolve_hy2_server_addr
   pin_sha256="$(calc_cert_pin_sha256)"
-  pubkey_pin_sha256="$(calc_cert_public_key_pin_sha256)"
   e_auth="$(urlenc "$HY2_PASSWORD")"
   e_sni="$(urlenc "$HY2_TLS_SNI")"
   e_label="$(urlenc "$NODE_NAME_HY2")"
-  uri="hysteria2://${e_auth}@${HY2_SERVER_ADDR}:${HY2_PORT},${HY2_PORT_RANGE}/?insecure=1&sni=${e_sni}&alpn=h3"
-  nohop_uri="hysteria2://${e_auth}@${HY2_SERVER_ADDR}:${HY2_PORT}/?insecure=1&sni=${e_sni}&alpn=h3"
+  uri="hysteria2://${e_auth}@${HY2_SERVER_ADDR}:${HY2_PORT},${HY2_PORT_RANGE}/?insecure=0&sni=${e_sni}&alpn=h3"
+  nohop_uri="hysteria2://${e_auth}@${HY2_SERVER_ADDR}:${HY2_PORT}/?insecure=0&sni=${e_sni}&alpn=h3"
   if [[ "${HY2_OBFS_ENABLED:-0}" == "1" ]]; then
     e_obfs_pass="$(urlenc "$HY2_OBFS_PASSWORD")"
     uri="${uri}&obfs=salamander&obfs-password=${e_obfs_pass}"
@@ -3204,7 +6189,7 @@ bandwidth:
   down: ${HY2_CLIENT_DOWN_MBPS} mbps
 tls:
   sni: ${HY2_TLS_SNI}
-  insecure: true
+  insecure: false
 quic:
   initStreamReceiveWindow: 16777216
   maxStreamReceiveWindow: 16777216
@@ -3238,7 +6223,7 @@ bandwidth:
   down: ${HY2_CLIENT_DOWN_MBPS} mbps
 tls:
   sni: ${HY2_TLS_SNI}
-  insecure: true
+  insecure: false
   # pinSHA256: ${pin_sha256}
 quic:
   initStreamReceiveWindow: 16777216
@@ -3279,7 +6264,7 @@ EOF
       "tls": {
         "enabled": true,
         "server_name": "${HY2_TLS_SNI}",
-        "insecure": true,
+        "insecure": false,
         "alpn": [
           "h3"
         ]
@@ -3306,7 +6291,7 @@ auth: $HY2_PASSWORD
 obfs: $( [[ "${HY2_OBFS_ENABLED:-0}" == "1" ]] && echo "salamander" || echo "off" )
 obfsPassword: $( [[ "${HY2_OBFS_ENABLED:-0}" == "1" ]] && echo "$HY2_OBFS_PASSWORD" || echo "-" )
 masqueradeUrl: ${HY2_MASQUERADE_URL}
-tlsInsecure: true
+tlsInsecure: false
 clientBandwidth: up ${HY2_CLIENT_UP_MBPS} Mbps / down ${HY2_CLIENT_DOWN_MBPS} Mbps
 serverBandwidth: unset
 firewallRequired: allow UDP ${HY2_PORT}
@@ -3347,6 +6332,13 @@ write_uri_subscription_raw() {
     build_client_files
     if [[ -f "$SUB_RAW_TXT" ]]; then
       sed '/^[[:space:]]*$/d' "$SUB_RAW_TXT" >> "$out_file"
+    fi
+  fi
+
+  if has_chain_vless_install; then
+    build_chain_client_files
+    if [[ -f "$CHAIN_SUB_RAW_TXT" ]]; then
+      sed '/^[[:space:]]*$/d' "$CHAIN_SUB_RAW_TXT" >> "$out_file"
     fi
   fi
 
@@ -3391,6 +6383,10 @@ write_uri_subscription_raw() {
     fi
   fi
 
+  if has_vpngate_install; then
+    emit_vpngate_uri_nodes >> "$out_file"
+  fi
+
   [[ -s "$out_file" ]]
 }
 
@@ -3410,7 +6406,7 @@ append_clash_stable_proxy_names() {
 
 build_subscription_clash_yaml() {
   local proxies=()
-  local name
+  local name argo_sni
 
   mkdir -p "$SUBSCRIPTION_DIR"
 
@@ -3478,7 +6474,7 @@ EOF
     up: $(yaml_quote "${HY2_CLIENT_UP_MBPS} Mbps")
     down: $(yaml_quote "${HY2_CLIENT_DOWN_MBPS} Mbps")
     sni: $(yaml_quote "$HY2_TLS_SNI")
-    skip-cert-verify: true
+    skip-cert-verify: false
     udp: true
     ip-version: ipv4-prefer
     alpn:
@@ -3520,7 +6516,7 @@ EOF
     server: $(yaml_quote "$SS2022_SERVER_ADDR")
     port: ${SS2022_PORT}
     cipher: $(yaml_quote "$SS2022_CIPHER")
-    password: $(yaml_quote "$SS2022_PASSWORD")
+    password: $(yaml_quote "$(ss2022_client_password)")
     udp: true
     tfo: true
     ip-version: ipv4-prefer
@@ -3531,6 +6527,8 @@ EOF
     ensure_argo_quick_service
     resolve_argo_domain "0" || true
     if [[ -n "${ARGO_DOMAIN:-}" ]]; then
+      normalize_argo_edge_server
+      argo_sni="$(argo_client_sni)" || return 0
       name="$NODE_NAME_ARGO"
       proxies+=("$name")
       cat >> "$SUB_CLASH_YAML" <<EOF
@@ -3544,15 +6542,22 @@ EOF
     tls: true
     udp: true
     ip-version: ipv4-prefer
-    servername: $(yaml_quote "$ARGO_DOMAIN")
+    servername: $(yaml_quote "$argo_sni")
     client-fingerprint: $(yaml_quote "$ARGO_CLIENT_FINGERPRINT")
     skip-cert-verify: false
     ws-opts:
       path: $(yaml_quote "$ARGO_WS_PATH")
       headers:
-        Host: $(yaml_quote "$ARGO_DOMAIN")
+        Host: $(yaml_quote "$argo_sni")
 EOF
     fi
+  fi
+
+  if has_vpngate_install && vpngate_front_protocol_installed "$(vpngate_front_protocol)"; then
+    while IFS= read -r name; do
+      [[ -n "$name" ]] && proxies+=("$name")
+    done < <("$VPNGATE_SCRIPT" names)
+    emit_vpngate_clash_nodes >> "$SUB_CLASH_YAML"
   fi
 
   if [[ "${#proxies[@]}" -eq 0 ]]; then
@@ -3579,7 +6584,7 @@ EOF
 
 build_subscription_clash_stable_yaml() {
   local proxies=()
-  local name
+  local name argo_sni
 
   mkdir -p "$SUBSCRIPTION_DIR"
   rm -f "$SUB_CLASH_STABLE_YAML"
@@ -3615,6 +6620,8 @@ EOF
     ensure_argo_quick_service
     resolve_argo_domain "0" || true
     if [[ -n "${ARGO_DOMAIN:-}" ]]; then
+      normalize_argo_edge_server
+      argo_sni="$(argo_client_sni)" || return 0
       name="$NODE_NAME_ARGO"
       proxies+=("$name")
       cat >> "$SUB_CLASH_STABLE_YAML" <<EOF
@@ -3628,13 +6635,13 @@ EOF
     tls: true
     udp: true
     ip-version: ipv4-prefer
-    servername: $(yaml_quote "$ARGO_DOMAIN")
+    servername: $(yaml_quote "$argo_sni")
     client-fingerprint: $(yaml_quote "$ARGO_CLIENT_FINGERPRINT")
     skip-cert-verify: false
     ws-opts:
       path: $(yaml_quote "$ARGO_WS_PATH")
       headers:
-        Host: $(yaml_quote "$ARGO_DOMAIN")
+        Host: $(yaml_quote "$argo_sni")
 EOF
     fi
   fi
@@ -3704,6 +6711,7 @@ import argparse
 import http.server
 import pathlib
 import socket
+import shutil
 import subprocess
 import ssl
 import threading
@@ -3736,7 +6744,34 @@ BASE64_UA = ("v2ray", "v2rayn", "streisand", "nekobox", "hiddify")
 BROWSER_UA = ("mozilla", "chrome", "safari", "firefox", "edge", "edg/", "opera")
 
 
-class DualStackThreadingHTTPServer(http.server.ThreadingHTTPServer):
+class LimitedThreadingHTTPServer(http.server.ThreadingHTTPServer):
+    daemon_threads = True
+    request_queue_size = 64
+    connection_slots = threading.BoundedSemaphore(64)
+
+    def get_request(self):
+        request, client_address = super().get_request()
+        request.settimeout(15)
+        return request, client_address
+
+    def process_request(self, request, client_address):
+        if not self.connection_slots.acquire(blocking=False):
+            request.close()
+            return
+        try:
+            super().process_request(request, client_address)
+        except Exception:
+            self.connection_slots.release()
+            raise
+
+    def process_request_thread(self, request, client_address):
+        try:
+            super().process_request_thread(request, client_address)
+        finally:
+            self.connection_slots.release()
+
+
+class DualStackThreadingHTTPServer(LimitedThreadingHTTPServer):
     address_family = socket.AF_INET6
 
     def server_bind(self):
@@ -3775,14 +6810,17 @@ class SubscriptionHandler(http.server.BaseHTTPRequestHandler):
 
         filename, content_type = TARGETS.get(target, TARGETS["base64"])
         file_path = self.root / filename
-        if target in ("clash", "clash-verge", "clash-compatible") and not file_path.is_file():
-            filename, content_type = TARGETS["clash-full"]
-            file_path = self.root / filename
-        if not file_path.is_file():
+        try:
+            if target in ("clash", "clash-verge", "clash-compatible") and not file_path.is_file():
+                filename, content_type = TARGETS["clash-full"]
+                file_path = self.root / filename
+            if not file_path.is_file():
+                self.send_error(404)
+                return
+            data = file_path.read_bytes()
+        except OSError:
             self.send_error(404)
             return
-
-        data = file_path.read_bytes()
         self.send_response(200)
         self.send_header("Content-Type", content_type)
         self.send_header("Cache-Control", "no-store")
@@ -3801,7 +6839,8 @@ class SubscriptionHandler(http.server.BaseHTTPRequestHandler):
             self.last_refresh = now
             try:
                 subprocess.run(
-                    ["/bin/bash", self.refresh_script, "--refresh-argo-subscription", "request"],
+                    [shutil.which("bash") or "/bin/bash", self.refresh_script,
+                     "--refresh-argo-subscription", "request"],
                     stdout=subprocess.DEVNULL,
                     stderr=subprocess.DEVNULL,
                     timeout=10,
@@ -3831,9 +6870,9 @@ def make_http_server(host, port):
             return DualStackThreadingHTTPServer((host, port), SubscriptionHandler)
         except OSError:
             if host == "::":
-                return http.server.ThreadingHTTPServer(("0.0.0.0", port), SubscriptionHandler)
+                return LimitedThreadingHTTPServer(("0.0.0.0", port), SubscriptionHandler)
             raise
-    return http.server.ThreadingHTTPServer((host, port), SubscriptionHandler)
+    return LimitedThreadingHTTPServer((host, port), SubscriptionHandler)
 
 
 def main():
@@ -3866,18 +6905,34 @@ PY
   chmod 0755 "$SUB_SERVER_SCRIPT"
 }
 
+prepare_subscription_permissions() {
+  if acct_ensure_group_created "$SUB_SERVICE_GROUP"; then
+    SUB_SERVICE_GROUP_CREATED="1"
+  fi
+  if acct_ensure_user_created "$SUB_SERVICE_USER" "$SUB_SERVICE_GROUP" /nonexistent; then
+    SUB_SERVICE_USER_CREATED="1"
+  fi
+  state_dir_allow_service_traversal
+  chown -R "root:${SUB_SERVICE_GROUP}" "$SUBSCRIPTION_DIR"
+  find "$SUBSCRIPTION_DIR" -type d -exec chmod 0750 {} +
+  find "$SUBSCRIPTION_DIR" -type f -exec chmod 0640 {} +
+  chown "root:${SUB_SERVICE_GROUP}" "$SSL_DIR" "$SSL_DIR/fullchain.cer" "$SSL_DIR/private.key"
+  chmod 0750 "$SSL_DIR"
+  chmod 0644 "$SSL_DIR/fullchain.cer"
+  chmod 0640 "$SSL_DIR/private.key"
+}
+
 write_subscription_service() {
-  local argo_after="" argo_prestart="" argo_wants="" refresh_args=""
+  svc_require_units || return 1
+  local argo_after="" argo_wants=""
 
   if has_argo_install; then
-    install_self_script || true
+    install_self_script
     argo_after=" ${ARGO_SERVICE}"
     argo_wants=" ${ARGO_SERVICE}"
-    argo_prestart="ExecStartPre=-/bin/bash ${INSTALL_SCRIPT} --refresh-argo-subscription request"
-    refresh_args=" --refresh-script ${INSTALL_SCRIPT} --refresh-ttl 15"
   fi
 
-  cat > "/etc/systemd/system/${SUB_SERVICE}" <<EOF
+  cat > "${UNIT_DIR}/${SUB_SERVICE}" <<EOF
 [Unit]
 Description=${APP_NAME} smart subscription service
 After=network-online.target${argo_after}
@@ -3885,10 +6940,31 @@ Wants=network-online.target${argo_wants}
 
 [Service]
 Type=simple
-${argo_prestart}
-ExecStart=/usr/bin/python3 ${SUB_SERVER_SCRIPT} --host :: --port ${SUB_PORT} --path ${SUB_PATH} --dir ${SUBSCRIPTION_DIR} --cert ${SSL_DIR}/fullchain.cer --key ${SSL_DIR}/private.key${refresh_args}
+User=${SUB_SERVICE_USER}
+Group=${SUB_SERVICE_GROUP}
+UMask=0027
+ExecStart=${PYTHON_BIN} ${SUB_SERVER_SCRIPT} --host :: --port ${SUB_PORT} --path ${SUB_PATH} --dir ${SUBSCRIPTION_DIR} --cert ${SSL_DIR}/fullchain.cer --key ${SSL_DIR}/private.key
 Restart=on-failure
 RestartSec=5s
+NoNewPrivileges=true
+PrivateTmp=true
+PrivateDevices=true
+ProtectHome=true
+ProtectSystem=strict
+ProtectControlGroups=true
+ProtectKernelModules=true
+ProtectKernelTunables=true
+ProtectKernelLogs=true
+CapabilityBoundingSet=
+LockPersonality=true
+MemoryDenyWriteExecute=true
+RestrictRealtime=true
+RestrictSUIDSGID=true
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+SystemCallArchitectures=native
+TasksMax=128
+MemoryMax=256M
+ReadOnlyPaths=${SUB_SERVER_SCRIPT} ${SUBSCRIPTION_DIR} ${SSL_DIR}
 
 [Install]
 WantedBy=multi-user.target
@@ -3912,10 +6988,10 @@ build_subscription_payload_files() {
 install_subscription_service() {
   if ! cert_matches_domain || ! cert_is_currently_valid; then
     yellow "订阅服务需要可用域名证书，已跳过 HTTPS 订阅服务。"
-    return 1
+    return 0
   fi
 
-  systemctl stop "$SUB_SERVICE" >/dev/null 2>&1 || true
+  svc_stop "$SUB_SERVICE" >/dev/null 2>&1 || true
   ensure_dual_stack_ipv6_bind
 
   if [[ -z "${SUB_PORT:-}" ]]; then
@@ -3933,13 +7009,42 @@ install_subscription_service() {
   if ! build_subscription_payload_files; then
     yellow "当前没有可发布的订阅内容，已跳过 HTTPS 订阅服务。"
     SUB_ENABLED="0"
-    return 1
+    return 0
   fi
   write_subscription_server_script
+  prepare_subscription_permissions
   write_subscription_service
-  systemctl daemon-reload
-  systemctl enable "$SUB_SERVICE" >/dev/null 2>&1 || true
-  systemctl restart "$SUB_SERVICE"
+  svc_daemon_reload
+  svc_enable "$SUB_SERVICE" >/dev/null 2>&1 || true
+  svc_restart "$SUB_SERVICE"
+  sleep 1
+  verify_subscription_service
+}
+
+ensure_subscription_service() {
+  if has_subscription_service; then
+    refresh_subscription_service
+  else
+    install_subscription_service
+  fi
+}
+
+verify_subscription_service() {
+  if ! has_subscription_service; then
+    return 0
+  fi
+  if ! svc_is_active "$SUB_SERVICE"; then
+    red "订阅服务启动后未保持 active。"
+    svc_logs -u "$SUB_SERVICE" --no-pager -n 30 >&2 || true
+    return 1
+  fi
+  if ! curl --proto '=https' --proto-redir '=https' --tlsv1.2 -fsS --max-time 15 \
+    --resolve "${DOMAIN}:${SUB_PORT}:127.0.0.1" \
+    -o /dev/null "https://${DOMAIN}:${SUB_PORT}/${SUB_PATH}?target=raw"; then
+    red "订阅服务本机 HTTPS 健康检查失败。"
+    svc_logs -u "$SUB_SERVICE" --no-pager -n 30 >&2 || true
+    return 1
+  fi
 }
 
 refresh_subscription_service() {
@@ -3950,14 +7055,16 @@ refresh_subscription_service() {
 
   if build_subscription_payload_files; then
     write_subscription_server_script
+    prepare_subscription_permissions
     write_subscription_service
-    systemctl daemon-reload
-    systemctl enable "$SUB_SERVICE" >/dev/null 2>&1 || true
-    systemctl restart "$SUB_SERVICE" >/dev/null 2>&1 || true
+    svc_daemon_reload
+    svc_enable "$SUB_SERVICE" >/dev/null 2>&1 || true
+    svc_restart "$SUB_SERVICE"
     build_combined_subscription_files || true
+    verify_subscription_service
   else
     yellow "已无可用节点，关闭智能订阅服务。"
-    systemctl disable --now "$SUB_SERVICE" >/dev/null 2>&1 || true
+    svc_disable_now "$SUB_SERVICE" >/dev/null 2>&1 || true
     rm -rf "$SUBSCRIPTION_DIR"
     SUB_ENABLED="0"
     SUB_PORT=""
@@ -3968,62 +7075,58 @@ refresh_subscription_service() {
 }
 
 detect_cloudflared_asset() {
-  local arch release_json asset names
-  release_json="$1"
-  arch="$(uname -m)"
-
-  case "$arch" in
-    x86_64|amd64)
-      asset="cloudflared-linux-amd64"
-      ;;
-    aarch64|arm64)
-      asset="cloudflared-linux-arm64"
-      ;;
-    armv7l|armv7|armv6l|armv6)
-      asset="cloudflared-linux-arm"
-      ;;
-    i386|i686)
-      asset="cloudflared-linux-386"
-      ;;
-    *)
-      red "cloudflared 暂未适配当前 CPU 架构: $arch"
-      return 1
-      ;;
-  esac
-
-  names="$(printf '%s' "$release_json" | jq -r '.assets[].name')"
-  if ! printf '%s\n' "$names" | grep -Fxq "$asset"; then
-    red "未找到 cloudflared release 资产: ${asset}"
-    return 1
-  fi
-
+  local info asset expected
+  info="$(cloudflared_asset_info)" || return 1
+  read -r asset expected <<< "$info"
   printf '%s' "$asset"
 }
 
 install_cloudflared_binary() {
-  local tag asset tmp_dir url release_json
+  local asset tmp_dir url info expected pending version_line help_output
 
-  if [[ -x "$CLOUDFLARED_BIN" ]]; then
-    "$CLOUDFLARED_BIN" version | head -n 1 || true
+  if [[ "${CLOUDFLARED_BINARY_VERIFIED:-0}" == "1" && -x "$CLOUDFLARED_BIN" ]]; then
     return 0
   fi
 
-  release_json="$(github_api_json "$CLOUDFLARED_GITHUB_API" "cloudflared release API")" || return 1
-  tag="$(printf '%s' "$release_json" | jq -r '.tag_name // empty')"
-  if [[ -z "$tag" || "$tag" == "null" ]]; then
-    red "无法获取 cloudflared 最新版本"
+  info="$(cloudflared_asset_info)" || {
+    red "当前架构不受支持，或自定义 CLOUDFLARED_VERSION 时未提供 CLOUDFLARED_SHA256。"
+    return 1
+  }
+  read -r asset expected <<< "$info"
+  tmp_dir="$(mktemp -d)"
+  url="https://github.com/cloudflare/cloudflared/releases/download/${CLOUDFLARED_VERSION}/${asset}"
+
+  yellow "正在下载并校验 cloudflared ${CLOUDFLARED_VERSION}: ${asset}"
+  if ! curl_fsSL "$url" -o "${tmp_dir}/cloudflared" \
+    || ! verify_sha256 "${tmp_dir}/cloudflared" "$expected" "cloudflared ${CLOUDFLARED_VERSION}"; then
+    rm -rf "$tmp_dir"
+    return 1
+  fi
+  chmod 0755 "${tmp_dir}/cloudflared"
+  version_line="$("${tmp_dir}/cloudflared" version | head -n 1 || true)"
+  [[ "$version_line" == *"${CLOUDFLARED_VERSION}"* ]] || {
+    rm -rf "$tmp_dir"
+    red "cloudflared 二进制版本与固定版本不一致。"
+    return 1
+  }
+  help_output="$("${tmp_dir}/cloudflared" tunnel run --help 2>&1 || true)"
+  grep -F -- "--token-file" <<< "$help_output" >/dev/null || {
+    rm -rf "$tmp_dir"
+    red "cloudflared 缺少所需的 --token-file 支持。"
+    return 1
+  }
+  pending="${CLOUDFLARED_BIN}.new.$$"
+  [[ ! -e "$pending" && ! -L "$pending" ]] || { rm -rf "$tmp_dir"; red "cloudflared 暂存路径冲突"; return 1; }
+  if ! (
+    trap 'rm -f -- "$pending"; rm -rf -- "$tmp_dir"' EXIT INT TERM HUP
+    install -m 0755 "${tmp_dir}/cloudflared" "$pending"
+    mv -Tf "$pending" "$CLOUDFLARED_BIN"
+  ); then
+    red "cloudflared 原子安装失败。"
     return 1
   fi
 
-  asset="$(detect_cloudflared_asset "$release_json")"
-  tmp_dir="$(mktemp -d)"
-  url="https://github.com/cloudflare/cloudflared/releases/download/${tag}/${asset}"
-
-  yellow "正在下载 cloudflared ${tag}: ${asset}"
-  curl_fsSL "$url" -o "${tmp_dir}/cloudflared"
-  install -m 0755 "${tmp_dir}/cloudflared" "$CLOUDFLARED_BIN"
-  rm -rf "$tmp_dir"
-
+  CLOUDFLARED_BINARY_VERIFIED="1"
   "$CLOUDFLARED_BIN" version | head -n 1 || true
 }
 
@@ -4047,64 +7150,12 @@ generate_argo_identity() {
 }
 
 prompt_argo_tunnel_config() {
-  local choice token
-
-  normalize_argo_tunnel_state
-
-  echo
-  echo "Argo 隧道模式："
-  echo "1) Cloudflare Named Tunnel（固定域名，推荐）"
-  echo "2) Quick Tunnel（免账号，trycloudflare.com 重启可能变化）"
-  read -r -p "请选择 [默认: 1]: " choice
-  choice="${choice:-1}"
-
-  case "$choice" in
-    2)
-      ARGO_TUNNEL_MODE="quick"
-      ARGO_FIXED_DOMAIN=""
-      ARGO_TUNNEL_TOKEN=""
-      ARGO_DOMAIN=""
-      return 0
-      ;;
-    1|"")
-      ARGO_TUNNEL_MODE="named"
-      ;;
-    *)
-      yellow "无效选项，按固定 Named Tunnel 处理。"
-      ARGO_TUNNEL_MODE="named"
-      ;;
-  esac
-
-  ARGO_FIXED_DOMAIN="$(normalize_argo_host "$DOMAIN")"
-  if [[ -z "$ARGO_FIXED_DOMAIN" ]]; then
-    red "固定 Argo 域名为空，请先输入有效域名。"
-    return 1
-  fi
-  ARGO_DOMAIN="$ARGO_FIXED_DOMAIN"
-
-  if [[ -z "${ARGO_LOCAL_PORT:-}" ]]; then
-    pick_argo_local_port "$ARGO_NAMED_DEFAULT_LOCAL_PORT"
-  fi
-
-  echo
-  yellow "固定 Argo 将直接使用开头输入的域名：${ARGO_FIXED_DOMAIN}"
-  yellow "请在 Cloudflare Zero Trust 的 Tunnel 里添加 Public Hostname：${ARGO_FIXED_DOMAIN}"
-  yellow "Public Hostname 的 Service 填：http://localhost:${ARGO_LOCAL_PORT}"
-
-  if [[ -n "${ARGO_TUNNEL_TOKEN:-}" ]]; then
-    read -r -s -p "Cloudflare Tunnel Token [已保存，回车沿用]: " token
-    echo
-    token="${token:-$ARGO_TUNNEL_TOKEN}"
-  else
-    read -r -s -p "Cloudflare Tunnel Token: " token
-    echo
-  fi
-  if [[ -z "$token" ]]; then
-    red "固定 Named Tunnel 必须填写 Cloudflare Tunnel Token。"
-    return 1
-  fi
-
-  ARGO_TUNNEL_TOKEN="$token"
+  ARGO_TUNNEL_MODE="quick"
+  ARGO_FIXED_DOMAIN=""
+  ARGO_TUNNEL_TOKEN=""
+  ARGO_DOMAIN=""
+  normalize_argo_tuning
+  yellow "Argo：使用 Cloudflare Quick Tunnel（免账号，trycloudflare.com 重启可能变化）。"
 }
 
 normalize_argo_tuning() {
@@ -4120,11 +7171,13 @@ normalize_argo_tuning() {
 }
 
 wait_tcp_endpoint() {
-  local attempts="${3:-45}" host="${1:-}" i port="${2:-}"
+  local attempts="${3:-45}" host="${1:-}" port="${2:-}"
 
   [[ -n "$host" && -n "$port" ]] || return 1
 
-  for i in $(seq 1 "$attempts"); do
+  for _ in $(seq 1 "$attempts"); do
+    # $1 and $2 intentionally belong to the inner Bash process.
+    # shellcheck disable=SC2016
     if timeout 1 bash -c ':</dev/tcp/"$1"/"$2"' _ "$host" "$port" >/dev/null 2>&1; then
       return 0
     fi
@@ -4134,13 +7187,36 @@ wait_tcp_endpoint() {
   return 1
 }
 
+systemd_supports_credentials() {
+  # Kept as a named wrapper because the Argo Named Tunnel path relies on
+  # LoadCredential, which only exists on systemd >= 247.
+  svc_supports_credentials
+}
+
 write_argo_service() {
-  local description edge_arg="" exec_start
+  svc_require_units || return 1
+  local description edge_arg="" exec_start credential_directive="" token_tmp=""
   normalize_argo_tuning
   normalize_argo_tunnel_state
-  mkdir -p "$STATE_DIR"
+  if argo_is_named_tunnel && ! systemd_supports_credentials; then
+    red "Named Argo 需要 systemd 247 或更高版本，以安全使用 LoadCredential。"
+    red "当前系统不支持安全凭据传递，已拒绝安装/切换；不会降级为命令行 Token 或普通环境变量。"
+    return 1
+  fi
+  install -d -m 0700 "$STATE_DIR"
+  if acct_ensure_group_created "$ARGO_SERVICE_GROUP"; then
+    ARGO_SERVICE_GROUP_CREATED="1"
+  fi
+  if acct_ensure_user_created "$ARGO_SERVICE_USER" "$ARGO_SERVICE_GROUP" "$ARGO_STATE_DIR"; then
+    ARGO_SERVICE_USER_CREATED="1"
+  fi
+  # systemd opens StandardOutput=/StandardError= paths before the service's
+  # StateDirectory is guaranteed to be available. Pre-create the private state
+  # directory so append:${ARGO_BOOT_LOG} cannot fail with status 209/STDOUT.
+  install -d -m 0700 -o "$ARGO_SERVICE_USER" -g "$ARGO_SERVICE_GROUP" "$ARGO_STATE_DIR"
   rm -f "${STATE_DIR}/argo.env"
-  install_self_script || true
+  rm -f "$ARGO_TOKEN_FILE"
+  install_self_script
 
   if [[ "${ARGO_EDGE_IP_VERSION:-auto}" != "auto" ]]; then
     edge_arg=" --edge-ip-version ${ARGO_EDGE_IP_VERSION}"
@@ -4148,13 +7224,18 @@ write_argo_service() {
 
   if argo_is_named_tunnel; then
     description="${APP_NAME} Cloudflare Named Tunnel"
-    exec_start="${CLOUDFLARED_BIN} tunnel --no-autoupdate --protocol ${ARGO_PROTOCOL:-http2}${edge_arg} --logfile ${ARGO_BOOT_LOG} --loglevel info run --token ${ARGO_TUNNEL_TOKEN}"
+    token_tmp="$(mktemp "${STATE_DIR}/.argo-token.XXXXXX")"
+    chmod 0600 "$token_tmp"
+    printf '%s\n' "$ARGO_TUNNEL_TOKEN" > "$token_tmp"
+    mv -f "$token_tmp" "$ARGO_TOKEN_FILE"
+    credential_directive="LoadCredential=argo-token:${ARGO_TOKEN_FILE}"
+    exec_start="${CLOUDFLARED_BIN} tunnel --no-autoupdate --protocol ${ARGO_PROTOCOL:-http2}${edge_arg} --logfile ${ARGO_BOOT_LOG} --loglevel info run --token-file %d/argo-token"
   else
     description="${APP_NAME} Cloudflare Quick Tunnel"
     exec_start="${CLOUDFLARED_BIN} tunnel --no-autoupdate --protocol ${ARGO_PROTOCOL:-http2}${edge_arg} --logfile ${ARGO_BOOT_LOG} --loglevel info --url http://127.0.0.1:${ARGO_LOCAL_PORT}"
   fi
 
-  cat > "/etc/systemd/system/${ARGO_SERVICE}" <<EOF
+  cat > "${UNIT_DIR}/${ARGO_SERVICE}" <<EOF
 [Unit]
 Description=${description}
 After=network-online.target ${SING_BOX_SERVICE}
@@ -4162,14 +7243,41 @@ Wants=network-online.target ${SING_BOX_SERVICE}
 
 [Service]
 Type=simple
+User=${ARGO_SERVICE_USER}
+Group=${ARGO_SERVICE_GROUP}
 TimeoutStartSec=180s
-ExecStartPre=/bin/mkdir -p ${STATE_DIR}
-ExecStartPre=/bin/rm -f ${ARGO_BOOT_LOG}
-ExecStartPre=-/bin/bash ${INSTALL_SCRIPT} --wait-tcp 127.0.0.1 ${ARGO_LOCAL_PORT} 45
+ExecStartPre=${RM_BIN} -f ${ARGO_BOOT_LOG}
+ExecStartPre=+${BASH_BIN} ${INSTALL_SCRIPT} --wait-tcp 127.0.0.1 ${ARGO_LOCAL_PORT} 45
+Environment=HOME=${ARGO_STATE_DIR}
+StateDirectory=${ARGO_STATE_NAME}
+StateDirectoryMode=0700
+${credential_directive}
 ExecStart=${exec_start}
-ExecStartPost=-/bin/systemctl --no-block start ${ARGO_REFRESH_SERVICE}
+ExecStartPost=+${SYSTEMCTL_BIN} --no-block start ${ARGO_REFRESH_SERVICE}
+StandardOutput=append:${ARGO_BOOT_LOG}
+StandardError=append:${ARGO_BOOT_LOG}
 Restart=always
 RestartSec=5s
+UMask=0077
+NoNewPrivileges=true
+PrivateTmp=true
+PrivateDevices=true
+ProtectSystem=strict
+ProtectHome=true
+ProtectControlGroups=true
+ProtectKernelModules=true
+ProtectKernelTunables=true
+ProtectKernelLogs=true
+CapabilityBoundingSet=
+AmbientCapabilities=
+LockPersonality=true
+MemoryDenyWriteExecute=true
+RestrictRealtime=true
+RestrictSUIDSGID=true
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+SystemCallArchitectures=native
+TasksMax=256
+MemoryMax=512M
 
 [Install]
 WantedBy=multi-user.target
@@ -4179,9 +7287,10 @@ EOF
 }
 
 write_argo_refresh_units() {
+  svc_require_units || return 1
   install_self_script || true
 
-  cat > "/etc/systemd/system/${ARGO_REFRESH_SERVICE}" <<EOF
+  cat > "${UNIT_DIR}/${ARGO_REFRESH_SERVICE}" <<EOF
 [Unit]
 Description=${APP_NAME} refresh Argo domain and subscription
 After=network-online.target ${SING_BOX_SERVICE} ${ARGO_SERVICE}
@@ -4190,13 +7299,13 @@ Wants=network-online.target ${ARGO_SERVICE}
 [Service]
 Type=oneshot
 TimeoutStartSec=240s
-ExecStart=/bin/bash ${INSTALL_SCRIPT} --refresh-argo-subscription systemd
+ExecStart=${BASH_BIN} ${INSTALL_SCRIPT} --refresh-argo-subscription systemd
 
 [Install]
 WantedBy=multi-user.target
 EOF
 
-  cat > "/etc/systemd/system/${ARGO_REFRESH_TIMER}" <<EOF
+  cat > "${UNIT_DIR}/${ARGO_REFRESH_TIMER}" <<EOF
 [Unit]
 Description=${APP_NAME} periodic Argo subscription refresh
 
@@ -4211,33 +7320,29 @@ Unit=${ARGO_REFRESH_SERVICE}
 WantedBy=timers.target
 EOF
 
-  cat > "/etc/systemd/system/${ARGO_REFRESH_PATH}" <<EOF
-[Unit]
-Description=${APP_NAME} refresh Argo subscription when cloudflared log changes
-
-[Path]
-PathExists=${ARGO_BOOT_LOG}
-PathModified=${ARGO_BOOT_LOG}
-Unit=${ARGO_REFRESH_SERVICE}
-
-[Install]
-WantedBy=multi-user.target
-EOF
+  # The cloudflared logfile changes continuously. A .path unit tied to it can
+  # retrigger the oneshot refresh faster than systemd's start limit. Startup is
+  # already covered by ExecStartPost and ongoing refresh by the timer.
+  rm -f "${UNIT_DIR}/${ARGO_REFRESH_PATH}"
 }
 
 enable_argo_refresh_automation() {
-  systemctl enable "$ARGO_REFRESH_SERVICE" "$ARGO_REFRESH_TIMER" "$ARGO_REFRESH_PATH" >/dev/null 2>&1 || true
-  systemctl restart "$ARGO_REFRESH_TIMER" "$ARGO_REFRESH_PATH" >/dev/null 2>&1 || true
+  svc_disable_now "$ARGO_REFRESH_PATH" >/dev/null 2>&1 || true
+  svc_enable "$ARGO_REFRESH_SERVICE" "$ARGO_REFRESH_TIMER" >/dev/null 2>&1 || true
+  svc_restart "$ARGO_REFRESH_TIMER" >/dev/null 2>&1 || true
 }
 
 argo_service_needs_rewrite() {
-  local service_file="/etc/systemd/system/${ARGO_SERVICE}"
+  local service_file="${UNIT_DIR}/${ARGO_SERVICE}"
 
   normalize_argo_tunnel_state
   [[ -f "$service_file" ]] || return 0
-  systemctl is-active --quiet "$ARGO_SERVICE" || return 0
+  svc_is_active "$ARGO_SERVICE" || return 0
   if argo_is_named_tunnel; then
-    grep -Fq -- " run --token " "$service_file" || return 0
+    grep -Fq -- " run --token-file %d/argo-token" "$service_file" || return 0
+    grep -Fq -- " run --token " "$service_file" && return 0
+    [[ -f "$ARGO_TOKEN_FILE" && ! -L "$ARGO_TOKEN_FILE" ]] || return 0
+    [[ "$(stat -c '%a' "$ARGO_TOKEN_FILE" 2>/dev/null || true)" == "600" ]] || return 0
     grep -Fq -- "--url http://127.0.0.1:" "$service_file" && return 0
   else
     grep -Fq -- "--url http://127.0.0.1:${ARGO_LOCAL_PORT}" "$service_file" || return 0
@@ -4245,10 +7350,13 @@ argo_service_needs_rewrite() {
   grep -Fq -- "--protocol ${ARGO_PROTOCOL:-http2}" "$service_file" || return 0
   grep -Fq -- "--logfile ${ARGO_BOOT_LOG}" "$service_file" || return 0
   grep -Fq -- "--wait-tcp 127.0.0.1 ${ARGO_LOCAL_PORT} 45" "$service_file" || return 0
+  grep -Fq -- "Environment=HOME=${ARGO_STATE_DIR}" "$service_file" || return 0
+  grep -Fq -- "User=${ARGO_SERVICE_USER}" "$service_file" || return 0
+  grep -Fq -- "StandardOutput=append:${ARGO_BOOT_LOG}" "$service_file" || return 0
+  grep -Fq -- "StandardError=append:${ARGO_BOOT_LOG}" "$service_file" || return 0
   grep -Fq -- "systemctl --no-block start ${ARGO_REFRESH_SERVICE}" "$service_file" || return 0
-  [[ -f "/etc/systemd/system/${ARGO_REFRESH_SERVICE}" ]] || return 0
-  [[ -f "/etc/systemd/system/${ARGO_REFRESH_TIMER}" ]] || return 0
-  [[ -f "/etc/systemd/system/${ARGO_REFRESH_PATH}" ]] || return 0
+  [[ -f "${UNIT_DIR}/${ARGO_REFRESH_SERVICE}" ]] || return 0
+  [[ -f "${UNIT_DIR}/${ARGO_REFRESH_TIMER}" ]] || return 0
   if [[ "${ARGO_EDGE_IP_VERSION:-auto}" != "auto" ]]; then
     grep -Fq -- "--edge-ip-version ${ARGO_EDGE_IP_VERSION}" "$service_file" || return 0
   fi
@@ -4260,17 +7368,17 @@ ensure_argo_quick_service() {
     return 0
   fi
 
-  if [[ "$(systemctl is-active "$ARGO_SERVICE" 2>/dev/null || true)" == "activating" ]]; then
+  if [[ "$(svc_active_state "$ARGO_SERVICE" 2>/dev/null || true)" == "activating" ]]; then
     return 0
   fi
 
   if argo_service_needs_rewrite; then
     yellow "检测到 Argo 服务配置需要刷新，正在重写 systemd 单元。"
     write_argo_service
-    systemctl daemon-reload
-    systemctl enable "$ARGO_SERVICE" >/dev/null 2>&1 || true
+    svc_daemon_reload
+    svc_enable "$ARGO_SERVICE" >/dev/null 2>&1 || true
     enable_argo_refresh_automation
-    systemctl restart "$ARGO_SERVICE"
+    svc_restart "$ARGO_SERVICE"
     ARGO_DOMAIN=""
     refresh_argo_domain || true
   fi
@@ -4284,7 +7392,14 @@ extract_argo_domain_from_text() {
 
 read_argo_domain_from_journal() {
   local found
-  found="$(journalctl "$@" --no-pager 2>/dev/null | extract_argo_domain_from_text || true)"
+  found="$(svc_logs "$@" --no-pager 2>/dev/null | extract_argo_domain_from_text || true)"
+  [[ -n "$found" ]] || return 1
+  printf '%s\n' "$found"
+}
+
+read_argo_domain_from_service_status() {
+  local found
+  found="$(svc_status "$ARGO_SERVICE" --no-pager -l 2>/dev/null | extract_argo_domain_from_text || true)"
   [[ -n "$found" ]] || return 1
   printf '%s\n' "$found"
 }
@@ -4349,17 +7464,17 @@ resolve_argo_domain() {
 }
 
 refresh_argo_domain() {
-  local active_since found i invocation_id max_attempts="${1:-20}"
+  local active_since found invocation_id max_attempts="${1:-20}"
 
   if argo_is_named_tunnel; then
     ARGO_DOMAIN="$ARGO_FIXED_DOMAIN"
     return 0
   fi
 
-  invocation_id="$(systemctl show -p InvocationID --value "$ARGO_SERVICE" 2>/dev/null || true)"
-  active_since="$(systemctl show -p ActiveEnterTimestamp --value "$ARGO_SERVICE" 2>/dev/null || true)"
+  invocation_id="$(svc_show_property InvocationID "$ARGO_SERVICE")"
+  active_since="$(svc_show_property ActiveEnterTimestamp "$ARGO_SERVICE")"
 
-  for i in $(seq 1 "$max_attempts"); do
+  for _ in $(seq 1 "$max_attempts"); do
     found=""
 
     found="$(read_argo_domain_from_logfile || true)"
@@ -4372,6 +7487,10 @@ refresh_argo_domain() {
 
     if [[ -z "$found" && -n "$active_since" && "$active_since" != "n/a" ]]; then
       found="$(read_argo_domain_from_journal -u "$ARGO_SERVICE" --since "$active_since" || true)"
+    fi
+
+    if [[ -z "$found" ]]; then
+      found="$(read_argo_domain_from_service_status || true)"
     fi
 
     if [[ -n "$found" ]]; then
@@ -4387,13 +7506,13 @@ refresh_argo_domain() {
 }
 
 measure_argo_latency_ms() {
-  local samples="${1:-2}" i result status seconds ms best=""
+  local samples="${1:-2}" result status seconds ms best=""
 
   if [[ -z "${ARGO_DOMAIN:-}" ]]; then
     return 1
   fi
 
-  for i in $(seq 1 "$samples"); do
+  for _ in $(seq 1 "$samples"); do
     result="$(curl -k -o /dev/null -sS --connect-timeout 3 --max-time 8 \
       -w '%{http_code} %{time_total}' "https://${ARGO_DOMAIN}/" 2>/dev/null || true)"
     read -r status seconds <<< "$result"
@@ -4424,9 +7543,9 @@ validate_argo_https_reachable() {
 }
 
 wait_argo_https_reachable() {
-  local attempts="${1:-8}" i
+  local attempts="${1:-8}"
 
-  for i in $(seq 1 "$attempts"); do
+  for _ in $(seq 1 "$attempts"); do
     if validate_argo_https_reachable; then
       return 0
     fi
@@ -4445,14 +7564,14 @@ restart_argo_with_tuning() {
   ARGO_DOMAIN=""
 
   write_argo_service
-  systemctl daemon-reload
+  svc_daemon_reload
   enable_argo_refresh_automation
-  systemctl restart "$ARGO_SERVICE"
+  svc_restart "$ARGO_SERVICE"
   refresh_argo_domain "$domain_attempts"
 }
 
 build_argo_share_files() {
-  local allow_existing_fallback="${1:-1}" mode_note tunnel_label uri
+  local allow_existing_fallback="${1:-1}" mode_note tunnel_label uri client_sni
 
   resolve_argo_domain "$allow_existing_fallback" || true
 
@@ -4468,13 +7587,22 @@ build_argo_share_files() {
     return 1
   fi
 
-  uri="$(argo_uri)"
+  normalize_argo_edge_server
+  if ! uri="$(argo_uri)"; then
+    yellow "未能确定 Argo 客户端的 SNI / Host，已跳过分享文件生成。"
+    return 1
+  fi
+  client_sni="$(argo_client_sni)"
   if argo_is_named_tunnel; then
     tunnel_label="Cloudflare Named Tunnel"
-    mode_note="客户端连接地址固定为 ${ARGO_EDGE_SERVER}:443；SNI / Host 使用固定域名 ${ARGO_DOMAIN}。"
+    if [[ "$ARGO_EDGE_SNI_MODE" == "fixed" && "$ARGO_EDGE_SNI" != "$ARGO_DOMAIN" ]]; then
+      mode_note="客户端连接地址为 ${ARGO_EDGE_SERVER}:443；SNI / Host 使用自定义固定域名 ${client_sni}。"
+    else
+      mode_note="客户端连接地址为 ${ARGO_EDGE_SERVER}:443；SNI / Host 使用固定域名 ${client_sni}。"
+    fi
   else
     tunnel_label="Cloudflare Quick Tunnel"
-    mode_note="客户端连接地址固定为 ${ARGO_EDGE_SERVER}:443；SNI / Host 使用当前 Quick Tunnel 域名。"
+    mode_note="客户端连接地址为 ${ARGO_EDGE_SERVER}:443；SNI / Host 使用当前 Quick Tunnel 域名 ${client_sni}。"
   fi
 
   cat > "$ARGO_SHARE_TXT" <<EOF
@@ -4483,6 +7611,8 @@ tunnelMode: ${ARGO_TUNNEL_MODE:-quick}
 cloudflareTunnel: ${tunnel_label}
 tunnelHost: ${ARGO_DOMAIN}
 edgeServer: ${ARGO_EDGE_SERVER}
+clientSni: ${client_sni}
+sniMode: ${ARGO_EDGE_SNI_MODE:-tunnel}
 localPort: ${ARGO_LOCAL_PORT}
 protocol: ${ARGO_PROTOCOL:-http2}
 edgeIpVersion: ${ARGO_EDGE_IP_VERSION:-auto}
@@ -4515,10 +7645,10 @@ install_argo_core() {
   ARGO_ENABLED="1"
   write_sing_box_config
   write_argo_service
-  systemctl daemon-reload
-  systemctl enable "$ARGO_SERVICE" >/dev/null 2>&1 || true
+  svc_daemon_reload
+  svc_enable "$ARGO_SERVICE" >/dev/null 2>&1 || true
   enable_argo_refresh_automation
-  systemctl restart "$ARGO_SERVICE"
+  svc_restart "$ARGO_SERVICE"
 
   if ! refresh_argo_domain; then
     if argo_is_named_tunnel; then
@@ -4540,19 +7670,22 @@ install_argo() {
   fi
 
   prompt_argo_tunnel_config || return
+  normalize_argo_edge_server
+  normalize_argo_edge_sni
   if argo_is_named_tunnel; then
     yellow "将安装 / 重装 Argo（Cloudflare Named Tunnel + VLESS-WS）"
     yellow "固定域名：${ARGO_FIXED_DOMAIN}；Cloudflare Service: http://localhost:${ARGO_LOCAL_PORT}"
   else
     yellow "将安装 / 重装 Argo（Cloudflare Quick Tunnel + VLESS-WS）"
-    yellow "订阅连接地址固定为 ${ARGO_EDGE_SERVER}:443；SNI / Host 使用当前 trycloudflare.com。"
+    yellow "订阅连接地址为 ${ARGO_EDGE_SERVER}:443；SNI / Host 使用当前 trycloudflare.com。"
+    yellow "如需更换连接地址，请先运行菜单 18 设置 Argo 优选地址。"
   fi
   backup_existing_files
   arm_auto_rollback
   install_packages
   install_argo_core
   save_state
-  install_subscription_service || refresh_subscription_service
+  ensure_subscription_service
   save_state
   build_combined_subscription_files || true
   disarm_auto_rollback
@@ -4576,6 +7709,7 @@ show_argo_node_info() {
   echo "[Argo / Cloudflare Tunnel URL]"
   if [[ -f "$ARGO_SUB_RAW_TXT" ]]; then
     sed '/^[[:space:]]*$/d' "$ARGO_SUB_RAW_TXT"
+    [[ -f "$ARGO_QR_PNG" ]] && echo "节点二维码 PNG: $ARGO_QR_PNG"
   else
     yellow "暂未获取到 trycloudflare.com 域名，请查看 cloudflared 日志。"
   fi
@@ -4752,23 +7886,30 @@ refresh_argo_node() {
 }
 
 argo_subscription_needs_refresh() {
+  local marker
+
   if [[ -z "${ARGO_DOMAIN:-}" ]]; then
     return 1
   fi
 
-  if [[ ! -s "$ARGO_SUB_RAW_TXT" ]] || ! grep -Fq "$ARGO_DOMAIN" "$ARGO_SUB_RAW_TXT"; then
+  # Generated payloads carry the client SNI / Host, which is the tunnel host
+  # except when a Named Tunnel pins a custom ARGO_EDGE_SNI.
+  marker="$(argo_client_sni 2>/dev/null || printf '%s' "$ARGO_DOMAIN")"
+  [[ -n "$marker" ]] || marker="$ARGO_DOMAIN"
+
+  if [[ ! -s "$ARGO_SUB_RAW_TXT" ]] || ! grep -Fq "$marker" "$ARGO_SUB_RAW_TXT"; then
     return 0
   fi
 
-  if [[ ! -s "$COMBO_SUB_RAW_TXT" ]] || ! grep -Fq "$ARGO_DOMAIN" "$COMBO_SUB_RAW_TXT"; then
+  if [[ ! -s "$COMBO_SUB_RAW_TXT" ]] || ! grep -Fq "$marker" "$COMBO_SUB_RAW_TXT"; then
     return 0
   fi
 
   if has_subscription_service; then
-    if [[ ! -s "$SUB_URI_RAW_TXT" ]] || ! grep -Fq "$ARGO_DOMAIN" "$SUB_URI_RAW_TXT"; then
+    if [[ ! -s "$SUB_URI_RAW_TXT" ]] || ! grep -Fq "$marker" "$SUB_URI_RAW_TXT"; then
       return 0
     fi
-    if [[ ! -s "$SUB_CLASH_YAML" ]] || ! grep -Fq "$ARGO_DOMAIN" "$SUB_CLASH_YAML"; then
+    if [[ ! -s "$SUB_CLASH_YAML" ]] || ! grep -Fq "$marker" "$SUB_CLASH_YAML"; then
       return 0
     fi
   fi
@@ -4798,14 +7939,14 @@ refresh_argo_subscription_once() {
 
   if [[ "$mode" == "manual" ]]; then
     install_self_script || true
-    if [[ ! -f "/etc/systemd/system/${ARGO_SERVICE}" ]]; then
+    if [[ ! -f "${UNIT_DIR}/${ARGO_SERVICE}" ]]; then
       write_argo_service
-      systemctl daemon-reload
+      svc_daemon_reload
     fi
-    systemctl enable "$ARGO_SERVICE" >/dev/null 2>&1 || true
+    svc_enable "$ARGO_SERVICE" >/dev/null 2>&1 || true
     enable_argo_refresh_automation
-    if ! systemctl is-active --quiet "$ARGO_SERVICE"; then
-      systemctl restart "$ARGO_SERVICE" >/dev/null 2>&1 || true
+    if ! svc_is_active "$ARGO_SERVICE"; then
+      svc_restart "$ARGO_SERVICE" >/dev/null 2>&1 || true
     fi
   fi
 
@@ -4827,7 +7968,7 @@ refresh_argo_subscription_once() {
       build_subscription_payload_files || true
       build_combined_subscription_files || true
       if [[ "$mode" != "subscription-prestart" && "$mode" != "request" ]]; then
-        systemctl restart "$SUB_SERVICE" >/dev/null 2>&1 || true
+        svc_restart "$SUB_SERVICE" >/dev/null 2>&1 || true
       fi
       ARGO_ENABLED="$saved_argo_enabled"
       ARGO_SKIP_SERVICE_ENSURE="0"
@@ -4880,7 +8021,7 @@ argo_manual_tuning_menu() {
   echo "6) http2 + IPv6"
   echo "7) 仅刷新 Argo 分享 / 订阅"
   echo "0) 返回"
-  read -r -p "请选择 [0-7]: " choice
+  read -r -p "请选择 [0-7]: " choice || return 0
 
   case "$choice" in
     1) apply_argo_tuning "quic" "auto" ;;
@@ -4892,6 +8033,283 @@ argo_manual_tuning_menu() {
     7) refresh_argo_node ;;
     *) ;;
   esac
+}
+
+persist_argo_edge_server_file() {
+  local tmp_file
+
+  install -d -m 0700 "$STATE_DIR"
+  tmp_file="$(mktemp "${ARGO_EDGE_SERVER_FILE}.tmp.XXXXXX")"
+  printf '%s\n' "$ARGO_EDGE_SERVER" > "$tmp_file"
+  chmod 0600 "$tmp_file"
+  mv -f "$tmp_file" "$ARGO_EDGE_SERVER_FILE"
+}
+
+# Resolve an Argo edge candidate to the IPv4 addresses a client could dial.
+# curl's --resolve option only accepts IP literals, so a candidate hostname
+# must be resolved first; passing the hostname through makes curl fail
+# instantly and still report a time_total of 0.000000, which silently
+# "wins" every latency comparison.
+argo_edge_candidate_ips() {
+  local candidate="${1:-}"
+
+  [[ -n "$candidate" ]] || return 1
+
+  if [[ "$candidate" =~ ^([0-9]{1,3}\.){3}[0-9]{1,3}$ ]]; then
+    printf '%s\n' "$candidate"
+    return 0
+  fi
+
+  if command -v getent >/dev/null 2>&1; then
+    getent ahostsv4 "$candidate" 2>/dev/null | awk '{ print $1 }' | sort -u
+    return 0
+  fi
+
+  python3 - "$candidate" <<'PY' 2>/dev/null || true
+import socket
+import sys
+
+try:
+    infos = socket.getaddrinfo(sys.argv[1], 443, socket.AF_INET, socket.SOCK_STREAM)
+except OSError:
+    raise SystemExit(0)
+
+for address in sorted({info[4][0] for info in infos}):
+    print(address)
+PY
+}
+
+# Decide whether an HTTP status proves the Cloudflare edge actually reached
+# the tunnel origin.
+#
+# Measured on a live Quick Tunnel:
+#   404 -> the edge forwarded the request and our sing-box WS inbound had no
+#          rule for "/"; this is the healthy signal.
+#   403 -> Cloudflare's edge refused to proxy the tunnel for that zone
+#          (e.g. www.cloudflare.com, www.hetzner.com); never usable.
+#   5xx -> the tunnel or origin failed (530 when the quick tunnel hostname
+#          expired).
+#   000 -> the request never completed at all.
+argo_edge_status_is_reachable() {
+  case "${1:-}" in
+    000|403|5??) return 1 ;;
+    [234]??) return 0 ;;
+    *) return 1 ;;
+  esac
+}
+
+# Probe one already-resolved edge address and print "<milliseconds> <code>".
+# A non-zero exit is the only reliable "unreachable" signal: curl still prints
+# time_total as 0.000000 when the request never completes, so the exit status
+# has to gate the measurement.
+argo_edge_probe_address() {
+  local sni="${1:-}" ip="${2:-}" result="" code="" total="" ms=""
+
+  [[ -n "$sni" && -n "$ip" ]] || return 1
+
+  if ! result="$(curl -k -o /dev/null -sS --connect-timeout 3 --max-time 6 \
+    --resolve "${sni}:443:${ip}" \
+    -w '%{http_code} %{time_total}' "https://${sni}/" 2>/dev/null)"; then
+    return 1
+  fi
+
+  read -r code total <<< "$result" || return 1
+  [[ "$code" =~ ^[0-9]{3}$ ]] || return 1
+  [[ "$total" =~ ^[0-9]+([.][0-9]+)?$ ]] || return 1
+  argo_edge_status_is_reachable "$code" || return 1
+
+  ms="$(awk -v t="$total" 'BEGIN { printf "%d", (t * 1000) + 0.5 }')"
+  printf '%s %s' "$ms" "$code"
+}
+
+# Measure the VPS -> Cloudflare edge leg for one candidate hostname and print
+# "<milliseconds> <ip> <code>" for its fastest reachable address. Returns
+# non-zero when the candidate cannot be resolved or has no usable address.
+argo_edge_measure_candidate() {
+  local candidate="${1:-}" sni="${2:-}" ip="" probe="" ms="" code=""
+  local best_ms="" best_ip="" best_code=""
+
+  [[ -n "$candidate" && -n "$sni" ]] || return 1
+
+  while IFS= read -r ip; do
+    [[ -n "$ip" ]] || continue
+    probe="$(argo_edge_probe_address "$sni" "$ip")" || continue
+    read -r ms code <<< "$probe" || continue
+    if [[ -z "$best_ms" || "$ms" -lt "$best_ms" ]]; then
+      best_ms="$ms"
+      best_ip="$ip"
+      best_code="$code"
+    fi
+  done < <(argo_edge_candidate_ips "$candidate")
+
+  [[ -n "$best_ms" ]] || return 1
+  printf '%s %s %s' "$best_ms" "$best_ip" "$best_code"
+}
+
+# Probe a small candidate list of Cloudflare edge hostnames over the current
+# Quick/Named tunnel and keep the fastest one that actually reaches the
+# tunnel. This only measures the local VPS -> Cloudflare leg; client-side
+# routing may differ.
+auto_pick_argo_edge_server() {
+  local -a candidates=()
+  local candidate sni measured ms ip code best="" best_ms="" best_ip=""
+
+  # shellcheck disable=SC2206
+  candidates=(${ARGO_EDGE_CANDIDATES:-})
+  [[ "${#candidates[@]}" -gt 0 ]] || candidates=("$ARGO_EDGE_SERVER_DEFAULT")
+
+  require_root
+  if ! load_state || ! has_argo_install; then
+    red "未检测到 Argo 安装记录"
+    return 1
+  fi
+
+  normalize_argo_edge_server
+  sni="$(argo_client_sni)" || {
+    red "无法确定 Argo SNI / Host，请先刷新节点信息。"
+    return 1
+  }
+
+  yellow "开始优选 Argo 客户端连接地址（SNI / Host 保持 ${sni} 不变）。"
+  yellow "只保留真正转发到隧道的边缘（403 被 Cloudflare 拦截、5xx/超时均淘汰）。"
+  for candidate in "${candidates[@]}"; do
+    if ! argo_is_valid_edge_server "$candidate"; then
+      echo "  ${candidate}: 格式无效，跳过"
+      continue
+    fi
+    if measured="$(argo_edge_measure_candidate "$candidate" "$sni")"; then
+      read -r ms ip code <<< "$measured" || continue
+      echo "  ${candidate} (${ip}): ${ms} ms [${code}]"
+      if [[ -z "$best_ms" || "$ms" -lt "$best_ms" ]]; then
+        best_ms="$ms"
+        best="$candidate"
+        best_ip="$ip"
+      fi
+    else
+      echo "  ${candidate}: 不可用（无法解析 / 被拦截 / 未转发到隧道）"
+    fi
+  done
+
+  if [[ -z "$best" ]]; then
+    red "所有候选地址均不可用，保留当前地址 ${ARGO_EDGE_SERVER}。"
+    return 1
+  fi
+
+  ARGO_EDGE_SERVER="$best"
+  persist_argo_edge_server_file
+  save_state
+  build_argo_share_files "0" || true
+  refresh_subscription_service || true
+  green "已选择延迟最低的可用连接地址：${best}（${best_ip}，${best_ms} ms）"
+}
+
+prompt_argo_edge_server() {
+  local answer=""
+
+  require_root
+  if ! load_state || ! has_argo_install; then
+    red "未检测到 Argo 安装记录"
+    return 1
+  fi
+
+  normalize_argo_edge_server
+  normalize_argo_edge_sni
+  echo "当前 Argo 客户端连接地址: ${ARGO_EDGE_SERVER}"
+  echo "当前 SNI / Host 模式      : ${ARGO_EDGE_SNI_MODE}${ARGO_EDGE_SNI:+ (${ARGO_EDGE_SNI})}"
+  echo
+  read -r -p "请输入新的连接地址（域名或 IPv4，回车取消）: " answer
+  [[ -n "$answer" ]] || return 0
+  answer="$(printf '%s' "$answer" | tr '[:upper:]' '[:lower:]')"
+  if ! argo_is_valid_edge_server "$answer"; then
+    red "地址格式无效: ${answer}"
+    return 1
+  fi
+
+  ARGO_EDGE_SERVER="$answer"
+  persist_argo_edge_server_file
+  save_state
+  build_argo_share_files "0" || true
+  refresh_subscription_service || true
+  green "Argo 客户端连接地址已更新为 ${ARGO_EDGE_SERVER}"
+}
+
+prompt_argo_edge_sni() {
+  local choice="" answer=""
+
+  require_root
+  if ! load_state || ! has_argo_install; then
+    red "未检测到 Argo 安装记录"
+    return 1
+  fi
+
+  normalize_argo_edge_sni
+  echo "1) 跟随隧道（Quick Tunnel 用当前 trycloudflare.com；Named 用固定域名）"
+  echo "2) 固定自定义 SNI / Host（仅 Named Tunnel 生效）"
+  echo "0) 返回"
+  read -r -p "请选择 [0-2]: " choice || return 0
+  case "$choice" in
+    1)
+      ARGO_EDGE_SNI_MODE="tunnel"
+      ARGO_EDGE_SNI=""
+      ;;
+    2)
+      if ! argo_is_named_tunnel; then
+        yellow "Quick Tunnel 必须使用 trycloudflare.com 作为 SNI / Host，无法固定自定义值。"
+        return 0
+      fi
+      read -r -p "请输入固定 SNI / Host 域名: " answer
+      answer="$(normalize_argo_host "$answer")"
+      if ! chain_is_valid_sni "$answer"; then
+        red "SNI 格式无效: ${answer:-<empty>}"
+        return 1
+      fi
+      ARGO_EDGE_SNI_MODE="fixed"
+      ARGO_EDGE_SNI="$answer"
+      ;;
+    *) return 0 ;;
+  esac
+
+  save_state
+  build_argo_share_files "0" || true
+  refresh_subscription_service || true
+  green "Argo SNI / Host 模式已更新: ${ARGO_EDGE_SNI_MODE}${ARGO_EDGE_SNI:+ (${ARGO_EDGE_SNI})}"
+}
+
+argo_edge_server_menu() {
+  local choice=""
+
+  while true; do
+    if ! load_state || ! has_argo_install; then
+      red "未检测到 Argo 安装记录"
+      return
+    fi
+    normalize_argo_edge_server
+    normalize_argo_edge_sni
+    clear 2>/dev/null || true
+    cat <<EOF
+=============================================
+        Argo 优选地址 / SNI 设置
+=============================================
+当前连接地址 : ${ARGO_EDGE_SERVER}
+SNI / Host   : ${ARGO_EDGE_SNI_MODE}${ARGO_EDGE_SNI:+ (${ARGO_EDGE_SNI})}
+隧道模式     : ${ARGO_TUNNEL_MODE:-quick}
+1) 手动设置连接地址（域名 / IPv4）
+2) 自动优选连接地址（测延迟取最低）
+3) 设置 SNI / Host 模式
+4) 高级参数（protocol / edge-ip-version / 刷新订阅）
+0) 返回
+=============================================
+EOF
+    read -r -p "请选择 [0-4]: " choice || break
+    case "$choice" in
+      1) run_with_install_lock prompt_argo_edge_server; pause ;;
+      2) run_with_install_lock auto_pick_argo_edge_server; pause ;;
+      3) run_with_install_lock prompt_argo_edge_sni; pause ;;
+      4) argo_tuning_menu; pause ;;
+      0) return ;;
+      *) ;;
+    esac
+  done
 }
 
 argo_tuning_menu() {
@@ -4910,7 +8328,7 @@ argo_tuning_menu() {
   echo "2) 仅刷新 Argo 分享 / 订阅"
   echo "3) 高级手动切换"
   echo "0) 返回"
-  read -r -p "请选择 [0-3]: " choice
+  read -r -p "请选择 [0-3]: " choice || return 0
 
   case "$choice" in
     1) auto_tune_argo ;;
@@ -4928,7 +8346,14 @@ build_combined_subscription_files() {
 
   base64 -w 0 < "$COMBO_SUB_RAW_TXT" > "$COMBO_SUB_B64_TXT"
   if has_subscription_service; then
-    build_subscription_payload_files || true
+    if build_subscription_payload_files; then
+      prepare_subscription_permissions
+    fi
+    if command -v qrencode >/dev/null 2>&1; then
+      printf '%s' "$(subscription_url)" | qrencode -o "$COMBO_QR_PNG" -t PNG -s 8 -m 2 >/dev/null 2>&1 || true
+    fi
+  else
+    rm -f "$COMBO_QR_PNG"
   fi
 }
 
@@ -4947,8 +8372,8 @@ install_hysteria2_core() {
   pick_hy2_port_range
   generate_hy2_password
   HY2_ENABLED="1"
-  write_hysteria2_config
   apply_hy2_port_hopping_rules
+  write_hysteria2_config
   build_hysteria2_share_files
   return 0
 }
@@ -4969,7 +8394,7 @@ install_hysteria2() {
   prompt_hy2_obfs
   install_hysteria2_core
   save_state
-  install_subscription_service || refresh_subscription_service
+  ensure_subscription_service
   save_state
   disarm_auto_rollback
 
@@ -5060,10 +8485,16 @@ show_combined_subscription() {
   cyan "========= 合并 URI 订阅（VLESS / HY2 / AnyTLS / SS2022 / Argo） ========="
   echo "订阅原文文件: $COMBO_SUB_RAW_TXT"
   echo "订阅 Base64 文件: $COMBO_SUB_B64_TXT"
+  [[ -f "$COMBO_QR_PNG" ]] && echo "智能订阅二维码 PNG: $COMBO_QR_PNG"
   if has_subscription_service; then
     local sub_url
     sub_url="$(subscription_url)"
     print_subscription_links "$sub_url"
+    if command -v qrencode >/dev/null 2>&1 && [[ -n "$sub_url" ]]; then
+      echo
+      echo "----- 智能订阅二维码 -----"
+      printf '%s' "$sub_url" | qrencode -t ANSIUTF8 || true
+    fi
   fi
   echo
   echo "----- 合并订阅原文 -----"
@@ -5162,17 +8593,23 @@ uninstall_hysteria2() {
   read -r -p "确认卸载 Hysteria2？[y/N]: " ans
   [[ "$ans" =~ ^[Yy]$ ]] || return
 
-  systemctl disable --now "$HY2_SERVICE" >/dev/null 2>&1 || true
+  backup_existing_files
+  arm_auto_rollback
+  svc_disable_now "$HY2_SERVICE" >/dev/null 2>&1 || true
   clear_hy2_port_hopping_rules
-  rm -rf /etc/hysteria
+  rm -f "$HYSTERIA_CFG" "$HY2_CERT_FILE" "$HY2_KEY_FILE"
+  rmdir /etc/hysteria >/dev/null 2>&1 || true
   rm -f "$HY2_CLIENT_YAML" "$HY2_CLIENT_OFFICIAL_YAML" "$HY2_CLIENT_SINGBOX_JSON" "$HY2_SHARE_TXT" "$HY2_SUB_RAW_TXT" "$HY2_SUB_NOHOP_RAW_TXT" "$HY2_SUB_B64_TXT" "$HY2_QR_PNG"
   HY2_ENABLED="0"
   HY2_PORT=""
   HY2_PORT_RANGE=""
   HY2_PASSWORD=""
-  write_sing_box_config || true
+  HY2_OBFS_ENABLED="0"
+  HY2_OBFS_PASSWORD=""
+  write_sing_box_config
   save_state
   refresh_subscription_service
+  disarm_auto_rollback
 
   green "Hysteria2 已卸载（配置级）"
 }
@@ -5190,19 +8627,22 @@ uninstall_anytls() {
   read -r -p "确认卸载 AnyTLS？[y/N]: " ans
   [[ "$ans" =~ ^[Yy]$ ]] || return
 
-  systemctl disable --now "$MIHOMO_ANYTLS_SERVICE" >/dev/null 2>&1 || true
+  backup_existing_files
+  arm_auto_rollback
+  svc_disable_now "$MIHOMO_ANYTLS_SERVICE" >/dev/null 2>&1 || true
   rm -rf "$MIHOMO_ANYTLS_DIR"
-  rm -f "/etc/systemd/system/${MIHOMO_ANYTLS_SERVICE}" "$ANYTLS_CLIENT_YAML" "$ANYTLS_SHARE_TXT" "$ANYTLS_SUB_RAW_TXT" "$ANYTLS_SUB_B64_TXT" "$ANYTLS_QR_PNG"
-  systemctl daemon-reload >/dev/null 2>&1 || true
+  rm -f "${UNIT_DIR}/${MIHOMO_ANYTLS_SERVICE}" "$ANYTLS_CLIENT_YAML" "$ANYTLS_SHARE_TXT" "$ANYTLS_SUB_RAW_TXT" "$ANYTLS_SUB_B64_TXT" "$ANYTLS_QR_PNG"
+  svc_daemon_reload >/dev/null 2>&1 || true
 
   ANYTLS_ENABLED="0"
   ANYTLS_PORT=""
   ANYTLS_PASSWORD=""
   ANYTLS_SERVER_ADDR=""
   ANYTLS_TLS_SNI=""
-  write_sing_box_config || true
+  write_sing_box_config
   save_state
   refresh_subscription_service
+  disarm_auto_rollback
 
   green "AnyTLS 已卸载（配置级）"
 }
@@ -5220,18 +8660,23 @@ uninstall_ss2022() {
   read -r -p "确认卸载 Shadowsocks-2022？[y/N]: " ans
   [[ "$ans" =~ ^[Yy]$ ]] || return
 
-  systemctl disable --now "$MIHOMO_SS2022_SERVICE" >/dev/null 2>&1 || true
+  backup_existing_files
+  arm_auto_rollback
+  svc_disable_now "$MIHOMO_SS2022_SERVICE" >/dev/null 2>&1 || true
   rm -rf "$MIHOMO_SS2022_DIR"
-  rm -f "/etc/systemd/system/${MIHOMO_SS2022_SERVICE}" "$SS2022_CLIENT_YAML" "$SS2022_SHARE_TXT" "$SS2022_SUB_RAW_TXT" "$SS2022_SUB_B64_TXT" "$SS2022_QR_PNG"
-  systemctl daemon-reload >/dev/null 2>&1 || true
+  rm -f "${UNIT_DIR}/${MIHOMO_SS2022_SERVICE}" "$SS2022_CLIENT_YAML" "$SS2022_SHARE_TXT" "$SS2022_SUB_RAW_TXT" "$SS2022_SUB_B64_TXT" "$SS2022_QR_PNG"
+  svc_daemon_reload >/dev/null 2>&1 || true
 
   SS2022_ENABLED="0"
   SS2022_PORT=""
   SS2022_PASSWORD=""
+  SS2022_ORIGIN_USER="origin"
+  SS2022_ORIGIN_PASSWORD=""
   SS2022_SERVER_ADDR=""
-  write_sing_box_config || true
+  write_sing_box_config
   save_state
   refresh_subscription_service
+  disarm_auto_rollback
 
   green "Shadowsocks-2022 已卸载（配置级）"
 }
@@ -5249,21 +8694,34 @@ uninstall_argo() {
   read -r -p "确认卸载 Argo？[y/N]: " ans
   [[ "$ans" =~ ^[Yy]$ ]] || return
 
-  systemctl disable --now "$ARGO_REFRESH_PATH" "$ARGO_REFRESH_TIMER" "$ARGO_REFRESH_SERVICE" "$ARGO_SERVICE" >/dev/null 2>&1 || true
-  rm -f "/etc/systemd/system/${ARGO_SERVICE}" "/etc/systemd/system/${ARGO_REFRESH_SERVICE}" "/etc/systemd/system/${ARGO_REFRESH_TIMER}" "/etc/systemd/system/${ARGO_REFRESH_PATH}" \
-    "$ARGO_SHARE_TXT" "$ARGO_SUB_RAW_TXT" "$ARGO_SUB_B64_TXT" "$ARGO_QR_PNG" "$ARGO_BOOT_LOG"
-  systemctl daemon-reload >/dev/null 2>&1 || true
+  backup_existing_files
+  arm_auto_rollback
+  svc_disable_now "$ARGO_REFRESH_PATH" "$ARGO_REFRESH_TIMER" "$ARGO_REFRESH_SERVICE" "$ARGO_SERVICE" >/dev/null 2>&1 || true
+  rm -f "${UNIT_DIR}/${ARGO_SERVICE}" "${UNIT_DIR}/${ARGO_REFRESH_SERVICE}" "${UNIT_DIR}/${ARGO_REFRESH_TIMER}" "${UNIT_DIR}/${ARGO_REFRESH_PATH}" \
+    "$ARGO_SHARE_TXT" "$ARGO_SUB_RAW_TXT" "$ARGO_SUB_B64_TXT" "$ARGO_QR_PNG" "$ARGO_BOOT_LOG" "$ARGO_TOKEN_FILE"
+  rm -rf "$ARGO_STATE_DIR"
+  svc_daemon_reload >/dev/null 2>&1 || true
 
   ARGO_ENABLED="0"
   ARGO_LOCAL_PORT=""
   ARGO_UUID=""
   ARGO_WS_PATH=""
   ARGO_DOMAIN=""
+  ARGO_TUNNEL_MODE="quick"
+  ARGO_FIXED_DOMAIN=""
+  ARGO_TUNNEL_TOKEN=""
   ARGO_PROTOCOL="http2"
   ARGO_EDGE_IP_VERSION="auto"
-  write_sing_box_config || true
+  ARGO_EDGE_SNI_MODE="tunnel"
+  ARGO_EDGE_SNI=""
+  write_sing_box_config
   save_state
   refresh_subscription_service
+  disarm_auto_rollback
+  if id "$ARGO_SERVICE_USER" >/dev/null 2>&1; then
+    acct_delete_user "$ARGO_SERVICE_USER"
+  fi
+  acct_delete_group "$ARGO_SERVICE_GROUP"
 
   green "Argo 已卸载（配置级）"
 }
@@ -5293,7 +8751,7 @@ reset_menu() {
     echo "5) 重置全部已安装协议"
   fi
   echo "0) 返回"
-  read -r -p "请选择: " choice
+  read -r -p "请选择: " choice || return 0
 
   case "$choice" in
     1)
@@ -5335,10 +8793,1085 @@ reset_menu() {
   esac
 }
 
+has_l2tp_pptp_install() {
+  [[ -f "$L2TP_PPTP_MARKER" && -f "$L2TP_PPTP_META" ]]
+}
+
+has_socks5_install() {
+  [[ -f "$SOCKS5_MARKER" && -f "$SOCKS5_META" && -f "$SOCKS5_CONFIG" ]]
+}
+
+has_legacy_socks5_install() {
+  [[ -f "$SOCKS5_MARKER" && -f "$SOCKS5_META" && -f "$SOCKS5_LEGACY_CONFIG" ]]
+}
+
+has_any_socks5_install() {
+  has_socks5_install || has_legacy_socks5_install
+}
+
+vpn_default_interface() {
+  ip route get 1.1.1.1 2>/dev/null | awk '
+    { for (i = 1; i <= NF; i++) if ($i == "dev" && (i + 1) <= NF) { print $(i + 1); exit } }
+  '
+}
+
+ensure_ubuntu_universe_for_packages() {
+  local package
+  local -a packages=("$@") missing=()
+
+  for package in "${packages[@]}"; do
+    pkg_has_package "$package" || missing+=("$package")
+  done
+  [[ ${#missing[@]} -gt 0 ]] || return 0
+
+  # Only Ubuntu splits these packages into a disabled-by-default component.
+  [[ "$(host_os_id)" == "ubuntu" ]] || return 0
+  pkg_manager_is_apt || return 0
+
+  yellow "Ubuntu 当前软件源缺少 ${missing[*]}，尝试启用 universe 仓库。"
+  pkg_install software-properties-common
+  pkg_enable_universe
+  pkg_refresh
+}
+
+require_apt_packages_available() {
+  local package
+  local -a missing=()
+  for package in "$@"; do
+    pkg_has_package "$package" || missing+=("$package")
+  done
+  if [[ ${#missing[@]} -gt 0 ]]; then
+    red "当前 Debian/Ubuntu 软件源缺少必要软件包: ${missing[*]}"
+    red "请检查发行版版本、APT 源组件及镜像完整性。"
+    return 1
+  fi
+}
+
+install_pptpd_from_verified_source() {
+  local tmp_dir archive source_dir jobs
+
+  yellow "当前发行版不提供 pptpd 软件包，使用固定源码构建 ${PPTPD_SOURCE_VERSION}。"
+  pkg_install build-essential libwrap0-dev ppp-dev
+  tmp_dir="$(mktemp -d)"
+  archive="${tmp_dir}/pptpd.tar.gz"
+  if ! curl_fsSL "$PPTPD_SOURCE_URL" -o "$archive" \
+    || ! verify_sha256 "$archive" "$PPTPD_SOURCE_SHA256" "pptpd ${PPTPD_SOURCE_VERSION}" \
+    || ! tar -xzf "$archive" --no-same-owner --no-same-permissions -C "$tmp_dir"; then
+    rm -rf "$tmp_dir"
+    return 1
+  fi
+  source_dir="${tmp_dir}/pptpd-${PPTPD_SOURCE_VERSION}"
+  [[ -f "$source_dir/configure" && -f "$source_dir/compat.c" ]] || {
+    rm -rf "$tmp_dir"
+    red "pptpd 源码包结构不符合预期。"
+    return 1
+  }
+  # pptpd 1.4.0 predates modern GCC's strict declarations.  Without this
+  # header strerror()/memset() are implicitly typed and unsafe on 64-bit.
+  if ! grep -q '^#include <string.h>$' "$source_dir/compat.c"; then
+    sed -i '/^#include <signal.h>$/a #include <string.h>' "$source_dir/compat.c"
+  fi
+  jobs="$(nproc 2>/dev/null || printf '1')"
+  if ! (
+    cd "$source_dir"
+    ./configure --prefix=/usr
+    make -j "$jobs"
+  ); then
+    rm -rf "$tmp_dir"
+    red "pptpd 源码构建失败。"
+    return 1
+  fi
+  [[ -x "$source_dir/pptpd" && -x "$source_dir/pptpctrl" ]] || {
+    rm -rf "$tmp_dir"
+    red "pptpd 源码构建未生成必要二进制。"
+    return 1
+  }
+  install -m 0755 "$source_dir/pptpd" /usr/sbin/pptpd
+  install -m 0755 "$source_dir/pptpctrl" /usr/sbin/pptpctrl
+  if [[ -x "$source_dir/bcrelay" ]]; then
+    install -m 0755 "$source_dir/bcrelay" /usr/sbin/bcrelay
+  fi
+  cat > "$L2TP_PPTP_PPTPD_UNIT" <<EOF
+[Unit]
+Description=PoPToP Point to Point Tunneling Server
+After=network.target
+
+[Service]
+Type=simple
+ExecStart=/usr/sbin/pptpd --fg
+Restart=on-failure
+RestartSec=3s
+
+[Install]
+WantedBy=multi-user.target
+EOF
+  chmod 0644 "$L2TP_PPTP_PPTPD_UNIT"
+  mkdir -p "$L2TP_PPTP_DIR"
+  : > "$L2TP_PPTP_PPTPD_SOURCE_MARKER"
+  chmod 0600 "$L2TP_PPTP_PPTPD_SOURCE_MARKER"
+  rm -rf "$tmp_dir"
+  green "pptpd ${PPTPD_SOURCE_VERSION} 源码后备安装完成。"
+}
+
+l2tp_pptp_package_install() {
+  pkg_prepare_host
+  pkg_refresh
+  # Debian 13 (trixie) no longer pulls the legacy ipsec/starter frontend from
+  # the strongswan meta package.  This installer writes ipsec.conf, so the
+  # starter package must be installed explicitly on both Debian and Ubuntu.
+  ensure_ubuntu_universe_for_packages xl2tpd strongswan strongswan-starter ppp
+  require_apt_packages_available xl2tpd strongswan strongswan-starter ppp
+  pkg_install xl2tpd strongswan strongswan-starter ppp iproute2 iptables kmod procps curl ca-certificates tar gzip
+  if pkg_has_package pptpd; then
+    pkg_install pptpd
+  else
+    install_pptpd_from_verified_source
+  fi
+}
+
+# Thin aliases kept for the L2TP/PPTP code paths: the rule grammar lives in
+# fw_*, these only name the intent of each call site.
+l2tp_pptp_iptables() { fw_iptables "$@"; }
+l2tp_pptp_iptables_delete_all() { fw_rule_delete_all "$@"; }
+l2tp_pptp_iptables_insert() { fw_rule_insert "$@"; }
+
+l2tp_pptp_firewall_remove_rules() {
+  local iface="${1:-}"
+  local subnet
+
+  [[ -n "$iface" ]] || return 0
+
+  # Remove both the current rules and the append-only rules created by older
+  # versions.  Re-adding them at position 1 below makes them work even when a
+  # hosting image has a DROP policy or an earlier reject in FORWARD.
+  for subnet in 10.99.0.0/24 10.99.1.0/24; do
+    l2tp_pptp_iptables_delete_all filter FORWARD \
+      -i ppp+ -o "$iface" -s "$subnet" -j ACCEPT || true
+    l2tp_pptp_iptables_delete_all filter FORWARD \
+      -i "$iface" -o ppp+ -d "$subnet" -m conntrack --ctstate RELATED,ESTABLISHED -j ACCEPT || true
+  done
+  l2tp_pptp_iptables_delete_all filter FORWARD -i ppp+ -o "$iface" -j ACCEPT || true
+  l2tp_pptp_iptables_delete_all filter FORWARD \
+    -i "$iface" -o ppp+ -m conntrack --ctstate RELATED,ESTABLISHED -j ACCEPT || true
+  l2tp_pptp_iptables_delete_all filter INPUT \
+    -p udp -m multiport --dports 500,4500,1701 -j ACCEPT || true
+  l2tp_pptp_iptables_delete_all filter INPUT -p tcp --dport 1723 -j ACCEPT || true
+  l2tp_pptp_iptables_delete_all filter INPUT -p 47 -j ACCEPT || true
+  l2tp_pptp_iptables_delete_all nat POSTROUTING \
+    -s 10.99.0.0/24 -o "$iface" -j MASQUERADE || true
+  l2tp_pptp_iptables_delete_all nat POSTROUTING \
+    -s 10.99.1.0/24 -o "$iface" -j MASQUERADE || true
+}
+
+l2tp_pptp_firewall_add() {
+  local iface="${L2TP_PPTP_IFACE:-}"
+  local subnet
+
+  [[ -n "$iface" ]] || iface="$(vpn_default_interface)"
+  [[ -n "$iface" ]] || { red "无法识别公网网卡，无法配置 VPN 转发/NAT。"; return 1; }
+  fw_require || return 1
+  L2TP_PPTP_IFACE="$iface"
+
+  printf 'net.ipv4.ip_forward=1\n' > "$L2TP_PPTP_SYSCTL"
+  if ! sysctl_load_file "$L2TP_PPTP_SYSCTL"; then
+    red "无法启用 net.ipv4.ip_forward，VPN 转发不会生效。"
+    return 1
+  fi
+
+  # These helpers are needed for PPTP payload NAT on kernels where they are
+  # modular.  Failure is tolerated because some kernels build them in.
+  modprobe nf_conntrack_pptp >/dev/null 2>&1 || true
+  modprobe nf_nat_pptp >/dev/null 2>&1 || true
+  modprobe ppp_mppe >/dev/null 2>&1 || true
+  modprobe l2tp_ppp >/dev/null 2>&1 || true
+  modprobe pppol2tp >/dev/null 2>&1 || true
+
+  l2tp_pptp_firewall_remove_rules "$iface"
+  for subnet in 10.99.0.0/24 10.99.1.0/24; do
+    l2tp_pptp_iptables_insert filter FORWARD \
+      -i ppp+ -o "$iface" -s "$subnet" -j ACCEPT || return 1
+    l2tp_pptp_iptables_insert filter FORWARD \
+      -i "$iface" -o ppp+ -d "$subnet" \
+      -m conntrack --ctstate RELATED,ESTABLISHED -j ACCEPT || return 1
+  done
+  l2tp_pptp_iptables_insert filter INPUT \
+    -p udp -m multiport --dports 500,4500,1701 -j ACCEPT || return 1
+  l2tp_pptp_iptables_insert filter INPUT -p tcp --dport 1723 -j ACCEPT || return 1
+  l2tp_pptp_iptables_insert filter INPUT -p 47 -j ACCEPT || return 1
+  l2tp_pptp_iptables_insert nat POSTROUTING \
+    -s 10.99.0.0/24 -o "$iface" -j MASQUERADE || return 1
+  l2tp_pptp_iptables_insert nat POSTROUTING \
+    -s 10.99.1.0/24 -o "$iface" -j MASQUERADE || return 1
+
+  for subnet in 10.99.0.0/24 10.99.1.0/24; do
+    l2tp_pptp_iptables -t nat -C POSTROUTING \
+      -s "$subnet" -o "$iface" -j MASQUERADE >/dev/null 2>&1 || {
+      red "未能验证 ${subnet} 的 VPN NAT 规则。"
+      return 1
+    }
+  done
+}
+
+l2tp_pptp_firewall_remove() {
+  local iface="${L2TP_PPTP_IFACE:-}"
+  [[ -n "$iface" ]] || iface="$(vpn_default_interface)"
+  [[ -n "$iface" ]] || return 0
+  l2tp_pptp_firewall_remove_rules "$iface"
+}
+
+l2tp_pptp_write_firewall_service() {
+  svc_require_units || return 1
+  cat > "$L2TP_PPTP_FIREWALL_UNIT" <<EOF
+[Unit]
+Description=${APP_NAME} L2TP/PPTP forwarding and NAT rules
+After=network-online.target firewalld.service
+Wants=network-online.target
+Before=xl2tpd.service pptpd.service
+ConditionPathExists=${L2TP_PPTP_MARKER}
+
+[Service]
+Type=oneshot
+ExecStart=${INSTALL_SCRIPT} --l2tp-pptp-firewall
+RemainAfterExit=yes
+
+[Install]
+WantedBy=multi-user.target
+EOF
+  chmod 0644 "$L2TP_PPTP_FIREWALL_UNIT"
+}
+
+l2tp_pptp_backup_file() {
+  local file="$1" name
+  [[ -e "$file" ]] || return 0
+  name="$(basename "$file")"
+  [[ -e "$L2TP_PPTP_DIR/backup/$name" ]] || cp -a "$file" "$L2TP_PPTP_DIR/backup/$name"
+}
+
+l2tp_pptp_write_configs() {
+  local psk="$1"
+  mkdir -p "$L2TP_PPTP_DIR/backup" \
+    "$(dirname "$L2TP_PPTP_XL2TPD_CONF")" "$(dirname "$L2TP_PPTP_XL2TPD_OPTIONS")" \
+    "$(dirname "$L2TP_PPTP_PPTPD_OPTIONS")" "$(dirname "$L2TP_PPTP_USERS_FILE")" \
+    "$(dirname "$L2TP_PPTP_PPTPD_CONF")" "$(dirname "$L2TP_PPTP_MODULES_FILE")" \
+    "$(dirname "$L2TP_PPTP_FIREWALL_UNIT")"
+  chmod 0700 "$L2TP_PPTP_DIR" "$L2TP_PPTP_DIR/backup"
+
+  l2tp_pptp_backup_file "$L2TP_PPTP_IPSEC_CONF"
+  l2tp_pptp_backup_file "$L2TP_PPTP_IPSEC_SECRETS"
+  l2tp_pptp_backup_file "$L2TP_PPTP_XL2TPD_CONF"
+  l2tp_pptp_backup_file "$L2TP_PPTP_XL2TPD_OPTIONS"
+  l2tp_pptp_backup_file "$L2TP_PPTP_PPTPD_CONF"
+  l2tp_pptp_backup_file "$L2TP_PPTP_PPTPD_OPTIONS"
+  touch "$L2TP_PPTP_USERS_FILE"
+  chmod 0600 "$L2TP_PPTP_USERS_FILE"
+
+  cat > "$L2TP_PPTP_IPSEC_CONF" <<'EOF'
+config setup
+  uniqueids=no
+
+conn %default
+  keyexchange=ikev1
+  authby=secret
+  type=transport
+  left=%defaultroute
+  leftprotoport=17/1701
+  right=%any
+  rightprotoport=17/%any
+  ike=aes256-sha1-modp1024,aes128-sha1-modp1024,3des-sha1-modp1024!
+  esp=aes256-sha1,aes128-sha1,3des-sha1!
+  dpdaction=clear
+  dpddelay=300s
+  rekey=no
+
+conn l2tp-psk
+  auto=add
+EOF
+  printf '%%any %%any : PSK "%s"\n' "$psk" > "$L2TP_PPTP_IPSEC_SECRETS"
+  chmod 0600 "$L2TP_PPTP_IPSEC_SECRETS"
+
+  cat > "$L2TP_PPTP_XL2TPD_CONF" <<'EOF'
+[global]
+port = 1701
+
+[lns default]
+ip range = 10.99.0.10-10.99.0.99
+local ip = 10.99.0.1
+require authentication = yes
+require chap = yes
+refuse pap = yes
+name = l2tpd
+pppoptfile = /etc/ppp/options.xl2tpd
+length bit = yes
+EOF
+  cat > "$L2TP_PPTP_XL2TPD_OPTIONS" <<'EOF'
+name l2tpd
+auth
+mtu 1400
+mru 1400
+proxyarp
+require-mschap-v2
+noccp
+ipcp-accept-local
+ipcp-accept-remote
+lcp-echo-interval 30
+lcp-echo-failure 4
+connect-delay 5000
+ms-dns 1.1.1.1
+ms-dns 8.8.8.8
+EOF
+  cat > "$L2TP_PPTP_PPTPD_CONF" <<'EOF'
+option /etc/ppp/pptpd-options
+localip 10.99.1.1
+remoteip 10.99.1.10-99
+connections 100
+EOF
+  cat > "$L2TP_PPTP_PPTPD_OPTIONS" <<'EOF'
+name pptpd
+auth
+refuse-pap
+refuse-chap
+refuse-mschap
+require-mschap-v2
+proxyarp
+mtu 1400
+mru 1400
+ms-dns 1.1.1.1
+ms-dns 8.8.8.8
+EOF
+  chmod 0600 "$L2TP_PPTP_XL2TPD_OPTIONS" "$L2TP_PPTP_PPTPD_OPTIONS"
+  cat > "$L2TP_PPTP_MODULES_FILE" <<'EOF'
+nf_conntrack_pptp
+nf_nat_pptp
+ppp_mppe
+l2tp_ppp
+pppol2tp
+EOF
+  chmod 0644 "$L2TP_PPTP_MODULES_FILE"
+}
+
+l2tp_pptp_ensure_initial_user() {
+  local tmp
+  touch "$L2TP_PPTP_USERS_FILE"
+  if awk -v m="$L2TP_PPTP_USER_MARKER" 'index($0,m)>0 {found=1} END {exit !found}' \
+    "$L2TP_PPTP_USERS_FILE" 2>/dev/null; then
+    return 0
+  fi
+
+  tmp="$(mktemp)"
+  cat "$L2TP_PPTP_USERS_FILE" > "$tmp"
+  printf '"%s" * "%s" * %s\n' \
+    "$OPTIONAL_ACCESS_DEFAULT_USERNAME" "$OPTIONAL_ACCESS_DEFAULT_PASSWORD" \
+    "$L2TP_PPTP_USER_MARKER" >> "$tmp"
+  chmod 0600 "$tmp"
+  mv -f "$tmp" "$L2TP_PPTP_USERS_FILE"
+  L2TP_PPTP_INITIAL_USER_CREATED="1"
+}
+
+l2tp_pptp_strongswan_service() {
+  if svc_list_unit_files 2>/dev/null | grep -Eq '^strongswan-starter(\.service)?$'; then
+    printf '%s\n' strongswan-starter.service
+  elif svc_list_unit_files 2>/dev/null | grep -Eq '^strongswan-swanctl(\.service)?$'; then
+    printf '%s\n' strongswan-swanctl.service
+  elif svc_list_unit_files 2>/dev/null | grep -Eq '^strongswan(\.service)?$'; then
+    printf '%s\n' strongswan.service
+  fi
+}
+
+l2tp_pptp_ipsec_processes_running() {
+  pgrep -x charon >/dev/null 2>&1 || pgrep -x starter >/dev/null 2>&1
+}
+
+l2tp_pptp_stop_ipsec_clean() {
+  local service="${1:-}"
+  local attempt candidate
+
+  for candidate in strongswan-starter.service strongswan-swanctl.service strongswan.service; do
+    [[ "$candidate" == "$service" ]] && continue
+    svc_stop "$candidate" >/dev/null 2>&1 || true
+  done
+  [[ -z "$service" ]] || svc_stop "$service" >/dev/null 2>&1 || true
+  if command -v ipsec >/dev/null 2>&1; then
+    ipsec stop >/dev/null 2>&1 || true
+  fi
+  for attempt in {1..20}; do
+    if ! l2tp_pptp_ipsec_processes_running; then
+      break
+    fi
+    sleep 0.1
+  done
+  if l2tp_pptp_ipsec_processes_running; then
+    red "旧的 strongSwan 进程仍在运行，拒绝启动第二个实例。"
+    pgrep -a -x charon || true
+    pgrep -a -x starter || true
+    return 1
+  fi
+  rm -f /run/charon.pid /run/starter.charon.pid \
+    /var/run/charon.pid /var/run/starter.charon.pid
+}
+
+l2tp_pptp_start_ipsec() {
+  local service=""
+
+  service="$(l2tp_pptp_strongswan_service || true)"
+  l2tp_pptp_stop_ipsec_clean "$service" || return 1
+  if [[ -n "$service" ]]; then
+    svc_enable "$service" >/dev/null 2>&1 || return 1
+    svc_start "$service" >/dev/null 2>&1 || return 1
+  elif command -v ipsec >/dev/null 2>&1; then
+    ipsec start >/dev/null 2>&1 || return 1
+  else
+    red "未找到 strongSwan systemd 服务或 ipsec 命令。"
+    return 1
+  fi
+  sleep 1
+  if ! ss -H -lun 2>/dev/null | grep -Eq ':(500|4500)[[:space:]]'; then
+    red "strongSwan 启动后未监听 UDP 500/4500。"
+    if [[ -n "$service" ]]; then
+      svc_logs -u "$service" -n 50 --no-pager 2>/dev/null || true
+    fi
+    return 1
+  fi
+}
+
+l2tp_pptp_restart_services() {
+  local failed=0
+
+  svc_daemon_reload >/dev/null 2>&1 || true
+  if [[ -f "$L2TP_PPTP_FIREWALL_UNIT" ]]; then
+    svc_enable "$L2TP_PPTP_FIREWALL_SERVICE" >/dev/null 2>&1 || true
+    svc_restart "$L2TP_PPTP_FIREWALL_SERVICE" >/dev/null 2>&1 || \
+      svc_start "$L2TP_PPTP_FIREWALL_SERVICE" >/dev/null 2>&1 || {
+        red "VPN 转发/NAT 服务启动失败，请执行 svc_status ${L2TP_PPTP_FIREWALL_SERVICE} 查看日志。"
+        failed=1
+      }
+  fi
+  if ! l2tp_pptp_start_ipsec; then
+    red "strongSwan 服务启动失败，请检查 ipsec statusall 和日志。"
+    failed=1
+  fi
+  if ! svc_enable "$L2TP_PPTP_L2TP_SERVICE" >/dev/null 2>&1 || \
+    ! svc_restart "$L2TP_PPTP_L2TP_SERVICE" >/dev/null 2>&1; then
+    red "xl2tpd 服务启动失败，请执行 svc_status ${L2TP_PPTP_L2TP_SERVICE} 查看日志。"
+    failed=1
+  elif ! svc_is_active "$L2TP_PPTP_L2TP_SERVICE"; then
+    red "xl2tpd 启动后未保持 active。"
+    svc_logs -u "$L2TP_PPTP_L2TP_SERVICE" -n 50 --no-pager 2>/dev/null || true
+    failed=1
+  fi
+  if ! svc_enable "$L2TP_PPTP_PPTP_SERVICE" >/dev/null 2>&1 || \
+    ! svc_restart "$L2TP_PPTP_PPTP_SERVICE" >/dev/null 2>&1; then
+    red "pptpd 服务启动失败，请执行 svc_status ${L2TP_PPTP_PPTP_SERVICE} 查看日志。"
+    failed=1
+  elif ! svc_is_active "$L2TP_PPTP_PPTP_SERVICE"; then
+    red "pptpd 启动后未保持 active。"
+    svc_logs -u "$L2TP_PPTP_PPTP_SERVICE" -n 50 --no-pager 2>/dev/null || true
+      failed=1
+  fi
+  (( failed == 0 ))
+}
+
+l2tp_pptp_install() {
+  require_root
+  L2TP_PPTP_INITIAL_USER_CREATED="0"
+  l2tp_pptp_package_install
+  install_self_script || return 1
+  mkdir -p "$L2TP_PPTP_DIR"
+  local psk iface
+  if has_l2tp_pptp_install; then
+    # shellcheck disable=SC1090
+    source "$L2TP_PPTP_META"
+  fi
+  psk="${L2TP_PPTP_PSK:-}"
+  if [[ -z "$psk" ]]; then
+    psk="$(openssl rand -hex 20)"
+  fi
+  iface="${L2TP_PPTP_IFACE:-$(vpn_default_interface)}"
+  [[ -n "$iface" ]] || { red "无法识别公网网卡。"; return 1; }
+  if [[ -z "${L2TP_PPTP_FORWARD_BEFORE:-}" ]]; then
+    L2TP_PPTP_FORWARD_BEFORE="$(sysctl_read net.ipv4.ip_forward)"
+    [[ -n "$L2TP_PPTP_FORWARD_BEFORE" ]] || L2TP_PPTP_FORWARD_BEFORE="0"
+  fi
+  L2TP_PPTP_PSK="$psk"
+  L2TP_PPTP_IFACE="$iface"
+  l2tp_pptp_write_configs "$psk"
+  l2tp_pptp_ensure_initial_user
+  l2tp_pptp_write_firewall_service
+  l2tp_pptp_firewall_add
+  printf 'L2TP_PPTP_PSK=%q\nL2TP_PPTP_IFACE=%q\nL2TP_PPTP_FORWARD_BEFORE=%q\n' \
+    "$psk" "$iface" "${L2TP_PPTP_FORWARD_BEFORE:-0}" > "$L2TP_PPTP_META"
+  chmod 0600 "$L2TP_PPTP_META"
+  : > "$L2TP_PPTP_MARKER"
+  chmod 0600 "$L2TP_PPTP_MARKER"
+  l2tp_pptp_restart_services
+  green "L2TP/IPsec + PPTP 已安装。"
+  yellow "PPTP 使用已过时的 MS-CHAPv2，仅建议在兼容旧设备时使用。"
+  echo "公网网卡: $iface"
+  echo "IPsec PSK: $psk"
+  echo "端口: UDP 500/4500/1701，TCP 1723（另需 GRE 协议）"
+  if [[ "$L2TP_PPTP_INITIAL_USER_CREATED" == "1" ]]; then
+    echo "初始用户名: $OPTIONAL_ACCESS_DEFAULT_USERNAME"
+    echo "初始密码: $OPTIONAL_ACCESS_DEFAULT_PASSWORD"
+  fi
+  if ! l2tp_pptp_show_users; then
+    yellow "当前还没有 VPN 用户，请在子菜单中选择「增加用户」。"
+  fi
+}
+
+l2tp_pptp_show_users() {
+  local found=0 ip_forward="unknown" nat_status="missing"
+  if ! has_l2tp_pptp_install; then
+    red "L2TP/PPTP 尚未安装"
+    return 1
+  fi
+  # shellcheck disable=SC1090
+  source "$L2TP_PPTP_META"
+  echo "========== L2TP/PPTP =========="
+  echo "状态: $(svc_active_state "$L2TP_PPTP_L2TP_SERVICE" 2>/dev/null || true) / $(svc_active_state "$L2TP_PPTP_PPTP_SERVICE" 2>/dev/null || true)"
+  echo "公网网卡: ${L2TP_PPTP_IFACE:-unknown}"
+  ip_forward="$(sysctl_read net.ipv4.ip_forward)"
+  [[ -n "$ip_forward" ]] || ip_forward="unknown"
+  if [[ -n "${L2TP_PPTP_IFACE:-}" ]] && l2tp_pptp_iptables -t nat -C POSTROUTING \
+    -s 10.99.0.0/24 -o "$L2TP_PPTP_IFACE" -j MASQUERADE >/dev/null 2>&1; then
+    nat_status="enabled"
+  fi
+  echo "IPv4 转发: ${ip_forward}"
+  echo "L2TP NAT: ${nat_status}"
+  echo "IPsec PSK: ${L2TP_PPTP_PSK:-unknown}"
+  echo "端口: UDP 500/4500/1701，TCP 1723 + GRE"
+  echo "用户:"
+  while IFS= read -r line; do
+    [[ -n "$line" ]] || continue
+    printf '  %s\n' "${line%% *}"
+    found=1
+  done < <(awk -v m="$L2TP_PPTP_USER_MARKER" '
+    { u=$1; gsub(/^"/, "", u); gsub(/"$/, "", u); if (index($0,m)>0) print u }
+  ' "$L2TP_PPTP_USERS_FILE" 2>/dev/null)
+  [[ "$found" == "1" ]] || echo "  （暂无）"
+  yellow "警告：PPTP 不具备现代 VPN 的安全性，优先使用 L2TP/IPsec。"
+}
+
+l2tp_pptp_add_user() {
+  require_root
+  has_l2tp_pptp_install || { red "请先安装 L2TP/PPTP。"; return 1; }
+  local username password password2 tmp
+  read -r -p "用户名（仅字母、数字、._-）: " username
+  [[ "$username" =~ ^[A-Za-z0-9_.-]{1,32}$ ]] || { red "用户名格式无效。"; return 1; }
+  read -r -s -p "密码（至少 8 位，不含空格、引号、反斜杠）: " password; echo
+  read -r -s -p "再次输入密码: " password2; echo
+  [[ "$password" == "$password2" && ${#password} -ge 8 && "$password" != *[[:space:]]* && "$password" != *'"'* && "$password" != *\\* ]] || {
+    red "密码不符合要求或两次输入不一致。"; return 1;
+  }
+  umask 077
+  touch "$L2TP_PPTP_USERS_FILE"
+  tmp="$(mktemp)"
+  awk -v u="$username" -v m="$L2TP_PPTP_USER_MARKER" '
+    { first=$1; gsub(/^"/, "", first); gsub(/"$/, "", first); if (first==u && index($0,m)>0) next; print }
+  ' "$L2TP_PPTP_USERS_FILE" > "$tmp"
+  printf '"%s" * "%s" * %s\n' "$username" "$password" "$L2TP_PPTP_USER_MARKER" >> "$tmp"
+  chmod 0600 "$tmp"
+  mv -f "$tmp" "$L2TP_PPTP_USERS_FILE"
+  l2tp_pptp_restart_services
+  green "VPN 用户已添加 / 更新：$username"
+}
+
+l2tp_pptp_delete_user() {
+  require_root
+  has_l2tp_pptp_install || { red "请先安装 L2TP/PPTP。"; return 1; }
+  local username tmp
+  l2tp_pptp_show_users || true
+  read -r -p "请输入要删除的用户名: " username
+  [[ "$username" =~ ^[A-Za-z0-9_.-]{1,32}$ ]] || { red "用户名格式无效。"; return 1; }
+  tmp="$(mktemp)"
+  awk -v u="$username" -v m="$L2TP_PPTP_USER_MARKER" '
+    { first=$1; gsub(/^"/, "", first); gsub(/"$/, "", first); if (first==u && index($0,m)>0) next; print }
+  ' "$L2TP_PPTP_USERS_FILE" > "$tmp"
+  if cmp -s "$tmp" "$L2TP_PPTP_USERS_FILE"; then
+    rm -f "$tmp"
+    red "未找到由本工具箱管理的用户：$username"
+    return 1
+  fi
+  chmod 0600 "$tmp"
+  mv -f "$tmp" "$L2TP_PPTP_USERS_FILE"
+  l2tp_pptp_restart_services
+  green "VPN 用户已删除：$username"
+}
+
+l2tp_pptp_uninstall() {
+  require_root
+  local confirm="${1:-confirm}" backup name tmp file ipsec_service
+  has_l2tp_pptp_install || { red "L2TP/PPTP 尚未安装"; return 1; }
+  if [[ "$confirm" != "all" ]]; then
+    read -r -p "确认卸载 L2TP/IPsec + PPTP？[y/N]: " confirm
+    [[ "$confirm" =~ ^[Yy]$ ]] || return 0
+  fi
+  # shellcheck disable=SC1090
+  source "$L2TP_PPTP_META"
+  # Stop before restoring shared configuration files.
+  svc_disable_now "$L2TP_PPTP_FIREWALL_SERVICE" \
+    "$L2TP_PPTP_L2TP_SERVICE" "$L2TP_PPTP_PPTP_SERVICE" >/dev/null 2>&1 || true
+  for ipsec_service in strongswan-starter.service strongswan-swanctl.service strongswan.service; do
+    svc_disable_now "$ipsec_service" >/dev/null 2>&1 || true
+  done
+  ipsec_service="$(l2tp_pptp_strongswan_service || true)"
+  l2tp_pptp_stop_ipsec_clean "$ipsec_service" || true
+  l2tp_pptp_firewall_remove
+  if [[ -f "$L2TP_PPTP_USERS_FILE" ]]; then
+    tmp="$(mktemp)"
+    awk -v m="$L2TP_PPTP_USER_MARKER" 'index($0,m)==0 {print}' "$L2TP_PPTP_USERS_FILE" > "$tmp"
+    chmod 0600 "$tmp"
+    mv -f "$tmp" "$L2TP_PPTP_USERS_FILE"
+  fi
+  for name in ipsec.conf ipsec.secrets xl2tpd.conf options.xl2tpd pptpd.conf pptpd-options; do
+    backup="$L2TP_PPTP_DIR/backup/$name"
+    case "$name" in
+      ipsec.conf) file="$L2TP_PPTP_IPSEC_CONF" ;;
+      ipsec.secrets) file="$L2TP_PPTP_IPSEC_SECRETS" ;;
+      xl2tpd.conf) file="$L2TP_PPTP_XL2TPD_CONF" ;;
+      options.xl2tpd) file="$L2TP_PPTP_XL2TPD_OPTIONS" ;;
+      pptpd.conf) file="$L2TP_PPTP_PPTPD_CONF" ;;
+      pptpd-options) file="$L2TP_PPTP_PPTPD_OPTIONS" ;;
+    esac
+    if [[ -f "$backup" ]]; then cp -a "$backup" "$file"; else rm -f "$file"; fi
+  done
+  rm -f "$L2TP_PPTP_SYSCTL"
+  rm -f "$L2TP_PPTP_MODULES_FILE" "$L2TP_PPTP_FIREWALL_UNIT"
+  if [[ -f "$L2TP_PPTP_PPTPD_SOURCE_MARKER" ]]; then
+    rm -f /usr/sbin/pptpd /usr/sbin/pptpctrl /usr/sbin/bcrelay "$L2TP_PPTP_PPTPD_UNIT"
+    svc_daemon_reload >/dev/null 2>&1 || true
+  fi
+  if [[ "${L2TP_PPTP_FORWARD_BEFORE:-1}" == "0" ]]; then
+    sysctl_write net.ipv4.ip_forward=0 || true
+  fi
+  svc_daemon_reload >/dev/null 2>&1 || true
+  sysctl_apply_all || true
+  rm -rf "$L2TP_PPTP_DIR"
+  green "L2TP/PPTP 已卸载（发行版软件包未自动删除）。"
+}
+
+l2tp_pptp_menu() {
+  while true; do
+    clear || true
+    cat <<'EOF'
+========== L2TP/IPsec + PPTP 管理 ==========
+1) 安装 / 重装
+2) 查看状态 / PSK / 用户
+3) 增加用户
+4) 删除用户
+5) 重启服务
+6) 卸载
+0) 返回
+EOF
+    read -r -p "请选择 [0-6]: " choice || break
+    case "$choice" in
+      1) run_with_install_lock l2tp_pptp_install; pause ;;
+      2) l2tp_pptp_show_users; pause ;;
+      3) run_with_install_lock l2tp_pptp_add_user; pause ;;
+      4) run_with_install_lock l2tp_pptp_delete_user; pause ;;
+      5) run_with_install_lock l2tp_pptp_restart_services; pause ;;
+      6) run_with_install_lock l2tp_pptp_uninstall; pause ;;
+      0) return ;;
+      *) yellow "无效选项"; pause ;;
+    esac
+  done
+}
+
+socks5_package_install() {
+  pkg_prepare_host
+  pkg_refresh
+  pkg_install curl ca-certificates tar gzip python3 iproute2 iptables
+  install_sing_box
+}
+
+socks5_prepare_service_account() {
+  if acct_ensure_group_created "$SOCKS5_SERVICE_GROUP"; then
+    SOCKS5_SERVICE_GROUP_CREATED="1"
+  fi
+  if acct_ensure_user_created "$SOCKS5_SERVICE_USER" "$SOCKS5_SERVICE_GROUP" /nonexistent; then
+    SOCKS5_SERVICE_USER_CREATED="1"
+  fi
+}
+
+socks5_write_config() {
+  local port="${1:-${SOCKS5_PORT:-}}"
+  [[ "$port" =~ ^[0-9]+$ ]] || { red "SOCKS5 端口状态无效。"; return 1; }
+  [[ -f "$SOCKS5_USERS_FILE" ]] || : > "$SOCKS5_USERS_FILE"
+
+  python3 - "$SOCKS5_USERS_FILE" "$SOCKS5_CONFIG" "$port" <<'PY'
+import json
+import os
+import secrets
+import sys
+import tempfile
+
+users_path, config_path, port_text = sys.argv[1:]
+users = []
+with open(users_path, "r", encoding="utf-8") as source:
+    for number, raw in enumerate(source, 1):
+        raw = raw.rstrip("\n")
+        if not raw:
+            continue
+        try:
+            username, password = raw.split("\t", 1)
+        except ValueError as exc:
+            raise SystemExit(f"invalid SOCKS5 user record at line {number}") from exc
+        users.append({"username": username, "password": password})
+
+if not users:
+    users.append({"username": "__disabled__", "password": secrets.token_urlsafe(48)})
+
+config = {
+    "log": {"level": "info", "timestamp": True},
+    "inbounds": [
+        {
+            "type": "socks",
+            "tag": "socks-in",
+            "listen": "0.0.0.0",
+            "listen_port": int(port_text),
+            "users": users,
+        }
+    ],
+    "outbounds": [{"type": "direct", "tag": "direct"}],
+    "route": {"final": "direct"},
+}
+
+directory = os.path.dirname(config_path)
+fd, temporary = tempfile.mkstemp(prefix=".config.json.", dir=directory)
+try:
+    with os.fdopen(fd, "w", encoding="utf-8") as output:
+        json.dump(config, output, ensure_ascii=False, indent=2)
+        output.write("\n")
+        output.flush()
+        os.fsync(output.fileno())
+    os.chmod(temporary, 0o640)
+    os.replace(temporary, config_path)
+finally:
+    if os.path.exists(temporary):
+        os.unlink(temporary)
+PY
+
+  chown "root:${SOCKS5_SERVICE_GROUP}" "$SOCKS5_CONFIG" "$SOCKS5_USERS_FILE"
+  chmod 0640 "$SOCKS5_CONFIG" "$SOCKS5_USERS_FILE"
+}
+
+socks5_ensure_initial_user() {
+  [[ -s "$SOCKS5_USERS_FILE" ]] && return 0
+  printf '%s\t%s\n' \
+    "$OPTIONAL_ACCESS_DEFAULT_USERNAME" "$OPTIONAL_ACCESS_DEFAULT_PASSWORD" \
+    > "$SOCKS5_USERS_FILE"
+  chown "root:${SOCKS5_SERVICE_GROUP}" "$SOCKS5_USERS_FILE"
+  chmod 0640 "$SOCKS5_USERS_FILE"
+  SOCKS5_INITIAL_USER_CREATED="1"
+}
+
+socks5_write_service() {
+  svc_require_units || return 1
+  cat > "$SOCKS5_UNIT" <<EOF
+[Unit]
+Description=${APP_NAME} authenticated SOCKS5 service
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=${SOCKS5_SERVICE_USER}
+Group=${SOCKS5_SERVICE_GROUP}
+ExecStartPre=+${INSTALL_BIN} -d -o root -g root -m 0711 ${STATE_DIR}
+ExecStart=${SING_BOX_BIN} run -c ${SOCKS5_CONFIG}
+Restart=on-failure
+RestartSec=3s
+UMask=0027
+LimitNOFILE=262144
+TasksMax=4096
+NoNewPrivileges=true
+PrivateTmp=true
+PrivateDevices=true
+ProtectHome=true
+ProtectSystem=strict
+ProtectControlGroups=true
+ProtectKernelModules=true
+ProtectKernelTunables=true
+ProtectKernelLogs=true
+CapabilityBoundingSet=
+LockPersonality=true
+MemoryDenyWriteExecute=true
+RestrictRealtime=true
+RestrictSUIDSGID=true
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6 AF_NETLINK
+SystemCallArchitectures=native
+
+[Install]
+WantedBy=multi-user.target
+EOF
+  chmod 0644 "$SOCKS5_UNIT"
+}
+
+socks5_validate_config() {
+  "$SING_BOX_BIN" check -c "$SOCKS5_CONFIG"
+}
+
+socks5_validate_runtime_access() {
+  if ! acct_can_read_as "$SOCKS5_SERVICE_USER" "$SOCKS5_CONFIG"; then
+    red "SOCKS5 服务账户无法读取配置，请检查状态目录逐级权限。"
+    return 1
+  fi
+}
+
+socks5_cleanup_legacy_dante() {
+  local username
+  has_legacy_socks5_install || return 0
+  yellow "检测到旧版 Dante SOCKS5，正在迁移到跨发行版 sing-box 独立服务。"
+  svc_disable_now "$SOCKS5_LEGACY_SERVICE" >/dev/null 2>&1 || true
+  if [[ -f "$SOCKS5_LEGACY_USERS_FILE" ]]; then
+    while IFS= read -r username; do
+      [[ "$username" =~ ^[A-Za-z0-9_.-]{1,32}$ ]] || continue
+      acct_delete_user "$username"
+    done < "$SOCKS5_LEGACY_USERS_FILE"
+  fi
+  if [[ -f "$SOCKS5_LEGACY_CONFIG_BACKUP" ]]; then
+    cp -a "$SOCKS5_LEGACY_CONFIG_BACKUP" "$SOCKS5_LEGACY_CONFIG"
+  else
+    rm -f "$SOCKS5_LEGACY_CONFIG"
+  fi
+  rm -f "$SOCKS5_LEGACY_USERS_FILE" "$SOCKS5_MARKER"
+  yellow "旧版系统账户密码无法安全迁移，请安装完成后重新增加 SOCKS5 用户。"
+}
+
+socks5_firewall_add() {
+  fw_allow_input_tcp "${1:-}" >/dev/null 2>&1 || true
+}
+
+socks5_firewall_remove() {
+  fw_deny_input_tcp "${1:-}" >/dev/null 2>&1 || true
+}
+
+socks5_install() {
+  require_root
+  SOCKS5_INITIAL_USER_CREATED="0"
+  socks5_package_install
+  local port input_port old_port=""
+  if has_legacy_socks5_install; then
+    # shellcheck disable=SC1090
+    source "$SOCKS5_META"
+    old_port="${SOCKS5_PORT:-}"
+    socks5_cleanup_legacy_dante
+  elif has_socks5_install; then
+    # shellcheck disable=SC1090
+    source "$SOCKS5_META"
+    old_port="${SOCKS5_PORT:-}"
+  fi
+  port="${SOCKS5_PORT:-$SOCKS5_DEFAULT_PORT}"
+  read -r -p "SOCKS5 监听端口 [${port}]: " input_port
+  port="${input_port:-$port}"
+  if [[ ! "$port" =~ ^[0-9]+$ ]] || (( port < 1024 || port > 65535 )); then
+    red "端口必须在 1024-65535。"
+    return 1
+  fi
+  if port_in_use "$port" && [[ "${SOCKS5_PORT:-}" != "$port" ]]; then
+    red "TCP 端口 $port 已被占用。"
+    show_port_usage "$port"
+    return 1
+  fi
+
+  mkdir -p "$SOCKS5_DIR"
+  state_dir_allow_service_traversal
+  socks5_prepare_service_account
+  chown "root:${SOCKS5_SERVICE_GROUP}" "$SOCKS5_DIR"
+  chmod 0750 "$SOCKS5_DIR"
+  touch "$SOCKS5_USERS_FILE"
+  socks5_ensure_initial_user
+  socks5_write_config "$port"
+  socks5_validate_config
+  socks5_write_service
+  socks5_validate_runtime_access
+  printf 'SOCKS5_PORT=%q\nSOCKS5_SERVICE_USER_CREATED=%q\nSOCKS5_SERVICE_GROUP_CREATED=%q\n' \
+    "$port" "$SOCKS5_SERVICE_USER_CREATED" "$SOCKS5_SERVICE_GROUP_CREATED" > "$SOCKS5_META"
+  chmod 0600 "$SOCKS5_META"
+  : > "$SOCKS5_MARKER"
+  chmod 0600 "$SOCKS5_MARKER"
+  if [[ -n "$old_port" && "$old_port" != "$port" ]]; then
+    socks5_firewall_remove "$old_port"
+  fi
+  socks5_firewall_add "$port"
+  svc_daemon_reload >/dev/null 2>&1 || true
+  svc_enable "$SOCKS5_SERVICE" >/dev/null 2>&1 || true
+  svc_restart "$SOCKS5_SERVICE"
+  sleep 1
+  if ! svc_is_active "$SOCKS5_SERVICE"; then
+    svc_logs -u "$SOCKS5_SERVICE" -n 50 --no-pager 2>/dev/null || true
+    red "SOCKS5 服务启动失败。"
+    return 1
+  fi
+  green "SOCKS5 已安装：0.0.0.0:$port（sing-box 独立服务，用户名密码认证）"
+  if [[ "$SOCKS5_INITIAL_USER_CREATED" == "1" ]]; then
+    echo "初始用户名: $OPTIONAL_ACCESS_DEFAULT_USERNAME"
+    echo "初始密码: $OPTIONAL_ACCESS_DEFAULT_PASSWORD"
+  fi
+  socks5_show
+}
+
+socks5_show() {
+  if has_legacy_socks5_install; then
+    # shellcheck disable=SC1090
+    source "$SOCKS5_META"
+    echo "========== SOCKS5 =========="
+    echo "状态: $(svc_active_state "$SOCKS5_LEGACY_SERVICE" 2>/dev/null || true)"
+    echo "监听: 0.0.0.0:${SOCKS5_PORT:-unknown}"
+    echo "内核: Dante（旧版）"
+    echo "用户:"
+    if [[ -s "$SOCKS5_LEGACY_USERS_FILE" ]]; then sed 's/^/  /' "$SOCKS5_LEGACY_USERS_FILE"; else echo "  （暂无）"; fi
+    yellow "这是旧版 Dante 安装，请选择「安装 / 重装」迁移到跨系统 sing-box 服务。"
+    return 0
+  fi
+  has_socks5_install || { red "SOCKS5 尚未安装"; return 1; }
+  # shellcheck disable=SC1090
+  source "$SOCKS5_META"
+  echo "========== SOCKS5 =========="
+  echo "状态: $(svc_active_state "$SOCKS5_SERVICE" 2>/dev/null || true)"
+  echo "监听: 0.0.0.0:${SOCKS5_PORT:-unknown}"
+  echo "内核: sing-box ${SING_BOX_VERSION}（独立 systemd 服务）"
+  if [[ -s "$SOCKS5_USERS_FILE" ]]; then
+    while IFS=$'\t' read -r username password; do
+      [[ -n "$username" ]] || continue
+      printf '认证: %s %s\n' "$username" "$password"
+    done < "$SOCKS5_USERS_FILE"
+  else
+    echo "认证: （暂无）"
+  fi
+}
+
+socks5_add_user() {
+  require_root
+  if has_legacy_socks5_install; then
+    red "检测到旧版 Dante，请先执行「安装 / 重装」完成迁移。"
+    return 1
+  fi
+  has_socks5_install || { red "请先安装 SOCKS5。"; return 1; }
+  local username password password2 tmp
+  read -r -p "SOCKS5 用户名（仅字母、数字、._-）: " username
+  [[ "$username" =~ ^[A-Za-z0-9_.-]{1,32}$ ]] || { red "用户名格式无效。"; return 1; }
+  read -r -s -p "密码（至少 8 位）: " password; echo
+  read -r -s -p "再次输入密码: " password2; echo
+  [[ "$password" == "$password2" && ${#password} -ge 8 && "$password" != *[[:space:]]* ]] || {
+    red "密码不符合要求或两次输入不一致。"; return 1;
+  }
+  tmp="$(mktemp)"
+  awk -F '\t' -v u="$username" '$1 != u {print}' "$SOCKS5_USERS_FILE" > "$tmp"
+  printf '%s\t%s\n' "$username" "$password" >> "$tmp"
+  chown "root:${SOCKS5_SERVICE_GROUP}" "$tmp"
+  chmod 0640 "$tmp"
+  mv -f "$tmp" "$SOCKS5_USERS_FILE"
+  # shellcheck disable=SC1090
+  source "$SOCKS5_META"
+  socks5_write_config "$SOCKS5_PORT"
+  socks5_validate_config
+  svc_restart "$SOCKS5_SERVICE"
+  green "SOCKS5 用户已添加：$username"
+}
+
+socks5_delete_user() {
+  require_root
+  if has_legacy_socks5_install; then
+    red "检测到旧版 Dante，请先执行「安装 / 重装」完成迁移。"
+    return 1
+  fi
+  has_socks5_install || { red "请先安装 SOCKS5。"; return 1; }
+  local username tmp
+  socks5_show || true
+  read -r -p "请输入要删除的 SOCKS5 用户: " username
+  [[ "$username" =~ ^[A-Za-z0-9_.-]{1,32}$ ]] || { red "用户名格式无效。"; return 1; }
+  if ! awk -F '\t' -v u="$username" '$1 == u {found=1} END {exit !found}' "$SOCKS5_USERS_FILE"; then
+    red "未找到由本工具箱管理的用户：$username"
+    return 1
+  fi
+  tmp="$(mktemp)"
+  awk -F '\t' -v u="$username" '$1 != u {print}' "$SOCKS5_USERS_FILE" > "$tmp"
+  chown "root:${SOCKS5_SERVICE_GROUP}" "$tmp"
+  chmod 0640 "$tmp"
+  mv -f "$tmp" "$SOCKS5_USERS_FILE"
+  # shellcheck disable=SC1090
+  source "$SOCKS5_META"
+  socks5_write_config "$SOCKS5_PORT"
+  socks5_validate_config
+  svc_restart "$SOCKS5_SERVICE"
+  green "SOCKS5 用户已删除：$username"
+}
+
+socks5_uninstall() {
+  require_root
+  local confirm="${1:-confirm}" legacy=0
+  if has_legacy_socks5_install; then
+    legacy=1
+  elif ! has_socks5_install; then
+    red "SOCKS5 尚未安装"
+    return 1
+  fi
+  if [[ "$confirm" != "all" ]]; then
+    read -r -p "确认卸载 SOCKS5？[y/N]: " confirm
+    [[ "$confirm" =~ ^[Yy]$ ]] || return 0
+  fi
+  # shellcheck disable=SC1090
+  source "$SOCKS5_META"
+  [[ -n "${SOCKS5_PORT:-}" ]] && socks5_firewall_remove "$SOCKS5_PORT"
+  if [[ "$legacy" == "1" ]]; then
+    socks5_cleanup_legacy_dante
+  else
+    svc_disable_now "$SOCKS5_SERVICE" >/dev/null 2>&1 || true
+    rm -f "$SOCKS5_UNIT"
+  fi
+  rm -rf "$SOCKS5_DIR"
+  svc_daemon_reload >/dev/null 2>&1 || true
+  if [[ "${SOCKS5_SERVICE_USER_CREATED:-0}" == "1" ]]; then
+    acct_delete_user "$SOCKS5_SERVICE_USER"
+  fi
+  if [[ "${SOCKS5_SERVICE_GROUP_CREATED:-0}" == "1" ]]; then
+    acct_delete_group "$SOCKS5_SERVICE_GROUP"
+  fi
+  green "SOCKS5 已卸载（共享 sing-box 二进制未删除）。"
+}
+
+socks5_restart() {
+  if has_legacy_socks5_install; then
+    svc_restart "$SOCKS5_LEGACY_SERVICE"
+  elif has_socks5_install; then
+    socks5_validate_config
+    svc_restart "$SOCKS5_SERVICE"
+  else
+    red "SOCKS5 尚未安装"
+    return 1
+  fi
+}
+
+socks5_menu() {
+  while true; do
+    clear || true
+    cat <<'EOF'
+========== SOCKS5 管理 ==========
+1) 安装 / 重装
+2) 查看状态 / 用户
+3) 增加用户
+4) 删除用户
+5) 重启服务
+6) 卸载
+0) 返回
+EOF
+    read -r -p "请选择 [0-6]: " choice || break
+    case "$choice" in
+      1) run_with_install_lock socks5_install; pause ;;
+      2) socks5_show; pause ;;
+      3) run_with_install_lock socks5_add_user; pause ;;
+      4) run_with_install_lock socks5_delete_user; pause ;;
+      5) run_with_install_lock socks5_restart; pause ;;
+      6) run_with_install_lock socks5_uninstall; pause ;;
+      0) return ;;
+      *) yellow "无效选项"; pause ;;
+    esac
+  done
+}
+
 uninstall_menu() {
   local choice
 
-  if ! load_state; then
+  if ! load_state && ! has_l2tp_pptp_install && ! has_any_socks5_install; then
     red "未检测到安装记录"
     return
   fi
@@ -5357,8 +9890,14 @@ uninstall_menu() {
   if has_argo_install; then
     echo "5) 仅卸载 Argo / Cloudflare Tunnel"
   fi
+  if has_l2tp_pptp_install; then
+    echo "6) 仅卸载 L2TP/IPsec + PPTP"
+  fi
+  if has_any_socks5_install; then
+    echo "7) 仅卸载 SOCKS5"
+  fi
   echo "0) 返回"
-  read -r -p "请选择: " choice
+  read -r -p "请选择: " choice || return 0
 
   case "$choice" in
     1) uninstall_all ;;
@@ -5382,25 +9921,54 @@ uninstall_menu() {
         uninstall_argo
       fi
       ;;
+    6)
+      if has_l2tp_pptp_install; then
+        l2tp_pptp_uninstall
+      fi
+      ;;
+    7)
+      if has_any_socks5_install; then
+        socks5_uninstall
+      fi
+      ;;
     *)
       ;;
   esac
 }
 
 show_status() {
-  local argo_refresh_path_status argo_refresh_status bbr_cc bbr_qdisc bin kernel sing_box_status nginx_status sub_status argo_status tcp_ports udp_ports
+  local argo_refresh_path_status argo_refresh_status bbr_cc bbr_qdisc bin kernel sing_box_status nginx_status sub_status argo_status vpngate_status tcp_ports udp_ports l2tp_status pptp_status socks5_status
 
   load_state || true
 
   kernel="$(uname -r 2>/dev/null || true)"
-  sing_box_status="$(systemctl is-active "$SING_BOX_SERVICE" 2>/dev/null || true)"
-  nginx_status="$(systemctl is-active nginx 2>/dev/null || true)"
-  sub_status="$(systemctl is-active "$SUB_SERVICE" 2>/dev/null || true)"
-  argo_status="$(systemctl is-active "$ARGO_SERVICE" 2>/dev/null || true)"
-  argo_refresh_status="$(systemctl is-active "$ARGO_REFRESH_TIMER" 2>/dev/null || true)"
-  argo_refresh_path_status="$(systemctl is-active "$ARGO_REFRESH_PATH" 2>/dev/null || true)"
-  bbr_cc="$(sysctl -n net.ipv4.tcp_congestion_control 2>/dev/null || true)"
-  bbr_qdisc="$(sysctl -n net.core.default_qdisc 2>/dev/null || true)"
+  sing_box_status="$(svc_active_state "$SING_BOX_SERVICE" 2>/dev/null || true)"
+  nginx_status="$(svc_active_state nginx 2>/dev/null || true)"
+  sub_status="$(svc_active_state "$SUB_SERVICE" 2>/dev/null || true)"
+  argo_status="$(svc_active_state "$ARGO_SERVICE" 2>/dev/null || true)"
+  vpngate_status="$(svc_active_state "$VPNGATE_SERVICE" 2>/dev/null || true)"
+  argo_refresh_status="$(svc_active_state "$ARGO_REFRESH_TIMER" 2>/dev/null || true)"
+  argo_refresh_path_status="$(svc_active_state "$ARGO_REFRESH_PATH" 2>/dev/null || true)"
+  if has_l2tp_pptp_install; then
+    l2tp_status="$(svc_active_state "$L2TP_PPTP_L2TP_SERVICE" 2>/dev/null || true)"
+    pptp_status="$(svc_active_state "$L2TP_PPTP_PPTP_SERVICE" 2>/dev/null || true)"
+  else
+    l2tp_status="disabled"
+    pptp_status="disabled"
+  fi
+  if has_socks5_install; then
+    # shellcheck disable=SC1090
+    source "$SOCKS5_META"
+    socks5_status="$(svc_active_state "$SOCKS5_SERVICE" 2>/dev/null || true)"
+  elif has_legacy_socks5_install; then
+    # shellcheck disable=SC1090
+    source "$SOCKS5_META"
+    socks5_status="$(svc_active_state "$SOCKS5_LEGACY_SERVICE" 2>/dev/null || true) (legacy)"
+  else
+    socks5_status="disabled"
+  fi
+  bbr_cc="$(sysctl_read net.ipv4.tcp_congestion_control)"
+  bbr_qdisc="$(sysctl_read net.core.default_qdisc)"
 
   echo "version      : ${APP_VERSION}"
   echo "install_mode : ${INSTALL_MODE:-unknown}"
@@ -5414,15 +9982,22 @@ show_status() {
   echo "argo_domain  : ${ARGO_DOMAIN:-pending}"
   echo "argo_proto   : ${ARGO_PROTOCOL:-http2}"
   echo "argo_edge_ip : ${ARGO_EDGE_IP_VERSION:-auto}"
+  echo "argo_edge    : $(normalize_argo_edge_server; printf '%s' "$ARGO_EDGE_SERVER"):443"
+  echo "argo_sni     : $(normalize_argo_edge_sni; printf '%s' "${ARGO_EDGE_SNI_MODE}${ARGO_EDGE_SNI:+ (${ARGO_EDGE_SNI})}")"
   echo "kernel       : ${kernel:-unknown}"
   echo "sing-box     : ${sing_box_status:-unknown}"
   echo "nginx        : ${nginx_status:-unknown}"
   echo "vless        : $(has_vless_install && printf 'enabled' || printf 'disabled')"
+  echo "vless-chain  : $(has_chain_vless_install && printf '%s ports' "$(chain_profile_count)" || printf 'disabled')"
   echo "hysteria2    : $(has_hy2_install && printf 'enabled' || printf 'disabled')"
   echo "anytls       : $(has_anytls_install && printf 'enabled' || printf 'disabled')"
   echo "ss2022       : $(has_ss2022_install && printf 'enabled' || printf 'disabled')"
   echo "subscription : ${sub_status:-unknown}"
   echo "argo         : ${argo_status:-unknown}"
+  echo "egress-pool : ${vpngate_status:-unknown}"
+  echo "l2tp/ipsec  : ${l2tp_status:-unknown}"
+  echo "pptp        : ${pptp_status:-unknown}"
+  echo "socks5      : ${socks5_status:-unknown}${SOCKS5_PORT:+ (port ${SOCKS5_PORT})}"
   echo "argo_mode    : ${ARGO_TUNNEL_MODE:-quick}${ARGO_FIXED_DOMAIN:+ (${ARGO_FIXED_DOMAIN})}"
   echo "argo_refresh : timer=${argo_refresh_status:-unknown}, path=${argo_refresh_path_status:-unknown}"
   echo "tcp_cc       : ${bbr_cc:-unknown}"
@@ -5455,6 +10030,17 @@ show_status() {
   if [[ -n "${ARGO_LOCAL_PORT:-}" ]]; then
     tcp_ports="${tcp_ports}|${ARGO_LOCAL_PORT}"
   fi
+  if has_chain_vless_install; then
+    while IFS= read -r chain_port; do
+      tcp_ports="${tcp_ports}|${chain_port}"
+    done < <(chain_profiles_json | jq -r '.[].listen_port')
+  fi
+  if has_l2tp_pptp_install; then
+    tcp_ports="${tcp_ports}|1723"
+  fi
+  if has_any_socks5_install && [[ -n "${SOCKS5_PORT:-}" ]]; then
+    tcp_ports="${tcp_ports}|${SOCKS5_PORT}"
+  fi
   ss -ltnp | grep -E "(:|\\])(${tcp_ports})\\b" || true
   udp_ports=""
   if [[ -n "${HY2_PORT:-}" ]]; then
@@ -5462,6 +10048,9 @@ show_status() {
   fi
   if [[ -n "${SS2022_PORT:-}" ]]; then
     udp_ports="${udp_ports:+${udp_ports}|}${SS2022_PORT}"
+  fi
+  if has_l2tp_pptp_install; then
+    udp_ports="${udp_ports:+${udp_ports}|}500|4500|1701"
   fi
   if [[ -n "$udp_ports" ]]; then
     ss -lunp | grep -E "(:|\\])(${udp_ports})\\b" || true
@@ -5475,42 +10064,62 @@ show_status() {
 }
 
 restart_services() {
-  if ! load_state; then
+  local has_core_state=0
+  if load_state; then
+    has_core_state=1
+  elif ! has_l2tp_pptp_install && ! has_any_socks5_install; then
     red "未检测到安装记录"
     return
   fi
 
-  enable_bbr
-  if has_vless_install; then
-    systemctl restart nginx
+  if [[ "$has_core_state" == "1" ]]; then
+    enable_bbr
+    if has_vless_install && [[ "${VLESS_HANDSHAKE_SERVER:-}" != "itunes.apple.com" ]]; then
+      svc_restart nginx
+    fi
+    if has_sing_box_protocol_install; then
+      write_sing_box_config
+    fi
+    if has_argo_install; then
+      write_argo_service
+      svc_daemon_reload
+      svc_enable "$ARGO_SERVICE" >/dev/null 2>&1 || true
+      enable_argo_refresh_automation
+      svc_restart "$ARGO_SERVICE"
+      ARGO_DOMAIN=""
+      refresh_argo_domain || true
+      build_argo_share_files "0" || true
+      save_state
+    fi
+    if has_vpngate_install; then
+      write_vpngate_service
+      svc_daemon_reload
+      svc_enable "$VPNGATE_SERVICE" >/dev/null 2>&1 || true
+      svc_restart "$VPNGATE_SERVICE"
+    fi
+    refresh_subscription_service
   fi
-  if has_sing_box_protocol_install; then
-    write_sing_box_config
+  if has_l2tp_pptp_install; then
+    # shellcheck disable=SC1090
+    source "$L2TP_PPTP_META"
+    l2tp_pptp_firewall_add
+    l2tp_pptp_restart_services
   fi
-  if has_argo_install; then
-    write_argo_service
-    systemctl daemon-reload
-    systemctl enable "$ARGO_SERVICE" >/dev/null 2>&1 || true
-    enable_argo_refresh_automation
-    systemctl restart "$ARGO_SERVICE"
-    ARGO_DOMAIN=""
-    refresh_argo_domain || true
-    build_argo_share_files "0" || true
-    save_state
+  if has_any_socks5_install; then
+    socks5_restart >/dev/null 2>&1 || true
   fi
-  refresh_subscription_service
   green "服务已重启"
 }
 
 show_logs() {
-  if ! load_state; then
+  if ! load_state && ! has_l2tp_pptp_install && ! has_any_socks5_install; then
     red "未检测到安装记录"
     return
   fi
 
   if has_sing_box_protocol_install; then
     echo "========== sing-box 日志（最近 80 行） =========="
-    journalctl -u "$SING_BOX_SERVICE" -n 80 --no-pager 2>/dev/null || true
+    svc_logs -u "$SING_BOX_SERVICE" -n 80 --no-pager 2>/dev/null || true
   fi
 
   if has_vless_install; then
@@ -5526,17 +10135,34 @@ show_logs() {
   if has_argo_install; then
     echo
     echo "========== Argo / cloudflared 日志（最近 50 行） =========="
-    journalctl -u "$ARGO_SERVICE" -n 50 --no-pager 2>/dev/null || true
+    svc_logs -u "$ARGO_SERVICE" -n 50 --no-pager 2>/dev/null || true
     echo
     echo "========== Argo 自动刷新日志（最近 50 行） =========="
-    journalctl -u "$ARGO_REFRESH_SERVICE" -n 50 --no-pager 2>/dev/null || true
+    svc_logs -u "$ARGO_REFRESH_SERVICE" -n 50 --no-pager 2>/dev/null || true
   fi
 
   if has_subscription_service; then
     echo
     echo "========== 智能订阅服务日志（最近 50 行） =========="
-    journalctl -u "$SUB_SERVICE" -n 50 --no-pager 2>/dev/null || true
+    svc_logs -u "$SUB_SERVICE" -n 50 --no-pager 2>/dev/null || true
   fi
+
+  if has_l2tp_pptp_install; then
+    echo
+    echo "========== L2TP/IPsec + PPTP 日志（最近 80 行） =========="
+    svc_logs -u "$L2TP_PPTP_L2TP_SERVICE" -u "$L2TP_PPTP_PPTP_SERVICE" -u strongswan-starter.service -n 80 --no-pager 2>/dev/null || true
+  fi
+
+  if has_any_socks5_install; then
+    echo
+    echo "========== SOCKS5 日志（最近 80 行） =========="
+    if has_legacy_socks5_install; then
+      svc_logs -u "$SOCKS5_LEGACY_SERVICE" -n 80 --no-pager 2>/dev/null || true
+    else
+      svc_logs -u "$SOCKS5_SERVICE" -n 80 --no-pager 2>/dev/null || true
+    fi
+  fi
+
 }
 
 prompt_install_profile() {
@@ -5547,15 +10173,16 @@ prompt_install_profile() {
   INSTALL_WANT_ARGO="0"
   INSTALL_WANT_SS2022="0"
   INSTALL_WANT_BBRV3="0"
+  INSTALL_WANT_VPNGATE="0"
 
   cat <<'EOF'
 请选择本次安装内容：
 1) VLESS-TCP-REALITY（sing-box）
 2) Hysteria2（sing-box）
 3) AnyTLS（sing-box 服务端 / Clash 系客户端）
-4) Argo / Cloudflare Tunnel（固定域名优先）
+4) Argo / Cloudflare Tunnel（免账号 Quick Tunnel）
 5) Shadowsocks-2022（sing-box 服务端 / TCP+UDP）
-6) VLESS + Hysteria2 + AnyTLS + Argo + Shadowsocks-2022（不强制换内核）
+6) VLESS + Hysteria2 + AnyTLS + Argo + Shadowsocks-2022（不换内核）
 7) VLESS + Hysteria2 + AnyTLS + Argo + Shadowsocks-2022 + BBRv3（推荐，回车默认）
 0) 返回
 
@@ -5603,33 +10230,77 @@ EOF
       INSTALL_WANT_SS2022="1"
       INSTALL_WANT_BBRV3="1"
       ;;
+    8)
+      # Deliberately hidden from the printed menu. This advanced entry remains
+      # available for operators who already know the explicit selection.
+      INSTALL_WANT_VLESS="1"
+      INSTALL_WANT_HY2="1"
+      INSTALL_WANT_ANYTLS="1"
+      INSTALL_WANT_ARGO="1"
+      INSTALL_WANT_SS2022="1"
+      INSTALL_WANT_BBRV3="1"
+      INSTALL_WANT_VPNGATE="1"
+      ;;
     *)
       yellow "忽略无效选项: $token"
       ;;
     esac
   done
+
+  if [[ "$INSTALL_WANT_BBRV3" == "1" && "${VXR_CONFIRM_SYSTEM_CHANGES:-0}" != "1" ]]; then
+    local confirm_kernel=""
+    yellow "BBRv3 会添加 XanMod APT 信任根、安装新内核并调整 GRUB。"
+    read -r -p "确认执行内核级修改？请输入 y 继续 [y/N]: " confirm_kernel || true
+    if [[ ! "$confirm_kernel" =~ ^[Yy]$ ]]; then
+      INSTALL_WANT_BBRV3="0"
+      yellow "已跳过 XanMod / BBRv3 内核安装。"
+    fi
+  fi
+  if [[ "$INSTALL_WANT_VPNGATE" == "1" && "${VXR_CONFIRM_EGRESS_POOL:-0}" != "1" ]]; then
+    local confirm_pool=""
+    yellow "智能出口池会创建 OpenVPN 隧道、策略路由和本地代理。"
+    read -r -p "确认启用智能出口池？请输入 y 继续 [y/N]: " confirm_pool || true
+    if [[ ! "$confirm_pool" =~ ^[Yy]$ ]]; then
+      INSTALL_WANT_VPNGATE="0"
+      yellow "已跳过智能出口池。"
+    fi
+  fi
 }
 
 full_install() {
   require_root
   local need_cert_work=0
   local saved_email=""
+  local saved_install_mode=""
+  local had_managed_migration=0
 
   if load_state; then
     saved_email="${EMAIL:-}"
+    saved_install_mode="${INSTALL_MODE:-}"
+    [[ "${INSTALL_MODE:-}" == "migrate" ]] && had_managed_migration=1
   fi
 
-  clear
+  clear || true
   cyan "========== 全新安装 / 重装 =========="
   read -r -p "请输入域名: " DOMAIN
-  if [[ -z "$DOMAIN" ]]; then
-    red "域名不能为空"
+  if ! DOMAIN="$(normalize_and_validate_domain "$DOMAIN")"; then
+    red "域名格式无效：只接受规范 FQDN，不允许协议、路径、空白、控制字符或通配符。"
     return
   fi
 
   prompt_install_profile
   if [[ "$INSTALL_WANT_VLESS" != "1" && "$INSTALL_WANT_HY2" != "1" && "$INSTALL_WANT_ANYTLS" != "1" && "$INSTALL_WANT_ARGO" != "1" && "$INSTALL_WANT_SS2022" != "1" ]]; then
     return
+  fi
+
+  if [[ "$INSTALL_WANT_VLESS" == "1" ]]; then
+    # A domain install must not inherit the no-domain Vision transport from
+    # menu 3, or it would keep the previous IP/SNI after changing profiles.
+    VLESS_SERVER_ADDR=""
+    VLESS_SNI=""
+    VLESS_FLOW=""
+    VLESS_HANDSHAKE_SERVER=""
+    VLESS_HANDSHAKE_PORT=""
   fi
 
   if [[ "$INSTALL_WANT_ARGO" == "1" ]]; then
@@ -5651,9 +10322,21 @@ full_install() {
     EMAIL="${saved_email:-$(default_acme_email)}"
   fi
 
+  # From this point onward the workflow may stop services or modify system
+  # state, so arm rollback before the first destructive action.
+  backup_existing_files
+  arm_auto_rollback
+
   if [[ "$INSTALL_WANT_VLESS" == "1" ]]; then
-    systemctl stop "$SING_BOX_SERVICE" 2>/dev/null || true
-    determine_install_mode
+    svc_stop "$SING_BOX_SERVICE" 2>/dev/null || true
+    determine_install_mode "$saved_install_mode"
+    if [[ "$INSTALL_MODE" == "migrate" && -z "${MIGRATION_BACKUP_DIR:-}" ]]; then
+      if [[ "$had_managed_migration" == "0" ]]; then
+        MIGRATION_BACKUP_DIR="$LAST_BACKUP_DIR"
+      else
+        yellow "检测到旧状态已是迁移模式，但没有原始迁移备份；不会把当前已迁移配置误登记为外部站点备份。"
+      fi
+    fi
     yellow "将重新生成 ${SING_BOX_CFG}（会覆盖旧配置）。"
     yellow "VLESS：TCP + REALITY，由 sing-box 统一承载。"
     yellow "Nginx 伪装站模式：${INSTALL_MODE}"
@@ -5675,12 +10358,15 @@ full_install() {
   fi
 
   if [[ "$INSTALL_WANT_ARGO" == "1" ]]; then
+    normalize_argo_edge_server
+    normalize_argo_edge_sni
     if argo_is_named_tunnel; then
       yellow "Argo：Cloudflare Named Tunnel + VLESS-WS，本地后端为 sing-box。"
       yellow "固定域名：${ARGO_FIXED_DOMAIN}；Cloudflare Service: http://localhost:${ARGO_LOCAL_PORT}"
     else
       yellow "Argo：Cloudflare Quick Tunnel + VLESS-WS，本地后端为 sing-box。"
-      yellow "订阅连接地址固定为 ${ARGO_EDGE_SERVER}:443；SNI / Host 使用当前 trycloudflare.com。"
+      yellow "订阅连接地址为 ${ARGO_EDGE_SERVER}:443；SNI / Host 使用当前 trycloudflare.com。"
+      yellow "如需更换连接地址，请安装完成后运行菜单 18 设置 Argo 优选地址。"
     fi
   fi
 
@@ -5689,20 +10375,17 @@ full_install() {
     yellow "将导出 ss:// 链接、Clash / mihomo YAML，并写入智能订阅。"
   fi
 
+  if [[ "${INSTALL_WANT_VPNGATE:-0}" == "1" ]]; then
+    yellow "智能出口池：筛选运行 7 天及以上的 ISP/住宅后端，安装完成后写入智能订阅。"
+  fi
+
   if [[ "${INSTALL_WANT_BBRV3:-0}" == "1" ]]; then
     yellow "将尝试安装 XanMod / BBRv3 内核；失败时继续安装协议。"
     yellow "如安装成功，新内核需要重启 VPS 后才会真正生效。"
   fi
 
-  backup_existing_files
-  arm_auto_rollback
   apply_install_profile_selection
-  if [[ "${INSTALL_WANT_BBRV3:-0}" == "1" ]]; then
-    install_packages "0"
-    install_bbrv3_kernel
-  else
-    install_packages
-  fi
+  install_packages
   if [[ "$need_cert_work" == "1" ]]; then
     install_acme
     issue_cert
@@ -5713,7 +10396,7 @@ full_install() {
   fi
 
   if [[ "$INSTALL_WANT_VLESS" == "1" ]]; then
-    systemctl stop "$SING_BOX_SERVICE" 2>/dev/null || true
+    svc_stop "$SING_BOX_SERVICE" 2>/dev/null || true
     stop_common_services
     check_ports_before_install
     install_sing_box
@@ -5762,10 +10445,37 @@ full_install() {
   if has_argo_install; then
     build_argo_share_files || true
   fi
-  install_subscription_service || refresh_subscription_service
+  ensure_subscription_service
   save_state
   build_combined_subscription_files || true
+  verify_subscription_service
+
+  if [[ "${INSTALL_WANT_VPNGATE:-0}" == "1" ]]; then
+    if choose_vpngate_front_protocol_for_full_install; then
+      if ! run_vpngate_top20_refresh; then
+        yellow "智能出口池刷新失败，主协议安装已完成；稍后可由管理员通过隐藏运维入口手动刷新。"
+      fi
+    else
+      yellow "智能出口池入口协议未选择成功；稍后可由管理员通过隐藏运维入口手动安装 / 刷新。"
+    fi
+  fi
+
   disarm_auto_rollback
+
+  if [[ "${INSTALL_WANT_BBRV3:-0}" == "1" ]]; then
+    local bbr_rc=0 bbr_status
+    bbr_status="$(mktemp)"
+    set +e
+    ( set -Eeuo pipefail; install_bbrv3_kernel; printf '%s\n' "${BBRV3_REBOOT_REQUIRED:-0}" > "$bbr_status" )
+    bbr_rc=$?
+    set -e
+    if [[ "$bbr_rc" -ne 0 ]]; then
+      yellow "协议安装已完成，但独立的 XanMod / BBRv3 系统改动失败，请检查 APT 与 GRUB 状态。"
+    else
+      BBRV3_REBOOT_REQUIRED="$(tr -d '\r\n' < "$bbr_status")"
+    fi
+    rm -f "$bbr_status"
+  fi
 
   green "安装完成"
   echo
@@ -5805,6 +10515,7 @@ reset_node_identity() {
 
 renew_cert() {
   require_root
+  local renew_ok=1 renewed=0
 
   if ! load_state; then
     red "未检测到安装记录"
@@ -5816,61 +10527,92 @@ renew_cert() {
     return
   fi
 
-  stop_common_services
+  stop_web_services_for_acme
 
   if port_in_use 80; then
     red "80 端口仍被占用，无法续签"
     show_port_usage 80
-    return
+    restore_web_services_after_acme || return 1
+    return 1
   fi
 
-  prepare_acme_http01 || return 1
+  if ! prepare_acme_http01; then
+    restore_web_services_after_acme || return 1
+    return 1
+  fi
 
   if ! "$ACME_SH" --renew -d "$DOMAIN" --ecc --force "${ACME_STANDALONE_LISTEN_ARGS[@]}"; then
+    renew_ok=0
     yellow "证书续签失败，尝试继续使用现有证书或备份证书。"
     print_acme_http01_failure_hint
     if ! cert_matches_domain || ! cert_is_currently_valid; then
-      restore_cert_from_known_locations || return 1
+      if ! restore_cert_from_known_locations; then
+        restore_web_services_after_acme || return 1
+        return 1
+      fi
     fi
-  elif ! "$ACME_SH" --install-cert -d "$DOMAIN" --ecc \
-    --fullchain-file "${SSL_DIR}/fullchain.cer" \
-    --key-file "${SSL_DIR}/private.key" \
-    --reloadcmd "systemctl reload nginx || true"; then
-    yellow "证书安装失败，尝试恢复旧证书。"
-    restore_cert_from_known_locations || return 1
+  else
+    renewed=1
   fi
 
+  if [[ "$renewed" -eq 1 ]]; then
+    write_cert_reload_hook
+    if ! "$ACME_SH" --install-cert -d "$DOMAIN" --ecc \
+      --fullchain-file "${SSL_DIR}/fullchain.cer" \
+      --key-file "${SSL_DIR}/private.key" \
+      --reloadcmd "$CERT_RELOAD_HOOK"; then
+      renew_ok=0
+      yellow "证书安装失败，尝试恢复旧证书。"
+      if ! restore_cert_from_known_locations; then
+        restore_web_services_after_acme || return 1
+        return 1
+      fi
+    fi
+  fi
+
+  restore_web_services_after_acme || renew_ok=0
+
   if has_vless_install; then
-    systemctl restart nginx
+    svc_restart nginx
   fi
   if has_sing_box_protocol_install; then
     write_sing_box_config
   fi
   if has_subscription_service; then
-    systemctl restart "$SUB_SERVICE"
+    svc_restart "$SUB_SERVICE"
+  fi
+  if [[ "$renew_ok" -ne 1 || "$renewed" -ne 1 ]]; then
+    yellow "现有证书与服务已保留，但本次续签未成功。"
+    return 1
   fi
   green "证书已续签 / 重装完成"
 }
 
 uninstall_all() {
   local restore_answer="Y"
+  local restore_migration=0
+  local managed_file managed_unit
 
   require_root
 
-  yellow "将删除本脚本生成的 sing-box/nginx/hysteria2/anytls/ss2022/argo/订阅 配置与分享文件"
+  yellow "将删除本脚本生成的 sing-box/nginx/hysteria2/anytls/ss2022/argo/订阅/L2TP-PPTP/SOCKS5 配置与分享文件"
   yellow "不会自动卸载 sing-box/nginx/cloudflared 二进制或软件包"
   read -r -p "确认卸载？[y/N]: " ans
   [[ "$ans" =~ ^[Yy]$ ]] || return
 
   load_state || true
 
-  if [[ "${INSTALL_MODE:-}" == "migrate" && -n "${LAST_BACKUP_DIR:-}" && -d "${LAST_BACKUP_DIR:-}" ]]; then
+  if has_l2tp_pptp_install; then
+    l2tp_pptp_uninstall all
+  fi
+  if has_any_socks5_install; then
+    socks5_uninstall all
+  fi
+
+  if [[ -n "${MIGRATION_BACKUP_DIR:-}" && -d "${MIGRATION_BACKUP_DIR:-}" ]]; then
     read -r -p "检测到迁移前备份，是否同时恢复旧站点配置？[Y/n]: " restore_answer
     if [[ ! "$restore_answer" =~ ^[Nn]$ ]]; then
-      restore_backup_dir "$LAST_BACKUP_DIR"
-      rm -rf "$STATE_DIR"
-      green "卸载并恢复完成"
-      return
+      restore_migration=1
     fi
   fi
 
@@ -5879,27 +10621,59 @@ uninstall_all() {
   fi
 
   stop_all_related
-  systemctl disable --now "$HY2_SERVICE" >/dev/null 2>&1 || true
-  systemctl disable --now "$MIHOMO_ANYTLS_SERVICE" >/dev/null 2>&1 || true
-  systemctl disable --now "$MIHOMO_SS2022_SERVICE" >/dev/null 2>&1 || true
-  systemctl disable --now "$SUB_SERVICE" >/dev/null 2>&1 || true
-  systemctl disable --now "$ARGO_REFRESH_PATH" "$ARGO_REFRESH_TIMER" "$ARGO_REFRESH_SERVICE" >/dev/null 2>&1 || true
-  systemctl disable --now "$ARGO_SERVICE" >/dev/null 2>&1 || true
+  svc_disable_now "$HY2_SERVICE" >/dev/null 2>&1 || true
+  svc_disable_now "$MIHOMO_ANYTLS_SERVICE" >/dev/null 2>&1 || true
+  svc_disable_now "$MIHOMO_SS2022_SERVICE" >/dev/null 2>&1 || true
+  svc_disable_now "$SUB_SERVICE" >/dev/null 2>&1 || true
+  svc_disable_now "$VPNGATE_SERVICE" >/dev/null 2>&1 || true
+  svc_disable_now "$VPNGATE_LEGACY_SERVICE" >/dev/null 2>&1 || true
+  svc_disable_now "$ARGO_REFRESH_PATH" "$ARGO_REFRESH_TIMER" "$ARGO_REFRESH_SERVICE" >/dev/null 2>&1 || true
+  svc_disable_now "$ARGO_SERVICE" >/dev/null 2>&1 || true
   clear_hy2_port_hopping_rules
 
-  rm -f "$SING_BOX_CFG" "$XRAY_CFG" "$NGINX_CFG" "$NGINX_REALIP_CFG" "$CLIENT_JSON" "$SHARE_TXT" "$SUB_RAW_TXT" "$SUB_B64_TXT" "$NODE_QR_PNG" \
-    "$HY2_CLIENT_YAML" "$HY2_CLIENT_OFFICIAL_YAML" "$HY2_CLIENT_SINGBOX_JSON" "$HY2_SHARE_TXT" "$HY2_SUB_RAW_TXT" "$HY2_SUB_NOHOP_RAW_TXT" "$HY2_SUB_B64_TXT" "$HY2_QR_PNG" \
-    "$ANYTLS_CLIENT_YAML" "$ANYTLS_SHARE_TXT" "$ANYTLS_SUB_RAW_TXT" "$ANYTLS_SUB_B64_TXT" "$ANYTLS_QR_PNG" \
-    "$SS2022_CLIENT_YAML" "$SS2022_SHARE_TXT" "$SS2022_SUB_RAW_TXT" "$SS2022_SUB_B64_TXT" "$SS2022_QR_PNG" \
-    "$ARGO_SHARE_TXT" "$ARGO_SUB_RAW_TXT" "$ARGO_SUB_B64_TXT" "$ARGO_QR_PNG" "$ARGO_BOOT_LOG" \
-    "$SUB_SERVER_SCRIPT" "$INSTALL_SCRIPT" "$COMBO_SUB_RAW_TXT" "$COMBO_SUB_B64_TXT" "$BBR_SYSCTL" "$DUAL_STACK_SYSCTL" "$XANMOD_APT_LIST" "$XANMOD_KEYRING" \
+  # Share artifacts come from the same inventory backup/restore use; the
+  # remainder are uninstall-only extras (binaries, kernel tunables, drop-ins).
+  while IFS= read -r managed_file; do
+    rm -f "$managed_file"
+  done < <(managed_share_files)
+  rm -f "$SING_BOX_CFG" "$XRAY_CFG" "$NGINX_CFG" "$NGINX_REALIP_CFG" "$ARGO_BOOT_LOG" \
+    "$SUB_SERVER_SCRIPT" "$VPNGATE_SCRIPT" "$VPNGATE_LEGACY_SCRIPT" "$INSTALL_SCRIPT" "$BBR_SYSCTL" "$DUAL_STACK_SYSCTL" "$XANMOD_APT_LIST" "$XANMOD_KEYRING" \
     "$SING_BOX_SERVICE_TUNING" "$XRAY_SERVICE_TUNING" "$MIHOMO_ANYTLS_SERVICE_TUNING" "$MIHOMO_SS2022_SERVICE_TUNING"
+  while IFS= read -r managed_file; do
+    rm -f "$managed_file"
+  done < <(managed_transaction_files)
   rmdir "$SING_BOX_SERVICE_TUNING_DIR" "$XRAY_SERVICE_TUNING_DIR" "$MIHOMO_ANYTLS_SERVICE_TUNING_DIR" "$MIHOMO_SS2022_SERVICE_TUNING_DIR" >/dev/null 2>&1 || true
-  rm -f "/etc/systemd/system/${SING_BOX_SERVICE}" "/etc/systemd/system/${MIHOMO_ANYTLS_SERVICE}" "/etc/systemd/system/${MIHOMO_SS2022_SERVICE}" "/etc/systemd/system/${SUB_SERVICE}" \
-    "/etc/systemd/system/${ARGO_SERVICE}" "/etc/systemd/system/${ARGO_REFRESH_SERVICE}" "/etc/systemd/system/${ARGO_REFRESH_TIMER}" "/etc/systemd/system/${ARGO_REFRESH_PATH}"
-  rm -rf /etc/hysteria
-  rm -rf "$SING_BOX_DIR" "$MIHOMO_ANYTLS_DIR" "$MIHOMO_SS2022_DIR" "$SUBSCRIPTION_DIR" "$WEB_ROOT" "$SSL_DIR" "$STATE_DIR"
-  systemctl daemon-reload >/dev/null 2>&1 || true
+  while IFS= read -r managed_unit; do
+    rm -f "${UNIT_DIR}/${managed_unit}"
+  done < <(managed_unit_files)
+  rm -f "${UNIT_DIR}/${VPNGATE_SERVICE}" "${UNIT_DIR}/${VPNGATE_LEGACY_SERVICE}"
+  # /etc/sing-box and /etc/hysteria are shared locations. Remove only files
+  # owned by this project and remove the directories only when they are empty.
+  rm -f "$HYSTERIA_CFG" "$HY2_CERT_FILE" "$HY2_KEY_FILE"
+  rmdir /etc/hysteria "$SING_BOX_DIR" >/dev/null 2>&1 || true
+  rm -rf "$MIHOMO_ANYTLS_DIR" "$MIHOMO_SS2022_DIR" "$SUBSCRIPTION_DIR" "$VPNGATE_DIR" "$VPNGATE_LEGACY_DIR" "$WEB_ROOT" "$SSL_DIR" "$ARGO_STATE_DIR" "$STATE_DIR"
+  svc_daemon_reload >/dev/null 2>&1 || true
+  if [[ "${SUB_SERVICE_USER_CREATED:-0}" == "1" ]]; then
+    acct_delete_user "$SUB_SERVICE_USER"
+  fi
+  if [[ "${SUB_SERVICE_GROUP_CREATED:-0}" == "1" ]]; then
+    acct_delete_group "$SUB_SERVICE_GROUP"
+  fi
+  if [[ "${ARGO_SERVICE_USER_CREATED:-0}" == "1" ]]; then
+    acct_delete_user "$ARGO_SERVICE_USER"
+  fi
+  if [[ "${ARGO_SERVICE_GROUP_CREATED:-0}" == "1" ]]; then
+    acct_delete_group "$ARGO_SERVICE_GROUP"
+  fi
+
+  if [[ "$restore_migration" == "1" ]]; then
+    if ! restore_migration_backup "$MIGRATION_BACKUP_DIR"; then
+      red "项目组件已卸载，但迁移前站点恢复失败；备份仍保留在: $MIGRATION_BACKUP_DIR"
+      return 1
+    fi
+    green "卸载完成，迁移前站点配置已恢复"
+    return 0
+  fi
 
   green "卸载完成（仅清理本脚本生成内容）"
 }
@@ -5912,48 +10686,642 @@ Usage:
   ./scripts/install.sh --version
 
 This script opens an interactive menu for:
-  1) Install / reinstall (choose VLESS / HY2 / AnyTLS / SS2022 / Argo / combinations)
-  2) Renew certificate
-  3) Show node info + URL + QR
-  4) Show service status
-  5) Restart services
-  6) Show logs
-  7) Reset parameters
-  8) Restore latest backup
-  9) Uninstall
+  1) Domain multi-protocol install (sing-box core)
+  2) No-domain multi-protocol install
+  3) One-click VLESS + Reality + Vision (no domain, SNI itunes.apple.com)
+  4) Renew certificate
+  5) Show node info + URL + QR
+  6) Show service status
+  7) Restart services
+  8) Show logs
+  9) Reset parameters
+  10) Restore latest backup
+  11) Uninstall
+  12) L2TP/IPsec + PPTP manager
+  13) SOCKS5 manager
+  14) VLESS + Reality + Vision SK5 chain manager
+  17) Alpine NAT VLESS + Reality + Vision standalone installer (Alpine only)
+  18) Argo preferred edge address / SNI settings
+
+The smart egress pool remains available through its operator-only hidden entry.
 EOF
+}
+
+install_vless_reality_vision() {
+  require_root
+  local server_addr
+
+  load_state || true
+  backup_existing_files
+  arm_auto_rollback
+  install_packages
+
+  if ! server_addr="$(detect_public_ipv4)"; then
+    yellow "无法自动检测 VPS 公网 IPv4。"
+    read -r -p "请输入 VPS 对外使用的 IPv4 / 域名（回车取消）: " server_addr
+    [[ -n "$server_addr" ]] || {
+      red "未提供连接地址，已取消 VLESS 安装。"
+      return 1
+    }
+    chain_is_valid_host "$server_addr" || {
+      red "连接地址格式无效: $server_addr"
+      return 1
+    }
+  fi
+
+  INSTALL_WANT_VLESS="1"
+  INSTALL_WANT_HY2="0"
+  INSTALL_WANT_ANYTLS="0"
+  INSTALL_WANT_ARGO="0"
+  INSTALL_WANT_SS2022="0"
+  apply_install_profile_selection
+
+  svc_disable_now "$SUB_SERVICE" >/dev/null 2>&1 || true
+  rm -f "${UNIT_DIR}/${SUB_SERVICE}" "$SUB_SERVER_SCRIPT"
+  rm -rf "$SUBSCRIPTION_DIR"
+  svc_daemon_reload >/dev/null 2>&1 || true
+  SUB_ENABLED="0"
+  SUB_PORT=""
+  SUB_PATH=""
+  DOMAIN=""
+  EMAIL=""
+  DIRECT_SERVER_ADDR="$server_addr"
+  VLESS_SERVER_ADDR="$server_addr"
+  VLESS_SNI="itunes.apple.com"
+  VLESS_FLOW="xtls-rprx-vision"
+  VLESS_HANDSHAKE_SERVER="itunes.apple.com"
+  VLESS_HANDSHAKE_PORT="443"
+  INSTALL_MODE="direct"
+  TARGET_PORT="$DEFAULT_TARGET_PORT"
+
+  yellow "VLESS + Reality + Vision：免域名 TCP 443 入站"
+  yellow "连接地址：${server_addr}；SNI / 握手目标：${VLESS_SNI}"
+  yellow "将清理本工具箱管理的其他协议入站，并停止占用 443 的 Web 服务。"
+
+  svc_stop "$SING_BOX_SERVICE" 2>/dev/null || true
+  svc_disable_now nginx apache2 caddy >/dev/null 2>&1 || true
+  install_sing_box
+  generate_keys_and_ids
+  cleanup_generated_nginx_files
+  write_sing_box_config
+  save_state
+  build_client_files
+  build_combined_subscription_files || true
+  disarm_auto_rollback
+
+  green "VLESS + Reality + Vision 免域名安装完成"
+  echo
+  show_node_info
+}
+
+install_fscarmen_ip_profile() {
+  require_root
+  local upstream_script upstream_status
+  if ! command -v wget >/dev/null 2>&1; then
+    pkg_refresh
+    pkg_install wget
+  fi
+
+  yellow "免域名版将直接运行 fscarmen/sing-box 上游 GPLv3 极速安装模式（所有协议 + 订阅）。"
+  yellow "Hysteria2 端口跳跃范围：${FSCARMEN_HY2_PORT_HOPPING_RANGE}。请确保对应 UDP 端口已放行。"
+  yellow "协议、证书、订阅和后续 sb 管理均由上游负责；本工具箱不做版本固定、校验或失败回滚。"
+  upstream_script="$(mktemp)"
+  if ! wget -qO "$upstream_script" "$FSCARMEN_SING_BOX_URL"; then
+    rm -f -- "$upstream_script"
+    red "下载 fscarmen/sing-box 上游安装器失败"
+    return 1
+  fi
+  chmod 0700 "$upstream_script"
+  if bash "$upstream_script" --HY2_PORT_HOPPING_RANGE "$FSCARMEN_HY2_PORT_HOPPING_RANGE" -l; then
+    upstream_status=0
+  else
+    upstream_status=$?
+  fi
+  rm -f -- "$upstream_script"
+  return "$upstream_status"
+}
+
+chain_generate_profile_json() {
+  local listen_port="$1"
+  local sni="$2"
+  local bin keys uuid short_id private_key public_key
+
+  listen_port="$(chain_normalize_port "$listen_port")" || {
+    red "监听端口无效，无法生成 Reality 配置" >&2
+    return 1
+  }
+
+  if [[ ! -x "$SING_BOX_BIN" ]]; then
+    # Keep installer progress/errors out of stdout: callers capture stdout as
+    # one JSON object and pass it directly to jq --argjson.
+    install_sing_box 1>&2 || return 1
+  fi
+  bin="$(sing_box_cmd 2>/dev/null || true)"
+  [[ -n "$bin" ]] || { red "未找到 sing-box，无法生成 Reality 密钥" >&2; return 1; }
+  uuid="$(cat /proc/sys/kernel/random/uuid)"
+  short_id="$(openssl rand -hex 8)"
+  keys="$("$bin" generate reality-keypair)"
+  private_key="$(awk -F: 'tolower($1) ~ /private/ {v=$2; sub(/^[ \t]+/, "", v); sub(/[ \t]+$/, "", v); print v; exit}' <<<"$keys")"
+  public_key="$(awk -F: 'tolower($1) ~ /public/ {v=$2; sub(/^[ \t]+/, "", v); sub(/[ \t]+$/, "", v); print v; exit}' <<<"$keys")"
+  [[ -n "$private_key" && -n "$public_key" ]] || { red "Reality keypair 生成失败" >&2; return 1; }
+
+  jq -n \
+    --argjson listen_port "$listen_port" \
+    --arg sni "$sni" \
+    --arg uuid "$uuid" \
+    --arg private_key "$private_key" \
+    --arg public_key "$public_key" \
+    --arg short_id "$short_id" \
+    '{
+      listen_port: $listen_port,
+      uuid: $uuid,
+      private_key: $private_key,
+      public_key: $public_key,
+      short_id: $short_id,
+      sni: $sni,
+      handshake_server: $sni,
+      handshake_port: 443,
+      flow: "xtls-rprx-vision",
+      outbound: "direct",
+      socks_server: "",
+      socks_port: 0,
+      socks_username: "",
+      socks_password: ""
+    }'
+}
+
+chain_apply_profiles_file() {
+  local candidate="$1"
+  local old_file=""
+  local had_old=0
+
+  if [[ -f "$CHAIN_PROFILES_FILE" ]]; then
+    old_file="$(mktemp)"
+    cp -a "$CHAIN_PROFILES_FILE" "$old_file"
+    had_old=1
+  fi
+
+  if ! chain_save_profiles "$candidate" || ! write_sing_box_config; then
+    if [[ "$had_old" == "1" ]]; then
+      mkdir -p "$CHAIN_DIR"
+      cp -a "$old_file" "$CHAIN_PROFILES_FILE"
+    else
+      rm -f "$CHAIN_PROFILES_FILE"
+    fi
+    rm -f "$old_file"
+    write_sing_box_config >/dev/null 2>&1 || true
+    return 1
+  fi
+
+  rm -f "$old_file"
+  build_chain_client_files || true
+  build_combined_subscription_files || true
+  save_state
+  return 0
+}
+
+chain_prompt_sni() {
+  local value="$1"
+  local answer=""
+  if [[ -z "$value" ]]; then value="$CHAIN_DEFAULT_SNI"; fi
+  read -r -p "SNI / 握手域名 [$value]（输入 random 随机）: " answer
+  if [[ -z "$answer" ]]; then answer="$value"; fi
+  if [[ "$answer" == "random" || "$answer" == "RANDOM" ]]; then
+    answer="$(chain_random_sni)"
+  fi
+  chain_is_valid_sni "$answer" || {
+    red "SNI 格式无效: $answer"
+    return 1
+  }
+  CHAIN_SNI_VALUE="$answer"
+}
+
+chain_profile_exists_port() {
+  local port="$1"
+  port="$(chain_normalize_port "$port")" || return 1
+  chain_profiles_json | jq -e --argjson port "$port" 'any(.[]; .listen_port == $port)' >/dev/null 2>&1
+}
+
+chain_validate_listen_port() {
+  local port="$1"
+  local normalized_port=""
+  local old_port=""
+  if (( $# >= 2 )); then old_port="$2"; fi
+  normalized_port="$(chain_normalize_port "$port")" || {
+    red "监听端口必须是 1-65535。"
+    return 1
+  }
+  if [[ "$normalized_port" != "$old_port" ]] && port_in_use "$normalized_port"; then
+    red "端口 $normalized_port 已被其他服务占用。"
+    show_port_usage "$normalized_port"
+    return 1
+  fi
+  if [[ "$normalized_port" != "$old_port" ]] && chain_profile_exists_port "$normalized_port"; then
+    red "已有其他链式代理占用端口 $normalized_port。"
+    return 1
+  fi
+}
+
+option_chain_add_profiles() {
+  local count="" port_mode="" sni_mode="" port="" sni="" i profile profiles tmp_file preview answer=""
+  local server_addr=""
+
+  require_root
+  chain_prepare_server_addr || return 1
+  server_addr="$CHAIN_SERVER_ADDR_VALUE"
+  read -r -p "新增数量 [1-$CHAIN_MAX_PROFILES]: " count
+  if [[ ! "$count" =~ ^[0-9]+$ ]] || (( count < 1 || count > CHAIN_MAX_PROFILES )); then
+    red "数量必须是 1-$CHAIN_MAX_PROFILES。"
+    return 1
+  fi
+  read -r -p "端口模式 [1=全部随机高端口, 2=逐条输入，默认 1]: " port_mode
+  if [[ -z "$port_mode" ]]; then port_mode="1"; fi
+  [[ "$port_mode" == "1" || "$port_mode" == "2" ]] || { red "端口模式无效。"; return 1; }
+  read -r -p "SNI 模式 [1=默认, 2=每条随机, 3=逐条自定义，默认 1]: " sni_mode
+  if [[ -z "$sni_mode" ]]; then sni_mode="1"; fi
+  [[ "$sni_mode" == "1" || "$sni_mode" == "2" || "$sni_mode" == "3" ]] || { red "SNI 模式无效。"; return 1; }
+
+  profiles="$(chain_profiles_json)"
+  for ((i = 1; i <= count; i++)); do
+    if [[ "$port_mode" == "1" ]]; then
+      port="$(chain_random_port)" || { red "随机端口生成失败。"; return 1; }
+    else
+      read -r -p "第 $i 条监听端口（直接回车随机）: " port
+      if [[ -z "$port" ]]; then port="$(chain_random_port)"; fi
+    fi
+    # jq --argjson rejects JSON numbers with leading zeroes (for example 08080).
+    port="$(chain_normalize_port "$port")" || { red "监听端口必须是 1-65535。"; return 1; }
+    chain_validate_listen_port "$port" || return 1
+
+    case "$sni_mode" in
+      1) sni="$CHAIN_DEFAULT_SNI" ;;
+      2) sni="$(chain_random_sni)" ;;
+      3)
+        chain_prompt_sni "$CHAIN_DEFAULT_SNI" || return 1
+        sni="$CHAIN_SNI_VALUE"
+        ;;
+    esac
+
+    profile="$(chain_generate_profile_json "$port" "$sni")" || return 1
+    if ! jq -e 'type == "object" and (.listen_port | type == "number")' <<<"$profile" >/dev/null 2>&1; then
+      red "生成的链式代理配置不是有效 JSON，请检查 sing-box 输出。"
+      return 1
+    fi
+    profiles="$(jq --argjson port "$port" --argjson profile "$profile" \
+      'map(select(.listen_port != $port)) + [$profile]' <<<"$profiles")"
+  done
+
+  if (( $(jq 'length' <<<"$profiles") > CHAIN_MAX_PROFILES )); then
+    red "新增后最多只能保留 $CHAIN_MAX_PROFILES 条链式代理。"
+    return 1
+  fi
+
+  tmp_file="$(mktemp)"
+  printf '%s\n' "$profiles" > "$tmp_file"
+  preview="$(jq -r '.[] | [.listen_port, .sni, .outbound] | @tsv' "$tmp_file")"
+  printf '\n%s\n' "将新增 / 覆盖以下 VLESS + Reality + Vision SK5链式代理端口（当前默认直连）:"
+  printf '%s\n' "$preview" | awk -F '\t' '{printf "  端口 %-6s SNI %-28s 出站 %s\n", $1, $2, $3}'
+  read -r -p "确认写入并重启 sing-box？[Y/n]: " answer
+  if [[ "$answer" =~ ^[Nn]$ ]]; then
+    rm -f "$tmp_file"
+    warn "已取消。"
+    return 0
+  fi
+  if chain_apply_profiles_file "$tmp_file"; then
+    while IFS=$'\t' read -r port _ _; do
+      chain_open_firewall_port "$port" || true
+    done <<<"$preview"
+    # Persist a detected or manually supplied address so later listing and
+    # subscription generation do not depend on public-IP reflector APIs.
+    VLESS_SERVER_ADDR="$server_addr"
+    save_state
+    green "已完成 $count 条链式代理配置。"
+  else
+    red "链式代理配置失败，已恢复原配置。"
+    rm -f "$tmp_file"
+    return 1
+  fi
+  rm -f "$tmp_file"
+}
+
+option_chain_list_profiles() {
+  local count server_addr profile port sni outbound uri socks5_line
+  count="$(chain_profile_count)"
+  printf '%s\n' "VLESS + Reality + Vision SK5链式代理"
+  printf '%s\n' "----------------------------------------------"
+  if [[ "$count" == "0" ]]; then
+    yellow "当前没有链式代理端口。"
+    return 0
+  fi
+  server_addr="$(chain_resolve_server_addr || true)"
+  if [[ -z "$server_addr" ]]; then
+    yellow "无法检测中转机公网 IPv4，VLESS 节点连接暂无法生成。"
+  fi
+
+  while IFS= read -r profile; do
+    port="$(jq -r '.listen_port' <<<"$profile")"
+    sni="$(jq -r '.sni' <<<"$profile")"
+    outbound="$(jq -r '.outbound' <<<"$profile")"
+    printf '\n端口: %s\n' "$port"
+    if [[ -n "$server_addr" ]]; then
+      uri="$(chain_profile_vless_uri "$profile" "$server_addr")"
+      printf 'VLESS节点连接:\n%s\n' "$uri"
+    else
+      printf 'VLESS节点连接: 暂不可用\n'
+    fi
+    printf 'SNI: %s\n' "$sni"
+    if [[ "$outbound" == "socks5" ]]; then
+      green "出站: SOCKS5"
+      printf -v socks5_line 'SOCKS5: %s:%s:%s:%s' \
+        "$(jq -r '.socks_server' <<<"$profile")" \
+        "$(jq -r '.socks_port' <<<"$profile")" \
+        "$(jq -r '.socks_username // ""' <<<"$profile")" \
+        "$(jq -r '.socks_password // ""' <<<"$profile")"
+      green "$socks5_line"
+    else
+      cyan "出站: direct"
+    fi
+    printf '标签: %s\n' "$(chain_inbound_tag "$port")"
+  done < <(chain_profiles_json | jq -c 'sort_by(.listen_port)[]')
+}
+
+chain_select_port() {
+  local port=""
+  option_chain_list_profiles
+  read -r -p "请输入 VLESS 监听端口: " port
+  port="$(chain_normalize_port "$port")" || { red "端口格式无效。"; return 1; }
+  chain_profile_exists_port "$port" || { red "未找到端口 $port。"; return 1; }
+  CHAIN_SELECTED_PORT="$port"
+}
+
+option_chain_modify_profile() {
+  local old_port="" new_port="" old_sni="" new_sni="" tmp_file=""
+  chain_select_port || return 1
+  old_port="$CHAIN_SELECTED_PORT"
+  old_sni="$(chain_profiles_json | jq -r --argjson port "$old_port" '.[] | select(.listen_port == $port) | .sni')"
+  read -r -p "新监听端口 [$old_port]（回车保持）: " new_port
+  if [[ -z "$new_port" ]]; then new_port="$old_port"; fi
+  new_port="$(chain_normalize_port "$new_port")" || {
+    red "监听端口必须是 1-65535。"
+    return 1
+  }
+  chain_validate_listen_port "$new_port" "$old_port" || return 1
+  chain_prompt_sni "$old_sni" || return 1
+  new_sni="$CHAIN_SNI_VALUE"
+  tmp_file="$(mktemp)"
+  chain_profiles_json | jq --argjson old_port "$old_port" --argjson new_port "$new_port" --arg sni "$new_sni" \
+    'map(if .listen_port == $old_port then .listen_port = $new_port | .sni = $sni | .handshake_server = $sni else . end)' > "$tmp_file"
+  if chain_apply_profiles_file "$tmp_file"; then
+    if [[ "$new_port" != "$old_port" ]]; then chain_open_firewall_port "$new_port" || true; fi
+    green "端口 $old_port 已更新为 $new_port。"
+  else
+    red "修改失败，已恢复原配置。"
+  fi
+  rm -f "$tmp_file"
+}
+
+option_chain_set_socks5() {
+  local port="" host="" remote_port="" username="" password="" tmp_file=""
+  chain_select_port || return 1
+  port="$CHAIN_SELECTED_PORT"
+  read -r -p "落地机 SOCKS5 IP / 域名: " host
+  chain_is_valid_host "$host" || { red "SOCKS5 地址格式无效。"; return 1; }
+  read -r -p "落地机 SOCKS5 端口 [1080]: " remote_port
+  if [[ -z "$remote_port" ]]; then remote_port="1080"; fi
+  remote_port="$(chain_normalize_port "$remote_port")" || { red "SOCKS5 端口无效。"; return 1; }
+  read -r -p "SOCKS5 用户名（无认证可留空）: " username
+  read -r -s -p "SOCKS5 密码（无认证可留空）: " password
+  printf '\n'
+  if ! chain_is_valid_secret "$username" || ! chain_is_valid_secret "$password"; then
+    red "用户名或密码不能包含换行或制表符。"
+    return 1
+  fi
+  tmp_file="$(mktemp)"
+  chain_profiles_json | jq --argjson port "$port" --arg host "$host" --argjson remote_port "$remote_port" \
+    --arg username "$username" --arg password "$password" '
+    map(if .listen_port == $port then
+      .outbound = "socks5" |
+      .socks_server = $host |
+      .socks_port = $remote_port |
+      .socks_username = $username |
+      .socks_password = $password
+    else . end)' > "$tmp_file"
+  if chain_apply_profiles_file "$tmp_file"; then
+    green "端口 $port 已切换到 SOCKS5 链式出站。"
+  else
+    red "SOCKS5 出站配置失败，已恢复原配置。"
+  fi
+  rm -f "$tmp_file"
+}
+
+option_chain_set_direct() {
+  local port="" tmp_file=""
+  chain_select_port || return 1
+  port="$CHAIN_SELECTED_PORT"
+  tmp_file="$(mktemp)"
+  chain_profiles_json | jq --argjson port "$port" '
+    map(if .listen_port == $port then
+      .outbound = "direct" |
+      .socks_server = "" |
+      .socks_port = 0 |
+      .socks_username = "" |
+      .socks_password = ""
+    else . end)' > "$tmp_file"
+  if chain_apply_profiles_file "$tmp_file"; then
+    green "端口 $port 已恢复直连。"
+  else
+    red "恢复直连失败，已恢复原配置。"
+  fi
+  rm -f "$tmp_file"
+}
+
+option_chain_delete_profile() {
+  local port="" tmp_file="" answer=""
+  chain_select_port || return 1
+  port="$CHAIN_SELECTED_PORT"
+  read -r -p "确认删除端口 $port？[y/N]: " answer
+  [[ "$answer" =~ ^[Yy]$ ]] || { warn "已取消。"; return 0; }
+  tmp_file="$(mktemp)"
+  chain_profiles_json | jq --argjson port "$port" 'map(select(.listen_port != $port))' > "$tmp_file"
+  if chain_apply_profiles_file "$tmp_file"; then
+    green "端口 $port 已删除。"
+  else
+    red "删除失败，已恢复原配置。"
+  fi
+  rm -f "$tmp_file"
+}
+
+chain_test_socks5_profile() {
+  local profile="$1"
+  local port="" host="" remote_port="" username="" password="" output=""
+  local latency_seconds="" latency_ms="" socks5_route="" error_text=""
+  local result_file="" error_file=""
+  local -a curl_args=()
+  IFS=$'\t' read -r port host remote_port username password < <(
+    jq -r '[.listen_port, .socks_server, (.socks_port | tostring), (.socks_username // ""), (.socks_password // "")] | @tsv' <<<"$profile"
+  )
+  if [[ -z "$host" || "$remote_port" == "0" ]]; then
+    return 2
+  fi
+  curl_args=(
+    -fsS
+    --connect-timeout 10
+    --max-time 15
+    --proxy "socks5h://$host:$remote_port"
+  )
+  if [[ -n "$username" ]]; then
+    curl_args+=(--proxy-user "$username:$password")
+  fi
+
+  result_file="$(mktemp)"
+  error_file="$(mktemp)"
+  if ! latency_seconds="$(curl "${curl_args[@]}" --output "$result_file" --write-out '%{time_total}' https://api.ipify.org 2>"$error_file")"; then
+    error_text="$(cat "$error_file" 2>/dev/null || true)"
+    rm -f "$result_file" "$error_file"
+    if grep -Eqi 'user was rejected by the SOCKS5 server|authentication failed|no authentication method was acceptable' <<<"$error_text"; then
+      if [[ -n "$username" ]]; then
+        red "端口 $port SOCKS5 服务可达，但账号或密码认证失败，请检查落地机认证配置。"
+      else
+        red "端口 $port SOCKS5 服务可达，但落地机要求认证，请填写用户名和密码。"
+      fi
+    else
+      red "端口 $port SOCKS5 测试失败: ${error_text:-未知错误}"
+    fi
+    return 1
+  fi
+
+  output="$(cat "$result_file")"
+  rm -f "$result_file" "$error_file"
+  latency_ms="$(awk -v seconds="$latency_seconds" 'BEGIN {
+    if (seconds ~ /^[0-9]+([.][0-9]+)?$/) printf "%.0f", seconds * 1000
+    else printf "?"
+  }')"
+  printf -v socks5_route '%s:%s:%s:%s' "$host" "$remote_port" "${username:--}" "${password:--}"
+  green "端口 $port SOCKS5 出口正常，出口 IP: $output  SOCKS5: $socks5_route  延时: ${latency_ms} ms"
+}
+
+option_chain_test_socks5() {
+  local profile any=0 failed=0
+  printf '%s\n' "开始测试全部 SOCKS5 出站..."
+  while IFS= read -r profile; do
+    [[ -n "$profile" ]] || continue
+    any=1
+    chain_test_socks5_profile "$profile" || failed=1
+  done < <(chain_profiles_json | jq -c 'sort_by(.listen_port)[] | select(.outbound == "socks5")')
+
+  if [[ "$any" == "0" ]]; then
+    yellow "当前没有配置 SOCKS5 出站，未执行测试。"
+    return 1
+  fi
+  return "$failed"
+}
+
+chain_menu_loop() {
+  local choice=""
+  load_state || true
+  chain_ensure_dependencies || return 1
+  while true; do
+    clear 2>/dev/null || true
+    printf '%s\n' "============================================="
+    printf '%s\n' " VLESS + Reality + Vision SK5链式代理"
+    printf '%s\n' "============================================="
+    printf '1) 批量新增 VLESS 端口（默认直连）\n'
+    printf '2) 修改已有端口\n'
+    printf '3) 查看落地节点\n'
+    printf '4) 删除落地端口\n'
+    printf '5) 配置 / 修改 SOCKS5 出站\n'
+    printf '6) 测试 SOCKS5 出口\n'
+    printf '7) 恢复为直连\n'
+    printf '0) 返回\n'
+    read -r -p "请输入你的选择: " choice || break
+    case "$choice" in
+      # These are interactive maintenance actions.  A validation failure or
+      # an unreachable/unauthorized SOCKS5 endpoint must return to this menu,
+      # not terminate the whole toolbox through set -e.
+      1) option_chain_add_profiles || true ;;
+      2) option_chain_modify_profile || true ;;
+      3) option_chain_list_profiles || true ;;
+      4) option_chain_delete_profile || true ;;
+      5) option_chain_set_socks5 || true ;;
+      6) option_chain_test_socks5 || true ;;
+      7) option_chain_set_direct || true ;;
+      0) return 0 ;;
+      *) yellow "无效选项。" ;;
+    esac
+    [[ "$choice" == "0" ]] || pause
+  done
+}
+
+install_upstream_panel() {
+  local panel_name="$1" install_url="$2"
+
+  require_root
+  command -v curl >/dev/null 2>&1 || {
+    red "缺少 curl，无法下载 ${panel_name} 安装脚本。"
+    return 1
+  }
+  printf '正在执行 %s 上游安装命令：bash <(curl -Ls %s)\n' "$panel_name" "$install_url"
+  bash <(curl -Ls "$install_url")
+}
+
+install_3x_ui_panel() {
+  install_upstream_panel "3X-UI" "$THREE_X_UI_INSTALL_URL"
+}
+
+install_s_ui_panel() {
+  install_upstream_panel "S-UI" "$S_UI_INSTALL_URL"
 }
 
 menu() {
   while true; do
-    clear
+    clear || true
     cat <<EOF
 =============================================
-      VLESS + HY2 + AnyTLS + SS2022 + Argo 一键脚本
+             多协议 VPS 工具箱
 =============================================
-1) 全新安装 / 重装
-2) 重签 / 续签证书
-3) 查看节点信息 / URL / 二维码
-4) 查看服务状态
-5) 重启服务
-6) 查看日志
-7) 重置参数
-8) 恢复最近备份
-9) 卸载
+1) 域名版 多协议安装(sing-box 内核)
+2) 免域名版 极速安装（所有协议 + 订阅 + HY2 端口跳跃）
+3) 一键 VLESS + Reality + Vision
+4) 重签 / 续签证书
+5) 查看节点信息 / URL / 二维码
+6) 查看服务状态
+7) 重启服务
+8) 查看日志
+9) 重置参数
+10) 恢复最近备份
+11) 卸载
+12) L2TP/IPsec + PPTP 管理
+13) SOCKS5 管理
+14) VLESS + Reality + Vision SK5链式代理
+15) 3X-UI 面板搭建
+16) S-UI 面板搭建
+17) Alpine NAT 机 VLESS + Reality + Vision（仅 Alpine）
+18) Argo 优选地址 / SNI 设置
 0) 退出
 =============================================
 EOF
-    read -r -p "请选择 [0-9]: " choice
+    read -r -p "请选择 [0-18]: " choice || break
     case "$choice" in
-      1) full_install; pause ;;
-      2) renew_cert; pause ;;
-      3) show_node_info; pause ;;
-      4) show_status; pause ;;
-      5) restart_services; pause ;;
-      6) show_logs; pause ;;
-      7) reset_menu; pause ;;
-      8) restore_latest_backup; pause ;;
-      9) uninstall_menu; pause ;;
+      1) run_with_install_lock full_install; pause ;;
+      2) install_fscarmen_ip_profile; pause ;;
+      3) run_with_install_lock install_vless_reality_vision; pause ;;
+      4) run_with_install_lock renew_cert; pause ;;
+      5) show_node_info; pause ;;
+      6) show_status; pause ;;
+      7) run_with_install_lock restart_services; pause ;;
+      8) show_logs; pause ;;
+      9) run_with_install_lock reset_menu; pause ;;
+      10) run_with_install_lock restore_latest_backup; pause ;;
+      11) run_with_install_lock uninstall_menu; pause ;;
+      12) l2tp_pptp_menu ;;
+      13) socks5_menu ;;
+      14) run_with_install_lock chain_menu_loop ;;
+      15) run_with_install_lock install_3x_ui_panel; pause ;;
+      16) run_with_install_lock install_s_ui_panel; pause ;;
+      17) alpine_nat_installer; pause ;;
+      18) argo_edge_server_menu ;;
+      # Deliberately hidden operator-only entry.
+      99) vpngate_top20_menu ;;
       0) exit 0 ;;
       *) yellow "无效选项"; pause ;;
     esac
@@ -5969,15 +11337,35 @@ main() {
       echo "${APP_NAME} ${APP_VERSION}"
       ;;
     --refresh-argo-subscription)
+      if [[ "${2:-manual}" == "systemd" ]]; then
+        # ExecStartPost may launch this oneshot while the installer still owns
+        # the transaction lock. Wait for that transaction to finish instead
+        # of leaving the refresh unit in a failed state.
+        acquire_install_lock 180
+      else
+        acquire_install_lock
+      fi
       refresh_argo_subscription_once "${2:-manual}"
+      ;;
+    --l2tp-pptp-firewall)
+      require_root
+      if has_l2tp_pptp_install; then
+        # shellcheck disable=SC1090
+        source "$L2TP_PPTP_META"
+        l2tp_pptp_firewall_add
+      fi
       ;;
     --wait-tcp)
       wait_tcp_endpoint "${2:-}" "${3:-}" "${4:-45}"
       ;;
     menu)
       require_root
-      require_supported_os
-      menu
+      if is_alpine_system; then
+        alpine_nat_installer
+      else
+        require_supported_os
+        menu
+      fi
       ;;
     *)
       red "未知参数: $1"
