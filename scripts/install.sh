@@ -903,7 +903,7 @@ tool_path() {
 
 
 APP_NAME="vless-xhttp-reality-self"
-APP_VERSION="0.23.36"
+APP_VERSION="0.23.36-recovery.1"
 FSCARMEN_SING_BOX_URL="${FSCARMEN_SING_BOX_URL:-https://raw.githubusercontent.com/fscarmen/sing-box/main/sing-box.sh}"
 FSCARMEN_HY2_PORT_HOPPING_RANGE="${FSCARMEN_HY2_PORT_HOPPING_RANGE:-50000:51000}"
 THREE_X_UI_INSTALL_URL="https://raw.githubusercontent.com/mhsanaei/3x-ui/master/install.sh"

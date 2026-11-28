@@ -1,0 +1,27 @@
+name: Recovery checks
+
+on:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Check Bash syntax
+        run: |
+          bash -n install.sh
+          bash -n scripts/install.sh
+          bash -n tests/bootstrap_smoke.sh
+      - name: Test and build
+        run: |
+          python3 -m unittest discover -s tests -v
+          python3 tools/package_release.py
+          bash tests/bootstrap_smoke.sh

@@ -1,34 +1,29 @@
 # vless-xhttp-reality-self
 
-Public bootstrap installer for the compiled binary assets.
+This is the recovered source maintenance branch. `main` remains the original
+public, assets-only history; see `git show main:README.md` for that checkout's
+installation instructions.
 
-Current public assets support Linux `amd64` only. `arm64` and `armv7` hosts are rejected before any asset download.
+- [`scripts/install.sh`](scripts/install.sh): Bash application and service installer.
+- [`scripts/vpngate_top20.py`](scripts/vpngate_top20.py): Python egress pool helper.
+- [`install.sh`](install.sh): unchanged public bootstrap and update logic.
+- [Recovery and maintenance notes](docs/RECOVERY.md): source provenance, known gaps, and release steps.
 
-## Install
+## Local checks and package
 
-```bash
-bash <(curl -fsSL https://raw.githubusercontent.com/tao-t356/vless-xhttp-reality-self/main/install.sh)
-```
-
-The default command installs the current mutable assets from the public repository's `main/dist` path. The archive still carries an internal VERSION and a required SHA256 sidecar, but `latest` is not a pinned release tag.
-
-Optionally use a separate repository that publishes GitHub Release assets:
-
-```bash
-RELEASE_REPO=your-name/your-binary-release-repo \
-bash <(curl -fsSL https://raw.githubusercontent.com/tao-t356/vless-xhttp-reality-self/main/install.sh)
-```
-
-The default public repository intentionally does not create GitHub Releases; it publishes only the current assets under `main/dist`. Fixed-version installation is available only when an explicitly configured separate repository has the matching Release tag and assets:
+With Python 3.12 and Bash (Git Bash on Windows):
 
 ```bash
-RELEASE_REPO=your-name/your-binary-release-repo \
-VERSION=v0.21.0 \
-bash <(curl -fsSL https://raw.githubusercontent.com/tao-t356/vless-xhttp-reality-self/main/install.sh)
+python3 -m unittest discover -s tests -v
+python3 tools/package_release.py
+bash tests/bootstrap_smoke.sh
 ```
 
-The implementation is shipped as executable assets. The main installer and egress-pool entrypoints still contain reversible packaged script payloads, so these assets prevent accidental source-tree publication but are not a cryptographic source-confidentiality boundary. Do not publish private source, generated state, subscriptions, certificates, or keys in this repository.
+On Windows use `python` if `python3` is unavailable, and set `BASH_UNDER_TEST`
+to the full path to Git Bash to include the Bash entrypoint in the Python suite.
+The smoke test works in a temporary directory, substitutes local download
+fixtures, and does not start services. `dist/` is ignored build output.
 
-Menu item 2 launches the upstream GPLv3 `fscarmen/sing-box` installer directly. Its downloads, protocols, service units, certificate handling, and rollback behavior are controlled by that upstream project rather than this bootstrap.
-
-The bootstrap accepts HTTPS downloads only, requires a valid SHA256 sidecar, rejects unexpected archive members, and installs each version under `/usr/local/lib/vless-xhttp-reality-self/` before atomically updating `/usr/local/bin` links. A failed checksum or malformed archive is never installed.
+The `0.23.36-recovery.1` package retains the Linux amd64 archive layout and SHA-256
+sidecars, but uses executable scripts rather than the original ELF wrappers.
+It needs Bash and Python 3 on the target. No release or source has been pushed.
