@@ -16,6 +16,7 @@ if [[ "${1:-}" == --fixture ]]; then
   unset GITHUB_TOKEN GH_TOKEN TOKEN
   # Load the production bootstrap, then replace only its external boundaries.
   [[ "$(tail -n 1 "$repo/install.sh")" == 'main "$@"' ]]
+  # shellcheck disable=SC1090
   source <(sed '$d' "$repo/install.sh")
   id() { [[ "$*" == '-u' ]] && printf '0\n'; }
   uname() {
