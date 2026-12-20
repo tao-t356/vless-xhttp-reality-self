@@ -1,6 +1,21 @@
-*
-!.gitignore
-!README.md
-!install.sh
-!dist/
-!dist/*
+# OS
+.DS_Store
+Thumbs.db
+
+# IDE
+.idea/
+.vscode/
+
+# Temp
+*.tmp
+*.log
+*.bak
+
+# Local test files
+test-output/
+
+/dist/
+__pycache__/
+*.py[cod]
+.venv/
+
