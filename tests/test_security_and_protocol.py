@@ -407,22 +407,24 @@ class InstallShSecurityAndProtocolTests(unittest.TestCase):
     def test_sing_box_config_jq_program_invariants(self):
         snippet = """
         jq -n \
-          --arg public_listen "::" \
           --arg domain "example.com" \
-          --arg vless_enabled "1" \
-          --arg vless_sni "example.com" \
-          --arg vless_handshake_server "127.0.0.1" \
-          --arg vless_handshake_port "8443" \
-          --arg vless_flow "" \
           --arg uuid "11111111-2222-3333-4444-555555555555" \
           --arg private_key "priv" \
+          --arg public_key "pub" \
           --arg short_id "abcd1234" \
+          --arg vless_sni "example.com" \
+          --arg vless_flow "" \
+          --arg vless_handshake_server "127.0.0.1" \
+          --arg vless_handshake_port "8443" \
+          --arg target_port "8443" \
+          --arg cert_path "/etc/ssl/fullchain.cer" \
+          --arg key_path "/etc/ssl/private.key" \
           --arg hy2_enabled "1" \
           --arg hy2_port "34000" \
           --arg hy2_password "hy2pass" \
+          --arg hy2_tls_sni "example.com" \
           --arg hy2_obfs_enabled "0" \
           --arg hy2_obfs_password "" \
-          --arg hy2_tls_sni "example.com" \
           --arg hy2_masquerade "http://127.0.0.1:8443" \
           --arg anytls_enabled "1" \
           --arg anytls_port "35000" \
@@ -438,8 +440,7 @@ class InstallShSecurityAndProtocolTests(unittest.TestCase):
           --arg argo_local_port "" \
           --arg argo_uuid "" \
           --arg argo_ws_path "" \
-          --arg cert_path "/etc/ssl/fullchain.cer" \
-          --arg key_path "/etc/ssl/private.key" \
+          --arg public_listen "::" \
           --argjson vpngate_vless_users '[]' \
           --argjson vpngate_hy2_users '[]' \
           --argjson vpngate_anytls_users '[]' \
