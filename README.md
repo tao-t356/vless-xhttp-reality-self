@@ -17,7 +17,10 @@ bash <(curl -fsSL https://raw.githubusercontent.com/tao-t356/vless-xhttp-reality
 bash <(curl -fsSL https://raw.githubusercontent.com/tao-t356/vless-xhttp-reality-self/main/install.sh) --no-menu
 
 # 固定安装指定版本（从 GitHub Releases 下载并校验 SHA-256）
-VERSION=v0.24.0 bash <(curl -fsSL https://raw.githubusercontent.com/tao-t356/vless-xhttp-reality-self/main/install.sh)
+VERSION=v0.24.1 bash <(curl -fsSL https://raw.githubusercontent.com/tao-t356/vless-xhttp-reality-self/main/install.sh)
+
+# 命令行直接扫描测试 REALITY SNI（严格验证 TLS 1.3 + H2，按延迟排序）
+vless-xhttp-reality-self --scan-sni
 
 # 域名安装默认自动拉取 SagerNet/sing-box 最新稳定版（附带 GitHub API SHA-256 校验与内置安全回退）
 # 如需锁定特定 sing-box 版本，可在运行菜单或升级前设置：
@@ -27,7 +30,11 @@ SING_BOX_VERSION=1.14.10 vless-xhttp-reality-self
 vless-xhttp-reality-self --upgrade-sing-box
 ```
 
-## 核心特性（v0.24.0）
+## 核心特性（v0.24.1）
+
+- **REALITY SNI 并发测速优选（菜单 3 / 菜单 14 / `--scan-sni`）**：
+  - 内置 39 个大陆正常可访、非 Cloudflare、已验证 **TLS 1.3 + HTTP/2 (`h2`)** 的 REALITY 候选域名（包含 `www.amd.com` 与大量冷门半导体/硬件/工业/工程软件/学术/物流跨国企业站）。
+  - 菜单 3 一键免域名安装支持自动扫描选用最低延迟 SNI、展示前 10 名手动挑选或实时校验自定义域名；支持通过 `VXR_REALITY_SNI_CANDIDATES` 覆盖候选池。
 
 - **最新稳定版 `sing-box` 动态拉取 + 安全升级**：
   - 菜单 1（域名多协议安装）和菜单 3（免域名 VLESS+REALITY+Vision）自动查询并校验 `SagerNet/sing-box` 最新稳定版（使用 GitHub Releases API 提供的官方 SHA-256 摘要校验，离线/限流时自动安全回退到已验证版本 `1.14.10`）。

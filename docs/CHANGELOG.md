@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.24.1 - 2026-12-21
+
+- 菜单 3（一键 VLESS + Reality + Vision 免域名）与菜单 14（SK5 链式代理）新增并发 **REALITY SNI 自动扫描测速优选**（严格验证 TLS 1.3 + HTTP/2 `h2` + 证书有效，两阶段过滤 DNS 抖动后按最低延迟排序）
+- 内置 39 个大陆可访、非 Cloudflare、非国内 CDN 的精选 REALITY SNI 池（含 `www.amd.com` 等大厂及大量冷门半导体/硬件/工业/工程软件/物流企业站），支持自动选最低延迟、Top 10 手动挑选、自定义域名实时校验及 `vless-xhttp-reality-self --scan-sni` 命令行测速
+- 修复非 `itunes.apple.com` 免域名 SNI 下 `restart_services` / `renew_cert` / `show_logs` 误判本地 Nginx 的问题
+
 ## 0.24.0 - 2026-12-21
 
 - 域名/免域名节点安装默认自动拉取 `SagerNet/sing-box` 最新稳定版（使用 GitHub Releases API 官方 SHA-256 校验，离线/限流时安全回退至已校验 `1.14.10`）；新增菜单 18 与 `--upgrade-sing-box` 原地升级（替换前先执行 `sing-box check`，启动异常自动回滚）

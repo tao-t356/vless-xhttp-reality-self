@@ -391,6 +391,52 @@ class InstallShSecurityAndProtocolTests(unittest.TestCase):
         self.assertIn("ALL_BASH_CHECKS_OK", res.stdout)
 
     @unittest.skipUnless(BASH, "set BASH_UNDER_TEST to Git Bash on Windows")
+    def test_reality_sni_candidates_and_scanner_invariants(self):
+        code = extract_embedded_python_after("scan_reality_sni_candidates()")
+        self.assertIn("TLSVersion.TLSv1_3", code)
+        self.assertIn('alpn != "h2"', code)
+
+        snippet = """
+        IFS=' ' read -r -a pool <<< "$REALITY_SNI_CANDIDATES"
+        (( ${#pool[@]} >= 30 ))
+        for h in "${pool[@]}"; do
+          chain_is_valid_sni "$h"
+          case "$h" in
+            *google.com|*youtube.com|*github.com|*facebook.com|*twitter.com|*x.com|*wikipedia.org|*discord.com|*telegram.org|*cloudflare.com)
+              echo "BLOCKED_OR_CF:$h" >&2
+              exit 1
+              ;;
+          esac
+        done
+        [[ " ${REALITY_SNI_CANDIDATES} " == *" www.amd.com "* ]]
+        [[ " ${REALITY_SNI_CANDIDATES} " == *" www.omron.com "* ]]
+        [[ " ${REALITY_SNI_CANDIDATES} " == *" www.roland.com "* ]]
+        [[ " ${REALITY_SNI_CANDIDATES} " == *" www.ti.com "* ]]
+        # Ensure unreachable target exits cleanly without crashing
+        if scan_reality_sni_candidates 1 0.5 "nonexistent.invalid"; then
+          exit 1
+        fi
+        # Ensure vless_uses_local_nginx distinguishes local vs external SNI
+        tmp_cfg="$(mktemp)"
+        SING_BOX_CFG="$tmp_cfg"
+        UUID="11111111-2222-3333-4444-555555555555"
+        PUBLIC_KEY="pub"
+        VLESS_HANDSHAKE_SERVER=""
+        vless_uses_local_nginx
+        VLESS_HANDSHAKE_SERVER="127.0.0.1"
+        vless_uses_local_nginx
+        VLESS_HANDSHAKE_SERVER="www.amd.com"
+        ! vless_uses_local_nginx
+        VLESS_HANDSHAKE_SERVER="www.omron.com"
+        ! vless_uses_local_nginx
+        rm -f "$tmp_cfg"
+        echo "SNI_CHECKS_OK"
+        """
+        res = run_install_sh_snippet(snippet)
+        self.assertEqual(res.returncode, 0, f"stdout={res.stdout}\nstderr={res.stderr}")
+        self.assertIn("SNI_CHECKS_OK", res.stdout)
+
+    @unittest.skipUnless(BASH, "set BASH_UNDER_TEST to Git Bash on Windows")
     def test_sing_box_config_jq_program_structure(self):
         res = run_install_sh_snippet("sing_box_config_jq_program")
         self.assertEqual(res.returncode, 0, res.stderr)

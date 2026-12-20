@@ -925,7 +925,7 @@ tool_path() {
 
 
 APP_NAME="vless-xhttp-reality-self"
-APP_VERSION="0.24.0"
+APP_VERSION="0.24.1"
 FSCARMEN_SING_BOX_URL="${FSCARMEN_SING_BOX_URL:-https://raw.githubusercontent.com/fscarmen/sing-box/main/sing-box.sh}"
 FSCARMEN_HY2_PORT_HOPPING_RANGE="${FSCARMEN_HY2_PORT_HOPPING_RANGE:-50000:51000}"
 THREE_X_UI_INSTALL_URL="https://raw.githubusercontent.com/mhsanaei/3x-ui/master/install.sh"
@@ -989,7 +989,12 @@ STATE_FILE="${STATE_DIR}/install.env"
 CHAIN_DIR="${STATE_DIR}/vless-socks5-chain"
 CHAIN_PROFILES_FILE="${CHAIN_DIR}/profiles.json"
 CHAIN_MAX_PROFILES=20
-CHAIN_DEFAULT_SNI="itunes.apple.com"
+REALITY_SNI_DEFAULT="www.amd.com"
+CHAIN_DEFAULT_SNI="${REALITY_SNI_DEFAULT}"
+# Curated Mainland-China-accessible, non-Cloudflare, TLS 1.3 + HTTP/2 verified
+# REALITY SNI candidates (classic enterprise + low-profile/niche targets).
+# Override with a space-separated list via VXR_REALITY_SNI_CANDIDATES.
+REALITY_SNI_CANDIDATES="${VXR_REALITY_SNI_CANDIDATES:-www.amd.com itunes.apple.com swdist.apple.com www.microsoft.com www.nvidia.com www.oracle.com www.dell.com www.samsung.com www.sony.com www.ti.com www.nxp.com www.microchip.com www.micron.com www.westerndigital.com www.crucial.com www.logitech.com www.synology.com www.canon.com www.epson.com www.yamaha.com www.roland.com www.zebra.com www.siemens.com www.bosch.com www.abb.com www.schneider-electric.com www.honeywell.com www.omron.com www.keyence.com www.mathworks.com www.autodesk.com www.jetbrains.com www.qt.io www.sap.com www.ieee.org www.dhl.com www.maersk.com www.volvo.com www.toyota.com}"
 ARGO_SERVICE_USER="vxr-argo"
 ARGO_SERVICE_GROUP="vxr-argo"
 ARGO_STATE_NAME="${APP_NAME}-argo"
@@ -1974,6 +1979,10 @@ has_vless_install() {
   [[ -n "${UUID:-}" && -n "${PUBLIC_KEY:-}" && -f "$SING_BOX_CFG" ]]
 }
 
+vless_uses_local_nginx() {
+  has_vless_install && [[ -z "${VLESS_HANDSHAKE_SERVER:-}" || "${VLESS_HANDSHAKE_SERVER}" == "127.0.0.1" || "${VLESS_HANDSHAKE_SERVER}" == "::1" ]]
+}
+
 has_hy2_install() {
   [[ "${HY2_ENABLED:-0}" == "1" && -n "${HY2_PASSWORD:-}" && -f "$SING_BOX_CFG" ]]
 }
@@ -2111,14 +2120,255 @@ chain_is_valid_secret() {
 }
 
 chain_random_sni() {
-  local choices=(
-    "itunes.apple.com"
-    "www.apple.com"
-    "www.cloudflare.com"
-    "www.visa.com"
-    "www.nvidia.com"
-  )
+  local -a choices=()
+  if [[ -n "${REALITY_SNI_CANDIDATES:-}" ]]; then
+    IFS=' ' read -r -a choices <<< "${REALITY_SNI_CANDIDATES}"
+  fi
+  if [[ "${#choices[@]}" -eq 0 ]]; then
+    choices=("www.amd.com" "itunes.apple.com" "www.nvidia.com" "www.ti.com" "www.omron.com")
+  fi
   printf '%s\n' "${choices[$((RANDOM % ${#choices[@]}))]}"
+}
+
+# Concurrently scan REALITY SNI candidates for real TLS 1.3 + HTTP/2 (h2)
+# support and rank them by post-DNS TCP+TLS handshake RTT (milliseconds).
+# Prints "<ms>\t<host>\t<cipher>" lines sorted fastest-first.
+scan_reality_sni_candidates() {
+  local limit="${1:-10}" timeout_sec="${2:-3.0}"
+  shift 2 2>/dev/null || true
+  local -a candidates=()
+  if (( $# > 0 )); then
+    candidates=("$@")
+  else
+    IFS=' ' read -r -a candidates <<< "${REALITY_SNI_CANDIDATES:-$REALITY_SNI_DEFAULT}"
+  fi
+  [[ "${#candidates[@]}" -gt 0 ]] || return 1
+  command -v python3 >/dev/null 2>&1 || return 1
+
+  python3 - "$limit" "$timeout_sec" "${candidates[@]}" <<'PY'
+import concurrent.futures
+import socket
+import ssl
+import sys
+import time
+
+try:
+    limit = max(1, int(sys.argv[1]))
+    timeout = max(0.5, min(float(sys.argv[2]), 10.0))
+except (IndexError, ValueError):
+    sys.exit(2)
+
+seen = set()
+hosts = []
+for raw in sys.argv[3:]:
+    h = raw.strip().lower()
+    if h and h not in seen:
+        seen.add(h)
+        hosts.append(h)
+
+if not hosts:
+    sys.exit(1)
+
+
+def make_ctx():
+    ctx = ssl.create_default_context()
+    ctx.minimum_version = ssl.TLSVersion.TLSv1_3
+    ctx.set_alpn_protocols(["h2", "http/1.1"])
+    return ctx
+
+
+def handshake_once(host, addr_info=None):
+    ctx = make_ctx()
+    sock = None
+    try:
+        if addr_info is None:
+            infos = socket.getaddrinfo(host, 443, type=socket.SOCK_STREAM)
+            if not infos:
+                return None
+            # Prefer IPv4 first when dual-stack so local VPS routing is consistent.
+            infos.sort(key=lambda item: 0 if item[0] == socket.AF_INET else 1)
+            addr_info = infos[0]
+        family, socktype, proto, _, sockaddr = addr_info
+        t0 = time.monotonic()
+        sock = socket.socket(family, socktype, proto)
+        sock.settimeout(timeout)
+        sock.connect(sockaddr)
+        with ctx.wrap_socket(sock, server_hostname=host) as ssock:
+            ms = max(1, int((time.monotonic() - t0) * 1000 + 0.5))
+            ver = ssock.version()
+            alpn = ssock.selected_alpn_protocol()
+            cipher_info = ssock.cipher()
+            cipher = cipher_info[0] if cipher_info else ""
+            if ver != "TLSv1.3" or alpn != "h2":
+                return None
+            return (ms, host, cipher, addr_info)
+    except OSError:
+        return None
+    finally:
+        if sock is not None:
+            try:
+                sock.close()
+            except OSError:
+                pass
+
+
+def pass1(host):
+    return handshake_once(host, None)
+
+
+def pass2(entry):
+    first_ms, host, cipher, addr_info = entry
+    best_ms = first_ms
+    best_cipher = cipher
+    for _ in range(2):
+        res = handshake_once(host, addr_info)
+        if res is not None and res[0] < best_ms:
+            best_ms = res[0]
+            best_cipher = res[2]
+    return (best_ms, host, best_cipher)
+
+
+workers = min(16, len(hosts))
+with concurrent.futures.ThreadPoolExecutor(max_workers=workers) as ex:
+    first_results = [r for r in ex.map(pass1, hosts) if r is not None]
+
+if not first_results:
+    sys.exit(1)
+
+first_results.sort(key=lambda item: (item[0], item[1]))
+shortlist = first_results[: max(limit, 10)]
+
+with concurrent.futures.ThreadPoolExecutor(max_workers=min(8, len(shortlist))) as ex:
+    final_results = list(ex.map(pass2, shortlist))
+
+final_results.sort(key=lambda item: (item[0], item[1]))
+for ms, host, cipher in final_results[:limit]:
+    print(f"{ms}\t{host}\t{cipher}")
+PY
+}
+
+probe_single_reality_sni() {
+  local host="${1:-}"
+  [[ -n "$host" ]] || return 1
+  scan_reality_sni_candidates 1 4.0 "$host"
+}
+
+pick_best_reality_sni() {
+  local line="" ms="" host=""
+  if line="$(scan_reality_sni_candidates 1 3.0 2>/dev/null | head -n 1)" && [[ -n "$line" ]]; then
+    IFS=$'\t' read -r ms host _ <<< "$line"
+    if [[ -n "$host" ]]; then
+      printf '%s\n' "$host"
+      return 0
+    fi
+  fi
+  printf '%s\n' "$REALITY_SNI_DEFAULT"
+  return 1
+}
+
+show_reality_sni_scan() {
+  local scanned="" idx=0 ms="" host="" cipher=""
+  cyan "正在并发扫描 REALITY 候选域名（严格验证 TLS 1.3 + HTTP/2，过滤不可达域名）..."
+  if ! scanned="$(scan_reality_sni_candidates 15 3.0)"; then
+    red "扫描失败：请检查 VPS 外网连通性或 Python3 环境。"
+    return 1
+  fi
+  echo
+  printf '%-4s %-28s %-10s %s\n' "排名" "SNI 域名" "TLS1.3延时" "加密套件"
+  printf '%s\n' "----------------------------------------------------------------------"
+  while IFS=$'\t' read -r ms host cipher; do
+    [[ -n "$host" ]] || continue
+    idx=$((idx + 1))
+    printf '%-4s %-28s %-10s %s\n' "#${idx}" "$host" "${ms} ms" "${cipher:-TLSv1.3/h2}"
+  done <<< "$scanned"
+}
+
+prompt_reality_sni_choice() {
+  local mode_choice="" scanned="" ms="" host="" cipher="" idx=0 pick="" custom="" ans="" probe_line=""
+  local -a ranked_hosts=() ranked_ms=()
+  SELECTED_REALITY_SNI="$REALITY_SNI_DEFAULT"
+
+  echo
+  echo "请选择 REALITY 伪装域名（SNI）："
+  echo "  1) 自动扫描测速优选（检测 TLS 1.3 + H2，从大陆可访含冷门域名池自动选最低延迟）[默认]"
+  echo "  2) 自动扫描并展示前 10 个最低延迟域名供手动挑选"
+  echo "  3) 手动输入自定义 SNI 域名（默认 ${REALITY_SNI_DEFAULT}）"
+  read -r -p "请选择 [1-3，默认 1]: " mode_choice || return 1
+  mode_choice="${mode_choice:-1}"
+
+  case "$mode_choice" in
+    1|2)
+      yellow "正在并发扫描 REALITY 伪装域名（严格检测 TLS 1.3 + H2，预计 2~4 秒）..."
+      if scanned="$(scan_reality_sni_candidates 10 3.0)"; then
+        while IFS=$'\t' read -r ms host cipher; do
+          [[ -n "$host" ]] || continue
+          ranked_hosts+=("$host")
+          ranked_ms+=("$ms")
+        done <<< "$scanned"
+      fi
+
+      if [[ "${#ranked_hosts[@]}" -eq 0 ]]; then
+        yellow "自动扫描未获得可用结果，已回退默认 SNI：${REALITY_SNI_DEFAULT}"
+        SELECTED_REALITY_SNI="$REALITY_SNI_DEFAULT"
+        return 0
+      fi
+
+      if [[ "$mode_choice" == "1" ]]; then
+        local show_n="${#ranked_hosts[@]}"
+        (( show_n > 5 )) && show_n=5
+        echo "测速前 ${show_n} 名（均已通过 TLS 1.3 + H2 校验）："
+        for ((idx = 0; idx < show_n; idx++)); do
+          printf '  %d) %-28s %s ms\n' "$((idx + 1))" "${ranked_hosts[$idx]}" "${ranked_ms[$idx]}"
+        done
+        SELECTED_REALITY_SNI="${ranked_hosts[0]}"
+        green "已自动选用最低延迟 SNI：${SELECTED_REALITY_SNI}（${ranked_ms[0]} ms）"
+        return 0
+      fi
+
+      echo "测速前 ${#ranked_hosts[@]} 名（均已通过 TLS 1.3 + H2 校验，含冷门企业站）："
+      for ((idx = 0; idx < ${#ranked_hosts[@]}; idx++)); do
+        printf '  %2d) %-28s %s ms\n' "$((idx + 1))" "${ranked_hosts[$idx]}" "${ranked_ms[$idx]}"
+      done
+      read -r -p "请输入编号 [1-${#ranked_hosts[@]}，默认 1]: " pick || return 1
+      pick="${pick:-1}"
+      if [[ "$pick" =~ ^[0-9]+$ ]] && (( pick >= 1 && pick <= ${#ranked_hosts[@]} )); then
+        SELECTED_REALITY_SNI="${ranked_hosts[$((pick - 1))]}"
+        green "已选用 SNI：${SELECTED_REALITY_SNI}（${ranked_ms[$((pick - 1))]} ms）"
+      else
+        yellow "输入无效，已选用第 1 名：${ranked_hosts[0]}"
+        SELECTED_REALITY_SNI="${ranked_hosts[0]}"
+      fi
+      return 0
+      ;;
+    3)
+      read -r -p "请输入自定义 REALITY SNI 域名 [默认 ${REALITY_SNI_DEFAULT}]: " custom || return 1
+      custom="${custom:-$REALITY_SNI_DEFAULT}"
+      custom="$(normalize_argo_host "$custom")"
+      if ! chain_is_valid_sni "$custom"; then
+        red "SNI 域名格式无效: ${custom:-<empty>}"
+        return 1
+      fi
+      yellow "正在校验 ${custom} 是否支持 TLS 1.3 + HTTP/2..."
+      if probe_line="$(probe_single_reality_sni "$custom" 2>/dev/null)" && [[ -n "$probe_line" ]]; then
+        IFS=$'\t' read -r ms host _ <<< "$probe_line"
+        green "校验通过：${custom} 支持 TLS 1.3 + H2（握手延迟 ${ms} ms）"
+        SELECTED_REALITY_SNI="$custom"
+        return 0
+      fi
+      yellow "警告：${custom} 未通过 TLS 1.3 + H2 实时探测，REALITY 握手可能会失败。"
+      read -r -p "仍要强制使用 ${custom}？[y/N]: " ans || return 1
+      if [[ "$ans" =~ ^[Yy]$ ]]; then
+        SELECTED_REALITY_SNI="$custom"
+        return 0
+      fi
+      return 1
+      ;;
+    *)
+      yellow "无效选项，已回退默认 SNI：${REALITY_SNI_DEFAULT}"
+      SELECTED_REALITY_SNI="$REALITY_SNI_DEFAULT"
+      return 0
+      ;;
+  esac
 }
 
 chain_random_port() {
@@ -10819,7 +11069,7 @@ restart_services() {
 
   if [[ "$has_core_state" == "1" ]]; then
     enable_bbr
-    if has_vless_install && [[ "${VLESS_HANDSHAKE_SERVER:-}" != "itunes.apple.com" ]]; then
+    if vless_uses_local_nginx; then
       svc_restart nginx
     fi
     if has_sing_box_protocol_install; then
@@ -10867,7 +11117,7 @@ show_logs() {
     svc_logs -u "$SING_BOX_SERVICE" -n 80 --no-pager 2>/dev/null || true
   fi
 
-  if has_vless_install; then
+  if vless_uses_local_nginx; then
     echo
     echo "========== nginx 错误日志（最近 50 行） =========="
     if [[ -f /var/log/nginx/error.log ]]; then
@@ -11334,7 +11584,7 @@ renew_cert() {
   apply_ssl_key_permissions || true
   restore_web_services_after_acme || renew_ok=0
 
-  if has_vless_install && [[ "${VLESS_HANDSHAKE_SERVER:-}" != "itunes.apple.com" ]]; then
+  if vless_uses_local_nginx; then
     svc_restart nginx
   fi
   if has_sing_box_protocol_install; then
@@ -11457,11 +11707,12 @@ Usage:
   ./scripts/install.sh --help
   ./scripts/install.sh --version
   ./scripts/install.sh --upgrade-sing-box
+  ./scripts/install.sh --scan-sni
 
 This script opens an interactive menu for:
   1) Domain multi-protocol install (sing-box core, auto-fetches latest stable)
   2) No-domain multi-protocol install
-  3) One-click VLESS + Reality + Vision (no domain, SNI itunes.apple.com)
+  3) One-click VLESS + Reality + Vision (no domain, auto-scans lowest-latency TLS 1.3+H2 SNI)
   4) Renew certificate
   5) Show node info + URL + QR
   6) Show service status
@@ -11484,12 +11735,12 @@ EOF
 
 install_vless_reality_vision() {
   require_root
-  local server_addr
+  local server_addr chosen_sni=""
 
   load_state || true
-  backup_existing_files
-  arm_auto_rollback
-  install_packages
+  if ! command -v python3 >/dev/null 2>&1 || ! command -v curl >/dev/null 2>&1; then
+    install_packages
+  fi
 
   if ! server_addr="$(detect_public_ipv4)"; then
     yellow "无法自动检测 VPS 公网 IPv4。"
@@ -11503,6 +11754,16 @@ install_vless_reality_vision() {
       return 1
     }
   fi
+
+  prompt_reality_sni_choice || {
+    yellow "已取消 VLESS + Reality + Vision 安装。"
+    return 0
+  }
+  chosen_sni="${SELECTED_REALITY_SNI:-$REALITY_SNI_DEFAULT}"
+
+  backup_existing_files
+  arm_auto_rollback
+  install_packages
 
   INSTALL_WANT_VLESS="1"
   INSTALL_WANT_HY2="0"
@@ -11522,9 +11783,9 @@ install_vless_reality_vision() {
   EMAIL=""
   DIRECT_SERVER_ADDR="$server_addr"
   VLESS_SERVER_ADDR="$server_addr"
-  VLESS_SNI="itunes.apple.com"
+  VLESS_SNI="$chosen_sni"
   VLESS_FLOW="xtls-rprx-vision"
-  VLESS_HANDSHAKE_SERVER="itunes.apple.com"
+  VLESS_HANDSHAKE_SERVER="$chosen_sni"
   VLESS_HANDSHAKE_PORT="443"
   INSTALL_MODE="direct"
   TARGET_PORT="$DEFAULT_TARGET_PORT"
@@ -11659,9 +11920,13 @@ chain_prompt_sni() {
   local value="$1"
   local answer=""
   if [[ -z "$value" ]]; then value="$CHAIN_DEFAULT_SNI"; fi
-  read -r -p "SNI / 握手域名 [$value]（输入 random 随机）: " answer
+  read -r -p "SNI / 握手域名 [$value]（输入 auto 自动测速优选，random 随机）: " answer
   if [[ -z "$answer" ]]; then answer="$value"; fi
-  if [[ "$answer" == "random" || "$answer" == "RANDOM" ]]; then
+  if [[ "$answer" == "auto" || "$answer" == "AUTO" ]]; then
+    yellow "正在自动扫描最低延迟 REALITY SNI（TLS 1.3 + H2）..."
+    answer="$(pick_best_reality_sni || printf '%s' "$CHAIN_DEFAULT_SNI")"
+    green "已选定低延迟 SNI: ${answer}"
+  elif [[ "$answer" == "random" || "$answer" == "RANDOM" ]]; then
     answer="$(chain_random_sni)"
   fi
   chain_is_valid_sni "$answer" || {
@@ -11720,9 +11985,23 @@ option_chain_add_profiles() {
   read -r -p "端口模式 [1=全部随机高端口, 2=逐条输入，默认 1]: " port_mode
   if [[ -z "$port_mode" ]]; then port_mode="1"; fi
   [[ "$port_mode" == "1" || "$port_mode" == "2" ]] || { red "端口模式无效。"; return 1; }
-  read -r -p "SNI 模式 [1=默认, 2=每条随机, 3=逐条自定义，默认 1]: " sni_mode
+  read -r -p "SNI 模式 [1=自动测速优选, 2=每条随机, 3=逐条自定义, 4=固定默认(${CHAIN_DEFAULT_SNI})，默认 1]: " sni_mode
   if [[ -z "$sni_mode" ]]; then sni_mode="1"; fi
-  [[ "$sni_mode" == "1" || "$sni_mode" == "2" || "$sni_mode" == "3" ]] || { red "SNI 模式无效。"; return 1; }
+  [[ "$sni_mode" == "1" || "$sni_mode" == "2" || "$sni_mode" == "3" || "$sni_mode" == "4" ]] || { red "SNI 模式无效。"; return 1; }
+
+  local -a scanned_snis=()
+  local scan_ms="" scan_host=""
+  if [[ "$sni_mode" == "1" ]]; then
+    yellow "正在自动扫描最低延迟 REALITY SNI（TLS 1.3 + H2）..."
+    while IFS=$'\t' read -r scan_ms scan_host _; do
+      [[ -n "$scan_host" ]] && scanned_snis+=("$scan_host")
+    done < <(scan_reality_sni_candidates "$count" 3.0 2>/dev/null || true)
+    if [[ "${#scanned_snis[@]}" -gt 0 ]]; then
+      green "测速完成，最高优先 SNI：${scanned_snis[0]}（共 ${#scanned_snis[@]} 个可用）"
+    else
+      yellow "自动扫描未返回结果，回退默认 SNI：${CHAIN_DEFAULT_SNI}"
+    fi
+  fi
 
   profiles="$(chain_profiles_json)"
   for ((i = 1; i <= count; i++)); do
@@ -11743,12 +12022,19 @@ option_chain_add_profiles() {
     chain_validate_listen_port "$port" || return 1
 
     case "$sni_mode" in
-      1) sni="$CHAIN_DEFAULT_SNI" ;;
+      1)
+        if [[ "${#scanned_snis[@]}" -gt 0 ]]; then
+          sni="${scanned_snis[$(( (i - 1) % ${#scanned_snis[@]} ))]}"
+        else
+          sni="$CHAIN_DEFAULT_SNI"
+        fi
+        ;;
       2) sni="$(chain_random_sni)" ;;
       3)
         chain_prompt_sni "$CHAIN_DEFAULT_SNI" || return 1
         sni="$CHAIN_SNI_VALUE"
         ;;
+      4) sni="$CHAIN_DEFAULT_SNI" ;;
     esac
 
     profile="$(chain_generate_profile_json "$port" "$sni")" || return 1
@@ -12110,7 +12396,7 @@ menu() {
 =============================================
 1) 域名版 多协议安装（sing-box 自动拉取最新稳定版）
 2) 免域名版 极速安装（第三方 fscarmen/sing-box）
-3) 一键 VLESS + Reality + Vision（免域名）
+3) 一键 VLESS + Reality + Vision（免域名，自动扫低延迟 SNI）
 4) 重签 / 续签证书
 5) 查看节点信息 / URL / 二维码
 6) 查看服务状态
@@ -12169,6 +12455,9 @@ main() {
       require_root
       acquire_install_lock
       upgrade_sing_box_kernel
+      ;;
+    --scan-sni)
+      show_reality_sni_scan
       ;;
     --refresh-argo-subscription)
       if [[ "${2:-manual}" == "systemd" ]]; then
