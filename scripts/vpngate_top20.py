@@ -3,27 +3,34 @@ from __future__ import annotations
 
 import argparse
 import base64
+import collections
 import concurrent.futures
 import contextlib
 import csv
+import errno
 import hashlib
 import html
+import io
 import ipaddress
 import json
+import math
 import os
 import queue
 import re
 import secrets
-import select
+import selectors
 import shlex
 import signal
 import socket
+import ssl
 import stat
+import struct
 import subprocess
 import sys
 import tempfile
 import threading
 import time
+import urllib.error
 import urllib.parse
 import urllib.request
 import uuid
@@ -69,11 +76,27 @@ DEFAULT_PORT_START = 33300
 DEFAULT_PORT_END = 33499
 DEFAULT_FRONT_PROTOCOL = "vless"
 FRONT_PROTOCOLS = {"vless", "hy2", "anytls", "ss2022", "argo"}
-DEFAULT_MIN_UPTIME_DAYS = int(os.environ.get("VPNGATE_TOP_MIN_UPTIME_DAYS", "7"))
-HEALTH_CHECK_INTERVAL = int(os.environ.get("VPNGATE_TOP_HEALTH_INTERVAL", "60"))
-HEALTH_CHECK_WORKERS = int(os.environ.get("VPNGATE_TOP_HEALTH_WORKERS", "5"))
+DEFAULT_MIN_UPTIME_DAYS = max(0, min(3650, int(os.environ.get("VPNGATE_TOP_MIN_UPTIME_DAYS", "7"))))
+HEALTH_CHECK_INTERVAL = max(10, int(os.environ.get("VPNGATE_TOP_HEALTH_INTERVAL", "60")))
+HEALTH_CHECK_WORKERS = max(1, min(16, int(os.environ.get("VPNGATE_TOP_HEALTH_WORKERS", "5"))))
 HEALTH_FAILURE_THRESHOLD = max(2, min(10, int(os.environ.get("VPNGATE_TOP_HEALTH_FAILURE_THRESHOLD", "3"))))
+START_FAILURE_REPLACE_THRESHOLD = 3
+# Keep live tunnel tables (1000..1999) and candidate test tables (2000..2999)
+# strictly disjoint from Linux reserved routing tables (0, 253, 254, 255).
+RESERVED_ROUTE_TABLES = frozenset({0, 253, 254, 255})
+RUNTIME_TABLE_BASE = 1000
+TEST_TABLE_BASE = 2000
 HEALTH_PROBE_TABLE_OFFSET = 1000
+SOCKS_MAX_CONNECTIONS = max(16, int(os.environ.get("EGRESS_POOL_MAX_CONNECTIONS", "256")))
+SOCKS_HANDSHAKE_TIMEOUT = 15.0
+TUNNEL_DNS_SERVERS = ("1.1.1.1", "8.8.8.8")
+TUNNEL_DNS_CACHE_MAX = 2048
+IP_CLASSIFY_CACHE_MAX = 4096
+IP_CLASSIFY_TTL_SECONDS = 21600.0
+IP_CLASSIFY_NEGATIVE_TTL_SECONDS = 300.0
+IP_CLASSIFY_429_COOLDOWN_SECONDS = 600.0
+CGNAT_NETWORK = ipaddress.ip_network("100.64.0.0/10")
+ALLOWED_SS2022_MULTIUSER_CIPHERS = frozenset({"2022-blake3-aes-128-gcm", "2022-blake3-aes-256-gcm"})
 REPLACE_SCAN_MAX = max(1, min(MAX_SCAN, int(os.environ.get("VPNGATE_TOP_REPLACE_SCAN", str(DEFAULT_MAX_SCAN)))))
 MAX_FETCH_BYTES = 16 * 1024 * 1024
 MAX_HOMEPAGE_BYTES = 4 * 1024 * 1024
@@ -105,7 +128,14 @@ silent_log = False
 progress_enabled = False
 _fallback_lock = threading.RLock()
 _ip_classification_lock = threading.Lock()
-_ip_classification_cache: dict[tuple[str, str], dict[str, Any]] = {}
+_ip_classification_cache: collections.OrderedDict[tuple[str, str], tuple[float, dict[str, Any]]] = collections.OrderedDict()
+_ip_classification_inflight: dict[tuple[str, str], threading.Event] = {}
+_ip_classification_cooldown_until = 0.0
+_cred_cache_lock = threading.Lock()
+_cred_cache: tuple[int, int, str, str] | None = None
+_dns_cache_lock = threading.Lock()
+_dns_cache: collections.OrderedDict[tuple[str, str], tuple[float, list[str]]] = collections.OrderedDict()
+_socks_connection_slots = threading.BoundedSemaphore(SOCKS_MAX_CONNECTIONS)
 
 
 def progress_bar(label: str, current: int, total: int) -> None:
@@ -262,16 +292,42 @@ def file_lock(path: Path, blocking: bool = True) -> Iterator[None]:
         os.close(fd)
 
 
-def read_json(path: Path, default: Any) -> Any:
+def read_json(path: Path, default: Any, strict: bool = False) -> Any:
+    fd = -1
     try:
-        info = path.lstat()
-        if not stat.S_ISREG(info.st_mode) or info.st_size > MAX_STATE_BYTES:
-            return default
-        flags = os.O_RDONLY | getattr(os, "O_CLOEXEC", 0) | getattr(os, "O_NOFOLLOW", 0)
+        flags = (
+            os.O_RDONLY
+            | getattr(os, "O_CLOEXEC", 0)
+            | getattr(os, "O_NOFOLLOW", 0)
+            | getattr(os, "O_NONBLOCK", 0)
+        )
         fd = os.open(path, flags)
-        with os.fdopen(fd, "r", encoding="utf-8") as handle:
-            return json.load(handle)
+        info = os.fstat(fd)
+        if not stat.S_ISREG(info.st_mode) or info.st_size > MAX_STATE_BYTES:
+            os.close(fd)
+            fd = -1
+            if strict:
+                raise ValueError(f"unsafe or oversized JSON file: {path}")
+            return default
+        handle = os.fdopen(fd, "r", encoding="utf-8")
+        fd = -1
+        with handle:
+            raw = handle.read(MAX_STATE_BYTES + 1)
+        if len(raw.encode("utf-8")) > MAX_STATE_BYTES:
+            if strict:
+                raise ValueError(f"JSON file exceeded size limit: {path}")
+            return default
+        return json.loads(raw)
+    except FileNotFoundError:
+        return default
     except (OSError, ValueError, json.JSONDecodeError):
+        if fd >= 0:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+        if strict:
+            raise
         return default
 
 
@@ -292,9 +348,9 @@ def write_json(path: Path, data: Any) -> None:
 
 def update_state(mutator: Callable[[dict[str, Any]], dict[str, Any]]) -> dict[str, Any]:
     with file_lock(STATE_LOCK_FILE):
-        current = read_json(STATE_FILE, {})
+        current = read_json(STATE_FILE, {}, strict=True)
         if not isinstance(current, dict):
-            current = {}
+            raise ValueError("existing state file is not a JSON object")
         updated = mutator(current)
         if not isinstance(updated, dict):
             raise TypeError("state mutator must return a dictionary")
@@ -325,10 +381,57 @@ def ensure_auth() -> tuple[str, str]:
     return credentials["user"], credentials["password"]
 
 
-def fetch_text(url: str, timeout: int = 18, max_bytes: int = MAX_FETCH_BYTES) -> str:
+def is_allowed_public_ip(address: ipaddress.IPv4Address | ipaddress.IPv6Address) -> bool:
+    if isinstance(address, ipaddress.IPv6Address) and address.ipv4_mapped is not None:
+        address = address.ipv4_mapped
+    if (
+        not address.is_global
+        or address.is_private
+        or address.is_loopback
+        or address.is_link_local
+        or address.is_multicast
+        or address.is_reserved
+        or address.is_unspecified
+    ):
+        return False
+    if isinstance(address, ipaddress.IPv4Address) and address in CGNAT_NETWORK:
+        return False
+    return True
+
+
+def _validate_https_url(url: str) -> urllib.parse.SplitResult:
     parsed = urllib.parse.urlsplit(url)
     if parsed.scheme.lower() != "https" or not parsed.hostname or parsed.username or parsed.password:
         raise ValueError("only authenticated HTTPS URLs without embedded credentials are allowed")
+    host = parsed.hostname.strip().rstrip(".")
+    try:
+        address = ipaddress.ip_address(host)
+    except ValueError:
+        validate_remote_host(host)
+    else:
+        if not is_allowed_public_ip(address):
+            raise ValueError("HTTPS target IP must be a public address")
+    return parsed
+
+
+class _SafeHTTPSRedirectHandler(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        _validate_https_url(newurl)
+        return super().redirect_request(req, fp, code, msg, headers, newurl)
+
+
+def _https_opener() -> urllib.request.OpenerDirector:
+    ctx = ssl.create_default_context()
+    ctx.minimum_version = ssl.TLSVersion.TLSv1_2
+    return urllib.request.build_opener(
+        urllib.request.ProxyHandler({}),
+        _SafeHTTPSRedirectHandler(),
+        urllib.request.HTTPSHandler(context=ctx),
+    )
+
+
+def fetch_text(url: str, timeout: int = 18, max_bytes: int = MAX_FETCH_BYTES) -> str:
+    _validate_https_url(url)
     if max_bytes <= 0 or max_bytes > MAX_FETCH_BYTES:
         raise ValueError("invalid download size limit")
     req = urllib.request.Request(
@@ -338,17 +441,28 @@ def fetch_text(url: str, timeout: int = 18, max_bytes: int = MAX_FETCH_BYTES) ->
             "Accept": "text/plain,text/html,*/*",
         },
     )
-    with urllib.request.urlopen(req, timeout=timeout) as resp:
-        final_url = urllib.parse.urlsplit(resp.geturl())
-        if final_url.scheme.lower() != "https":
-            raise ValueError("HTTPS download redirected to an insecure URL")
+    deadline = time.monotonic() + max(timeout, 5) * 2
+    opener = _https_opener()
+    chunks: list[bytes] = []
+    total = 0
+    with opener.open(req, timeout=timeout) as resp:
+        _validate_https_url(resp.geturl())
         content_length = parse_int(resp.headers.get("Content-Length"), 0)
         if content_length > max_bytes:
             raise ValueError("download exceeds maximum size")
-        payload = resp.read(max_bytes + 1)
-    if len(payload) > max_bytes:
-        raise ValueError("download exceeds maximum size")
-    return payload.decode("utf-8", errors="replace")
+        while True:
+            if stop_event.is_set():
+                raise InterruptedError("download interrupted by shutdown")
+            if time.monotonic() > deadline:
+                raise TimeoutError("download exceeded total deadline")
+            chunk = resp.read(min(65536, max_bytes - total + 1))
+            if not chunk:
+                break
+            total += len(chunk)
+            if total > max_bytes:
+                raise ValueError("download exceeds maximum size")
+            chunks.append(chunk)
+    return b"".join(chunks).decode("utf-8", errors="replace")
 
 
 def parse_int(value: Any, default: int = 0) -> int:
@@ -360,17 +474,20 @@ def parse_int(value: Any, default: int = 0) -> int:
 
 def parse_float(value: Any, default: float = 0.0) -> float:
     try:
-        return float(str(value).replace(",", "").strip())
+        parsed = float(str(value).replace(",", "").strip())
+        return parsed if math.isfinite(parsed) else default
     except (TypeError, ValueError):
         return default
 
 
 def parse_uptime_seconds(value: Any) -> int:
     raw = str(value or "").replace(",", "").strip()
-    if not raw:
+    if not raw or len(raw) > 128:
         return 0
-    if re.fullmatch(r"\d+(?:\.\d+)?", raw):
-        return max(0, int(float(raw)))
+    max_uptime = 100 * 365 * 86400
+    if re.fullmatch(r"\d{1,18}(?:\.\d{1,6})?", raw):
+        val = parse_float(raw, 0.0)
+        return min(max_uptime, max(0, int(val)))
     units = {
         "year": 31536000,
         "years": 31536000,
@@ -394,17 +511,20 @@ def parse_uptime_seconds(value: Any) -> int:
         "secs": 1,
     }
     total = 0
-    for amount, unit in re.findall(r"(\d+(?:\.\d+)?)\s*([A-Za-z]+)", raw):
+    for amount, unit in re.findall(r"(\d{1,12}(?:\.\d{1,4})?)\s*([A-Za-z]+)", raw):
         multiplier = units.get(unit.lower())
         if multiplier:
-            total += int(float(amount) * multiplier)
+            val = parse_float(amount, 0.0) * multiplier
+            if math.isfinite(val) and val > 0:
+                total = min(max_uptime, total + int(val))
     return total
 
 
 def parse_api_uptime_seconds(value: Any) -> int:
     raw = str(value or "").replace(",", "").strip()
-    if re.fullmatch(r"\d+(?:\.\d+)?", raw):
-        return max(0, int(float(raw) / 1000))
+    if re.fullmatch(r"\d{1,18}(?:\.\d{1,6})?", raw):
+        val = parse_float(raw, 0.0) / 1000.0
+        return min(100 * 365 * 86400, max(0, int(val)))
     return parse_uptime_seconds(raw)
 
 
@@ -460,9 +580,9 @@ def public_type_prefix(ip_type: str, label: str) -> str:
 
 def public_node_name(country: str, label: str, ip_type: str, index: int) -> str:
     prefix = safe_name(PUBLIC_NODE_PREFIX).replace("_", "-")
-    if PUBLIC_SHOW_IP_TYPE:
-        return f"{prefix}-{country}-{label}{index}"
     type_prefix = public_type_prefix(ip_type, label)
+    if PUBLIC_SHOW_IP_TYPE:
+        return f"{prefix}-{country.upper()}-{type_prefix}-{index:02d}"
     return f"{type_prefix}-{country.lower()}-{index:02d}"
 
 
@@ -568,15 +688,17 @@ def validate_remote_host(value: Any) -> str:
         labels = ascii_host.split(".")
         if (
             not ascii_host
+            or len(labels) < 2
             or re.fullmatch(r"(?:0x[0-9a-f]+|[0-9.]+)", ascii_host)
             or any(not label or len(label) > 63 for label in labels)
             or any(not re.fullmatch(r"[a-z0-9](?:[a-z0-9-]*[a-z0-9])?", label) for label in labels)
+            or not re.fullmatch(r"(?:[a-z]{2,63}|xn--[a-z0-9-]{2,59})", labels[-1])
             or ascii_host in {"localhost", "localhost.localdomain"}
             or ascii_host.endswith((".local", ".internal", ".home.arpa"))
         ):
             raise ValueError("invalid OpenVPN remote hostname")
         return ascii_host
-    if not address.is_global:
+    if not is_allowed_public_ip(address):
         raise ValueError("OpenVPN remote must be a public IP address")
     return address.compressed
 
@@ -588,11 +710,94 @@ def validate_remote_port(value: Any) -> int:
     return port
 
 
+_PEM_BEGIN_RE = re.compile(
+    r"^-----BEGIN (CERTIFICATE|X509 CERTIFICATE|TRUSTED CERTIFICATE|PRIVATE KEY|RSA PRIVATE KEY|EC PRIVATE KEY|ENCRYPTED PRIVATE KEY|OpenVPN tls-crypt-v2 client key)-----$"
+)
+_PEM_END_RE = re.compile(
+    r"^-----END (CERTIFICATE|X509 CERTIFICATE|TRUSTED CERTIFICATE|PRIVATE KEY|RSA PRIVATE KEY|EC PRIVATE KEY|ENCRYPTED PRIVATE KEY|OpenVPN tls-crypt-v2 client key)-----$"
+)
+_OVPN_STATIC_KEY_BEGIN = "-----BEGIN OpenVPN Static key V1-----"
+_OVPN_STATIC_KEY_END = "-----END OpenVPN Static key V1-----"
+
+
+def _sanitize_inline_block(tag: str, raw_lines: list[str]) -> list[str]:
+    """Validate and canonicalize an OpenVPN inline PEM/key block to prevent parser differentials."""
+    cleaned: list[str] = []
+    for raw in raw_lines:
+        stripped = raw.strip()
+        if not stripped:
+            continue
+        if len(stripped) > 100 or not stripped.isascii() or "<" in stripped or ">" in stripped:
+            raise ValueError(f"unsafe line inside OpenVPN <{tag}> block")
+        if stripped.startswith(("#", ";")):
+            continue
+        cleaned.append(stripped)
+    if not cleaned:
+        raise ValueError(f"empty OpenVPN <{tag}> block")
+    if tag in {"tls-auth", "tls-crypt"}:
+        if cleaned[0] != _OVPN_STATIC_KEY_BEGIN or cleaned[-1] != _OVPN_STATIC_KEY_END or len(cleaned) < 3:
+            raise ValueError(f"invalid OpenVPN static key framing in <{tag}>")
+        for body_line in cleaned[1:-1]:
+            if not re.fullmatch(r"[0-9a-fA-F]{1,64}", body_line):
+                raise ValueError(f"invalid hex data inside OpenVPN <{tag}> block")
+        return cleaned
+    # PEM blocks: ca, cert, key, tls-crypt-v2 (may contain multiple concatenated PEM certs in <ca>)
+    idx = 0
+    count = 0
+    while idx < len(cleaned):
+        begin = _PEM_BEGIN_RE.fullmatch(cleaned[idx])
+        if not begin:
+            raise ValueError(f"invalid PEM header inside OpenVPN <{tag}> block")
+        label = begin.group(1)
+        idx += 1
+        body_count = 0
+        while idx < len(cleaned):
+            end = _PEM_END_RE.fullmatch(cleaned[idx])
+            if end:
+                if end.group(1) != label:
+                    raise ValueError(f"mismatched PEM footer inside OpenVPN <{tag}> block")
+                idx += 1
+                break
+            if not re.fullmatch(r"[A-Za-z0-9+/=]{1,80}", cleaned[idx]):
+                raise ValueError(f"invalid base64 line inside OpenVPN <{tag}> block")
+            body_count += 1
+            idx += 1
+        else:
+            raise ValueError(f"unterminated PEM object inside OpenVPN <{tag}> block")
+        if body_count == 0:
+            raise ValueError(f"empty PEM object inside OpenVPN <{tag}> block")
+        count += 1
+        if count > 16:
+            raise ValueError(f"too many PEM objects inside OpenVPN <{tag}> block")
+    return cleaned
+
+
+def _strip_ovpn_inline_comment(line: str) -> str:
+    in_quote = False
+    escaped = False
+    for i, ch in enumerate(line):
+        if escaped:
+            escaped = False
+            continue
+        if ch == "\\" and in_quote:
+            escaped = True
+            continue
+        if ch == '"':
+            in_quote = not in_quote
+            continue
+        if not in_quote and ch in {"#", ";"}:
+            return line[:i]
+    return line
+
+
 def _safe_ovpn_tokens(line: str) -> list[str]:
-    if len(line) > 4096 or "\x00" in line:
+    if len(line) > 200 or "\x00" in line:
         raise ValueError("invalid OpenVPN configuration line")
+    stripped = _strip_ovpn_inline_comment(line).strip()
+    if not stripped:
+        return []
     try:
-        tokens = shlex.split(line, comments=True, posix=True)
+        tokens = shlex.split(stripped, comments=False, posix=True)
     except ValueError as exc:
         raise ValueError("malformed OpenVPN configuration line") from exc
     if len(tokens) > 16:
@@ -625,10 +830,11 @@ def sanitize_ovpn_config(
             if closing:
                 if closing.group(1).lower() != active_block:
                     raise ValueError("mismatched OpenVPN inline block")
+                inline_blocks[active_block] = _sanitize_inline_block(active_block, inline_blocks[active_block])
                 active_block = ""
                 continue
-            if re.fullmatch(r"</?[A-Za-z0-9-]+>", line):
-                raise ValueError("nested OpenVPN inline blocks are not allowed")
+            if "<" in raw_line or ">" in raw_line or len(raw_line) > 120:
+                raise ValueError("unsafe content inside OpenVPN inline block")
             inline_blocks[active_block].append(raw_line.rstrip())
             continue
         if not line or line.startswith(("#", ";")):
@@ -685,21 +891,26 @@ def sanitize_ovpn_config(
                 raise ValueError("invalid OpenVPN auth directive")
             passthrough[directive] = f"auth {digest}"
         elif directive == "remote-cert-tls":
-            if len(tokens) != 2 or tokens[1].lower() != "server":
+            if directive in passthrough or len(tokens) != 2 or tokens[1].lower() != "server":
                 raise ValueError("remote-cert-tls must require a server certificate")
             passthrough[directive] = "remote-cert-tls server"
         elif directive == "key-direction":
-            if len(tokens) != 2 or tokens[1] not in {"0", "1"}:
+            if directive in passthrough or len(tokens) != 2 or tokens[1] not in {"0", "1"}:
                 raise ValueError("invalid OpenVPN key-direction")
             passthrough[directive] = f"key-direction {tokens[1]}"
         elif directive == "tls-version-min":
-            if len(tokens) != 2 or not re.fullmatch(r"1\.[2-3]", tokens[1]):
+            if directive in passthrough or len(tokens) != 2 or not re.fullmatch(r"1\.[2-3]", tokens[1]):
                 raise ValueError("invalid OpenVPN minimum TLS version")
             passthrough[directive] = f"tls-version-min {tokens[1]}"
         elif directive == "explicit-exit-notify":
-            if len(tokens) not in {1, 2} or (len(tokens) == 2 and not 0 <= parse_int(tokens[1], -1) <= 5):
+            if directive in passthrough or len(tokens) not in {1, 2}:
                 raise ValueError("invalid OpenVPN explicit-exit-notify")
-            passthrough[directive] = " ".join([directive, *tokens[1:]])
+            if len(tokens) == 2:
+                if not re.fullmatch(r"[0-5]", tokens[1]):
+                    raise ValueError("invalid OpenVPN explicit-exit-notify")
+                passthrough[directive] = f"explicit-exit-notify {tokens[1]}"
+            else:
+                passthrough[directive] = "explicit-exit-notify"
         elif directive in {"auth-nocache", "client", "nobind", "persist-key", "persist-tun", "tls-client", "remote-random"}:
             if len(tokens) != 1:
                 raise ValueError(f"invalid OpenVPN {directive} directive")
@@ -741,6 +952,14 @@ def sanitize_ovpn_config(
     if expected_proto and normalize_ovpn_proto(expected_proto) != proto:
         raise ValueError("OpenVPN protocol does not match source metadata")
 
+    # OpenVPN 2.6 rejects explicit-exit-notify on TCP profiles.
+    if proto != "udp":
+        passthrough.pop("explicit-exit-notify", None)
+    # Pair legacy cipher with data-ciphers-fallback for OpenVPN 2.6+ compatibility.
+    if "cipher" in passthrough and "data-ciphers-fallback" not in passthrough:
+        cipher_val = passthrough["cipher"].split()[1]
+        passthrough["data-ciphers-fallback"] = f"data-ciphers-fallback {cipher_val}"
+
     output = [
         "client",
         "dev tun",
@@ -771,6 +990,9 @@ def sanitize_ovpn_config(
         output.append(f"<{tag}>")
         output.extend(inline_blocks[tag])
         output.append(f"</{tag}>")
+    for line_out in output:
+        if len(line_out.encode("utf-8")) > 200:
+            raise ValueError("sanitized OpenVPN line exceeds OpenVPN safe buffer limit")
     sanitized = "\n".join(output) + "\n"
     if len(sanitized.encode("utf-8")) > MAX_OVPN_CONFIG_BYTES:
         raise ValueError("sanitized OpenVPN configuration exceeds maximum size")
@@ -802,13 +1024,27 @@ def parse_remote(config_text: str, fallback_ip: str = "", fallback_port: int = 0
 
 
 def api_rows(text: str) -> list[dict[str, str]]:
-    if "<html" in text.lower() or "OpenVPN_ConfigData_Base64" not in text:
+    head = text.lstrip()[:512].lower()
+    if "<html" in head or "<!doctype html" in head or "OpenVPN_ConfigData_Base64" not in text:
         return []
-    lines = [line for line in text.splitlines() if line and not line.startswith("*")]
-    if lines and lines[0].startswith("#"):
-        lines[0] = lines[0][1:]
-    rows = list(csv.DictReader(lines))
-    return [row for row in rows if row.get("OpenVPN_ConfigData_Base64")]
+    csv.field_size_limit(max(csv.field_size_limit(), 512 * 1024))
+    cleaned_lines = [line for line in text.replace("\x00", "").splitlines() if line and not line.startswith("*")]
+    if cleaned_lines and cleaned_lines[0].startswith("#"):
+        cleaned_lines[0] = cleaned_lines[0][1:]
+    if not cleaned_lines:
+        return []
+    reader = csv.DictReader(io.StringIO("\n".join(cleaned_lines)))
+    rows: list[dict[str, str]] = []
+    while True:
+        try:
+            row = next(reader)
+        except StopIteration:
+            break
+        except csv.Error:
+            continue
+        if isinstance(row, dict) and row.get("OpenVPN_ConfigData_Base64"):
+            rows.append(row)
+    return rows
 
 
 def node_from_api_row(row: dict[str, str]) -> dict[str, Any] | None:
@@ -817,7 +1053,7 @@ def node_from_api_row(row: dict[str, str]) -> dict[str, Any] | None:
         compact_encoded = "".join(encoded.split())
         if not compact_encoded or len(compact_encoded) > ((MAX_OVPN_CONFIG_BYTES + 2) // 3) * 4:
             return None
-        config_text = base64.b64decode(compact_encoded.encode("ascii"), validate=True).decode("utf-8", errors="strict")
+        config_text = base64.b64decode(compact_encoded.encode("ascii"), validate=True).decode("utf-8", errors="replace")
         ip = row.get("IP", "")
         config_text = sanitize_ovpn_config(config_text, expected_host=ip)
     except (UnicodeError, ValueError):
@@ -853,11 +1089,14 @@ def strip_tags(value: str) -> str:
 def homepage_download_url(qs: dict[str, list[str]], host: str, port: int, proto: str) -> str:
     params = {
         "sid": qs.get("sid", [""])[0],
-        "tcp": "1" if proto == "tcp" else "0",
         "host": host,
         "port": str(port),
         "hid": qs.get("hid", [""])[0],
     }
+    if proto == "tcp":
+        params["tcp"] = "1"
+    else:
+        params["udp"] = "1"
     suffix = f"/profile_{safe_name(host)}_{proto}_{port}.ovpn"
     return "https://www.vpngate.net/common/openvpn_download.aspx?" + urllib.parse.urlencode(params) + "&" + suffix
 
@@ -1088,9 +1327,7 @@ def _classify_ip_uncached(ip: str) -> dict[str, Any]:
     asn = item.get("asn") if isinstance(item.get("asn"), dict) else {}
     location = item.get("location") if isinstance(item.get("location"), dict) else {}
     network_type = str(company.get("type") or asn.get("type") or "").strip().lower()
-    if item["is_mobile"]:
-        ip_type, label = "mobile", "移动"
-    elif (
+    if (
         item["is_bogon"]
         or item["is_crawler"]
         or item["is_datacenter"]
@@ -1100,6 +1337,8 @@ def _classify_ip_uncached(ip: str) -> dict[str, Any]:
         or item["is_abuser"]
     ):
         ip_type, label = "hosting", "机房"
+    elif item["is_mobile"]:
+        ip_type, label = "mobile", "移动"
     elif item["is_satellite"]:
         ip_type, label = "unknown", "未知"
     elif network_type == "isp":
@@ -1117,28 +1356,71 @@ def _classify_ip_uncached(ip: str) -> dict[str, Any]:
 
 
 def classify_ip(ip: str) -> dict[str, Any]:
-    """Classify one public IP once per process and API key.
-
-    A refresh can probe several VPN endpoints that share the same NAT egress.
-    Reusing verified non-unknown results prevents those probes from needlessly
-    spending the keyless classifier request budget.
-    """
+    """Classify one public IP with singleflight deduplication, TTL, and 429 cooldown."""
+    global _ip_classification_cooldown_until
     try:
         address = ipaddress.ip_address(ip)
     except ValueError:
         return _classification_result("unknown", "未知")
-    if address.version != 4 or not address.is_global:
+    if address.version != 4 or not is_allowed_public_ip(address):
         return _classification_result("unknown", "未知")
     api_key = os.environ.get("EGRESS_POOL_IPAPI_KEY", "").strip()
-    cache_key = (address.compressed, api_key)
+    key_digest = hashlib.sha256(api_key.encode("utf-8")).hexdigest()[:16] if api_key else ""
+    cache_key = (address.compressed, key_digest)
+    now = time.monotonic()
+
+    wait_event: threading.Event | None = None
     with _ip_classification_lock:
-        cached = _ip_classification_cache.get(cache_key)
-        if cached is not None:
-            return dict(cached)
+        entry = _ip_classification_cache.get(cache_key)
+        if entry is not None:
+            expires_at, cached = entry
+            if now < expires_at:
+                _ip_classification_cache.move_to_end(cache_key)
+                return dict(cached)
+            _ip_classification_cache.pop(cache_key, None)
+        if now < _ip_classification_cooldown_until:
+            return _classification_result("unknown", "未知")
+        existing_event = _ip_classification_inflight.get(cache_key)
+        if existing_event is not None:
+            wait_event = existing_event
+        else:
+            _ip_classification_inflight[cache_key] = threading.Event()
+
+    if wait_event is not None:
+        wait_event.wait(timeout=15.0)
+        with _ip_classification_lock:
+            entry = _ip_classification_cache.get(cache_key)
+            if entry is not None and time.monotonic() < entry[0]:
+                return dict(entry[1])
+        return _classification_result("unknown", "未知")
+
+    try:
         result = _classify_ip_uncached(address.compressed)
-        if str(result.get("ip_type") or "").lower() != "unknown":
-            _ip_classification_cache[cache_key] = dict(result)
-        return result
+    except urllib.error.HTTPError as exc:
+        if exc.code == 429:
+            with _ip_classification_lock:
+                _ip_classification_cooldown_until = time.monotonic() + IP_CLASSIFY_429_COOLDOWN_SECONDS
+            log("IP classifier hit HTTP 429; entering cooldown")
+        result = _classification_result("unknown", "未知")
+    except Exception:
+        result = _classification_result("unknown", "未知")
+    finally:
+        with _ip_classification_lock:
+            ev = _ip_classification_inflight.pop(cache_key, None)
+            if ev is not None:
+                ev.set()
+
+    ttl = (
+        IP_CLASSIFY_TTL_SECONDS
+        if str(result.get("ip_type") or "").lower() != "unknown"
+        else IP_CLASSIFY_NEGATIVE_TTL_SECONDS
+    )
+    with _ip_classification_lock:
+        _ip_classification_cache[cache_key] = (time.monotonic() + ttl, dict(result))
+        _ip_classification_cache.move_to_end(cache_key)
+        while len(_ip_classification_cache) > IP_CLASSIFY_CACHE_MAX:
+            _ip_classification_cache.popitem(last=False)
+    return result
 
 
 def is_known_vpngate_hosting_endpoint(node: dict[str, Any]) -> bool:
@@ -1211,12 +1493,71 @@ def openvpn_base_command(config_file: str, dev: str) -> list[str]:
         dev,
         "--dev-type",
         "tun",
+        "--allow-compression",
+        "no",
         "--pull-filter",
         "ignore",
         "route-ipv6",
         "--pull-filter",
         "ignore",
         "ifconfig-ipv6",
+        "--pull-filter",
+        "ignore",
+        "route",
+        "--pull-filter",
+        "ignore",
+        "redirect-gateway",
+        "--pull-filter",
+        "ignore",
+        "redirect-private",
+        "--pull-filter",
+        "ignore",
+        "dhcp-option",
+        "--pull-filter",
+        "ignore",
+        "dns",
+        "--pull-filter",
+        "ignore",
+        "setenv",
+        "--pull-filter",
+        "ignore",
+        "setenv-safe",
+        "--pull-filter",
+        "ignore",
+        "compress",
+        "--pull-filter",
+        "ignore",
+        "comp-lzo",
+        "--pull-filter",
+        "ignore",
+        "block-outside-dns",
+        "--pull-filter",
+        "ignore",
+        "block-ipv6",
+        "--pull-filter",
+        "ignore",
+        "sndbuf",
+        "--pull-filter",
+        "ignore",
+        "rcvbuf",
+        "--pull-filter",
+        "ignore",
+        "echo",
+        "--pull-filter",
+        "accept",
+        "ifconfig 10.",
+        "--pull-filter",
+        "accept",
+        "ifconfig 100.",
+        "--pull-filter",
+        "accept",
+        "ifconfig 172.",
+        "--pull-filter",
+        "accept",
+        "ifconfig 192.168.",
+        "--pull-filter",
+        "reject",
+        "ifconfig ",
         "--route-delay",
         "2",
         "--connect-retry-max",
@@ -1226,13 +1567,13 @@ def openvpn_base_command(config_file: str, dev: str) -> list[str]:
         "--script-security",
         "0",
         "--data-ciphers",
-        "AES-128-CBC:AES-256-GCM:AES-128-GCM:CHACHA20-POLY1305",
+        "AES-256-GCM:AES-128-GCM:CHACHA20-POLY1305:AES-256-CBC:AES-128-CBC:AES-192-GCM:AES-192-CBC",
+        "--data-ciphers-fallback",
+        "AES-128-CBC",
         "--verb",
         "3",
         "--route-nopull",
     ]
-    if Path("/etc/ssl/certs").exists():
-        command.extend(["--capath", "/etc/ssl/certs"])
     return command
 
 
@@ -1241,25 +1582,31 @@ def wait_openvpn_ready(proc: subprocess.Popen[str], timeout: int) -> tuple[bool,
     drain_only = threading.Event()
 
     def reader() -> None:
-        assert proc.stdout is not None
-        for line in proc.stdout:
-            if drain_only.is_set():
-                continue
-            try:
-                lines.put(line.rstrip(), timeout=0.2)
-            except queue.Full:
-                pass
-        if not drain_only.is_set():
-            try:
-                lines.put(None, timeout=0.2)
-            except queue.Full:
-                pass
+        stream = proc.stdout
+        if stream is None:
+            return
+        try:
+            for line in stream:
+                if drain_only.is_set():
+                    continue
+                try:
+                    lines.put(line.rstrip(), timeout=0.2)
+                except queue.Full:
+                    pass
+        except (OSError, ValueError):
+            pass
+        finally:
+            if not drain_only.is_set():
+                try:
+                    lines.put(None, timeout=0.2)
+                except queue.Full:
+                    pass
 
     threading.Thread(target=reader, daemon=True).start()
-    started = time.time()
+    started = time.monotonic()
     tail = ""
     try:
-        while time.time() - started < timeout:
+        while time.monotonic() - started < timeout and not stop_event.is_set():
             try:
                 line = lines.get(timeout=0.5)
             except queue.Empty:
@@ -1271,7 +1618,7 @@ def wait_openvpn_ready(proc: subprocess.Popen[str], timeout: int) -> tuple[bool,
             tail = line[-240:]
             lower = line.lower()
             if "initialization sequence completed" in lower:
-                return True, max(1, int((time.time() - started) * 1000)), tail
+                return True, max(1, int((time.monotonic() - started) * 1000)), tail
             if "auth_failed" in lower or "fatal" in lower or "cannot ioctl" in lower:
                 break
         return False, 0, tail
@@ -1280,62 +1627,146 @@ def wait_openvpn_ready(proc: subprocess.Popen[str], timeout: int) -> tuple[bool,
 
 
 def stop_process(proc: subprocess.Popen[str] | None) -> None:
-    if proc is None or proc.poll() is not None:
+    if proc is None:
         return
-    proc.terminate()
     try:
-        proc.wait(timeout=5)
-    except subprocess.TimeoutExpired:
-        proc.kill()
+        if proc.poll() is None:
+            proc.terminate()
+            try:
+                proc.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+                try:
+                    proc.wait(timeout=5)
+                except subprocess.TimeoutExpired:
+                    pass
+    finally:
+        if proc.stdout is not None:
+            try:
+                proc.stdout.close()
+            except OSError:
+                pass
+
+
+def validate_route_table(table: int) -> int:
+    table_id = parse_int(table, -1)
+    if table_id in RESERVED_ROUTE_TABLES or not 200 <= table_id <= 32765:
+        raise ValueError(f"unsafe route table id: {table}")
+    return table_id
+
+
+def _set_interface_loose_rp_filter(dev: str) -> None:
+    if re.fullmatch(r"[A-Za-z0-9_.-]{1,15}", dev) is None:
+        raise ValueError(f"unsafe network device name: {dev!r}")
+    sysctl_path = Path(f"/proc/sys/net/ipv4/conf/{dev}/rp_filter")
+    try:
+        sysctl_path.write_text("2\n", encoding="ascii")
+    except OSError:
+        subprocess.run(
+            ["sysctl", "-w", f"net.ipv4.conf.{dev}.rp_filter=2"],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            timeout=5,
+        )
 
 
 def cleanup_test_route(table: int) -> None:
-    for _ in range(3):
-        result = subprocess.run(["ip", "rule", "del", "table", str(table)], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    table_id = validate_route_table(table)
+    for _ in range(32):
+        result = subprocess.run(
+            ["ip", "rule", "del", "table", str(table_id)],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            timeout=5,
+        )
         if result.returncode != 0:
             break
-    subprocess.run(["ip", "route", "flush", "table", str(table)], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    subprocess.run(
+        ["ip", "route", "flush", "table", str(table_id)],
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+        timeout=5,
+    )
 
 
 def setup_test_route(dev: str, table: int) -> None:
-    cleanup_test_route(table)
-    subprocess.run(["ip", "route", "add", "default", "dev", dev, "table", str(table)], check=True)
-    subprocess.run(["ip", "rule", "add", "oif", dev, "table", str(table)], check=True)
-    for scope in ["all", "default", dev]:
-        subprocess.run(["sysctl", "-w", f"net.ipv4.conf.{scope}.rp_filter=2"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-
-
-def probe_tunnel_egress(dev: str, table: int, connect_timeout: int = 5, max_time: int = 10) -> tuple[bool, str]:
+    if re.fullmatch(r"[A-Za-z0-9_.-]{1,15}", dev) is None:
+        raise ValueError(f"unsafe network device name: {dev!r}")
+    table_id = validate_route_table(table)
+    pref = 20000 + table_id
+    cleanup_test_route(table_id)
     try:
-        setup_test_route(dev, table)
+        subprocess.run(
+            ["ip", "route", "add", "default", "dev", dev, "table", str(table_id)],
+            check=True,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.PIPE,
+            timeout=5,
+        )
+        subprocess.run(
+            ["ip", "rule", "add", "pref", str(pref), "oif", dev, "table", str(table_id)],
+            check=True,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.PIPE,
+            timeout=5,
+        )
+        _set_interface_loose_rp_filter(dev)
+    except Exception:
+        cleanup_test_route(table_id)
+        raise
+
+
+def probe_tunnel_egress(
+    dev: str,
+    table: int,
+    connect_timeout: int = 5,
+    max_time: int = 10,
+    manage_route: bool = True,
+) -> tuple[bool, str]:
+    try:
+        if manage_route:
+            setup_test_route(dev, table)
         failures: list[str] = []
         if not HEALTH_PROBE_URLS:
             return False, "no verified HTTPS health endpoints configured"
         for url in HEALTH_PROBE_URLS:
+            if stop_event.is_set():
+                return False, "interrupted"
             result = subprocess.run(
                 [
                     "curl",
                     "-4",
                     "-fsS",
+                    "--noproxy",
+                    "*",
                     "--proto",
                     "=https",
+                    "--proto-redir",
+                    "=https",
+                    "--max-redirs",
+                    "0",
+                    "--tlsv1.2",
+                    "--max-filesize",
+                    "4096",
                     "--connect-timeout",
                     str(connect_timeout),
                     "--max-time",
                     str(max_time),
                     "--interface",
                     dev,
+                    "--",
                     url,
                 ],
                 text=True,
                 stdout=subprocess.PIPE,
                 stderr=subprocess.PIPE,
+                timeout=max_time + 5,
             )
             output = (result.stdout or result.stderr or "").strip()
             if result.returncode == 0:
                 try:
                     address = ipaddress.ip_address(output)
-                    if address.version == 4 and address.is_global:
+                    if address.version == 4 and is_allowed_public_ip(address):
                         return True, address.compressed
                 except ValueError:
                     pass
@@ -1344,7 +1775,8 @@ def probe_tunnel_egress(dev: str, table: int, connect_timeout: int = 5, max_time
     except Exception as exc:
         return False, str(exc)
     finally:
-        cleanup_test_route(table)
+        if manage_route:
+            cleanup_test_route(table)
 
 
 def test_node(args: tuple[int, dict[str, Any]]) -> dict[str, Any]:
@@ -1352,17 +1784,25 @@ def test_node(args: tuple[int, dict[str, Any]]) -> dict[str, Any]:
     host = str(node.get("remote_host") or node.get("ip"))
     port = parse_int(node.get("remote_port"))
     node = dict(node)
-    node["tcp_latency_ms"] = tcp_latency(host, port) if "tcp" in str(node.get("proto", "")).lower() else 0
-    config_text = sanitize_ovpn_config(
-        str(node.get("config_text") or ""),
-        expected_host=host,
-        expected_port=port,
-        expected_proto=str(node.get("proto") or ""),
-    )
-    node["config_text"] = config_text
-    temp_path = secure_temp_text(CONFIG_DIR, prefix=f"test_{idx}_", suffix=".ovpn", text=config_text)
+    temp_path: Path | None = None
     proc: subprocess.Popen[str] | None = None
     try:
+        config_text = sanitize_ovpn_config(
+            str(node.get("config_text") or ""),
+            expected_host=host,
+            expected_port=port,
+            expected_proto=str(node.get("proto") or ""),
+        )
+        node["config_text"] = config_text
+        sanitized_host, sanitized_port, sanitized_proto = parse_remote(config_text, host, port, str(node.get("proto") or ""))
+        node["tcp_latency_ms"] = tcp_latency(sanitized_host, sanitized_port) if "tcp" in sanitized_proto.lower() else 0
+        if "tcp" in sanitized_proto.lower() and node["tcp_latency_ms"] == 0:
+            node["available"] = False
+            node["handshake_ms"] = 0
+            node["probe_message"] = "TCP endpoint unreachable"
+            node["latency_ms"] = 0
+            return node
+        temp_path = secure_temp_text(CONFIG_DIR, prefix=f"test_{idx}_", suffix=".ovpn", text=config_text)
         dev = f"{compact_token(PUBLIC_DEV_PREFIX, 'eg', 8)}t{idx:x}"
         if len(dev.encode("utf-8")) > 15:
             raise ValueError("generated OpenVPN test device name is too long")
@@ -1377,7 +1817,7 @@ def test_node(args: tuple[int, dict[str, Any]]) -> dict[str, Any]:
         ok, handshake_ms, tail = wait_openvpn_ready(proc, 16)
         egress_message = ""
         if ok:
-            ok, egress_message = probe_tunnel_egress(dev, 620 + idx)
+            ok, egress_message = probe_tunnel_egress(dev, TEST_TABLE_BASE + (idx % 500))
             if ok:
                 node["egress_ip"] = egress_message
                 egress_classification = classify_ip(egress_message)
@@ -1391,6 +1831,10 @@ def test_node(args: tuple[int, dict[str, Any]]) -> dict[str, Any]:
                     node["ip_type_label"] = "住宅"
                     node["isp"] = egress_classification.get("isp") or ""
                     node["asn"] = egress_classification.get("asn") or ""
+                    if egress_classification.get("country_short"):
+                        node["country_short"] = egress_classification["country_short"]
+                    if egress_classification.get("country"):
+                        node["country"] = egress_classification["country"]
         node["available"] = ok
         node["handshake_ms"] = handshake_ms
         node["probe_message"] = "ok" if ok else (egress_message or tail)
@@ -1399,10 +1843,11 @@ def test_node(args: tuple[int, dict[str, Any]]) -> dict[str, Any]:
         node["probe_message"] = str(exc)
     finally:
         stop_process(proc)
-        try:
-            temp_path.unlink()
-        except OSError:
-            pass
+        if temp_path is not None:
+            try:
+                temp_path.unlink()
+            except OSError:
+                pass
     latencies = [parse_int(node.get("tcp_latency_ms")), parse_int(node.get("ping_ms")), parse_int(node.get("handshake_ms"))]
     node["latency_ms"] = min([v for v in latencies if v > 0], default=0)
     return node
@@ -1424,7 +1869,7 @@ def choose_free_ports(
         sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
         try:
             sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-            sock.bind(("0.0.0.0", port))
+            sock.bind(("127.0.0.1", port))
             ports.append(port)
         except OSError:
             pass
@@ -1446,9 +1891,17 @@ def node_identity(node: dict[str, Any]) -> str:
     )
 
 
+def _positive_latency(value: Any) -> int:
+    val = parse_int(value, 0)
+    return val if val > 0 else 999999
+
+
 def rank_key(node: dict[str, Any]) -> tuple[int, int]:
-    latency = parse_int(node.get("latency_ms")) or parse_int(node.get("tcp_latency_ms")) or parse_int(node.get("ping_ms")) or 999999
-    return latency, -parse_int(node.get("speed_bps"))
+    for field in ("latency_ms", "tcp_latency_ms", "ping_ms"):
+        val = parse_int(node.get(field), 0)
+        if val > 0:
+            return val, -max(0, parse_int(node.get("speed_bps")))
+    return 999999, -max(0, parse_int(node.get("speed_bps")))
 
 
 def min_uptime_seconds(days: int) -> int:
@@ -1468,20 +1921,12 @@ def filter_uptime_candidates(candidates: list[dict[str, Any]], min_days: int) ->
     return [node for node in candidates if uptime_eligible(node, min_days)]
 
 
-def residential_eligible(node: dict[str, Any]) -> bool:
-    return str(node.get("ip_type") or "").strip().lower() == "residential"
-
-
-def filter_residential_candidates(candidates: list[dict[str, Any]]) -> list[dict[str, Any]]:
-    return [node for node in candidates if residential_eligible(node)]
-
-
-def cleanup_saved_configs(keep: set[Path] | None = None) -> None:
+def cleanup_saved_configs(keep: set[Path] | None = None, include_tests: bool = False) -> None:
     if not CONFIG_DIR.exists():
         return
     keep_resolved = {path.resolve() for path in (keep or set())}
     for path in CONFIG_DIR.glob("*.ovpn"):
-        if path.name.startswith("test_"):
+        if not include_tests and path.name.startswith("test_"):
             continue
         if path.resolve() in keep_resolved:
             continue
@@ -1494,10 +1939,13 @@ def cleanup_saved_configs(keep: set[Path] | None = None) -> None:
 def verified_top_nodes(candidates: list[dict[str, Any]], top: int, workers: int = DEFAULT_TEST_WORKERS) -> tuple[list[dict[str, Any]], int]:
     selected: list[dict[str, Any]] = []
     tested = 0
-    seen: set[str] = set()
+    seen_identities: set[str] = set()
+    seen_egress_ips: set[str] = set()
     worker_count = max(1, min(MAX_TEST_WORKERS, parse_int(workers, DEFAULT_TEST_WORKERS)))
     with concurrent.futures.ThreadPoolExecutor(max_workers=worker_count) as executor:
         for offset in range(0, len(candidates), worker_count):
+            if stop_event.is_set():
+                break
             batch = list(enumerate(candidates[offset : offset + worker_count], start=offset))
             futures = [executor.submit(test_node, item) for item in batch]
             for future in futures:
@@ -1509,16 +1957,22 @@ def verified_top_nodes(candidates: list[dict[str, Any]], top: int, workers: int 
                     result = {"available": False}
                 if result.get("available"):
                     key = node_identity(result)
-                    if key not in seen:
-                        seen.add(key)
+                    egress_ip = str(result.get("egress_ip") or "")
+                    if key not in seen_identities and (not egress_ip or egress_ip not in seen_egress_ips):
+                        seen_identities.add(key)
+                        if egress_ip:
+                            seen_egress_ips.add(egress_ip)
                         result["probe_status"] = "verified"
                         result.pop("probe_message", None)
                         selected.append(result)
                 progress_bar(f"{PUBLIC_FEATURE_LABEL} probing", tested, len(candidates))
-            if len(selected) >= top:
+            if len(selected) >= top or stop_event.is_set():
                 break
     selected.sort(key=rank_key)
     return selected[:top], tested
+
+
+RESERVED_PRIMARY_USERS = frozenset({"vless", "hy2", "anytls", "argo", "origin"})
 
 
 def assign_names(
@@ -1527,6 +1981,10 @@ def assign_names(
     previous_nodes: list[dict[str, Any]] | None = None,
 ) -> list[dict[str, Any]]:
     counters: dict[tuple[str, str], int] = {}
+    used_names: set[str] = set()
+    used_uuids: set[str] = set()
+    used_users: set[str] = set(RESERVED_PRIMARY_USERS)
+    used_tags: set[str] = set()
     selected: list[dict[str, Any]] = []
     ensure_private_dir(CONFIG_DIR)
     generation = f"g{int(time.time()):x}{secrets.token_hex(3)}"
@@ -1538,30 +1996,68 @@ def assign_names(
         ip_type = str(node.get("ip_type") or "")
         type_prefix = public_type_prefix(ip_type, label)
         key = (type_prefix, country)
-        counters[key] = counters.get(key, 0) + 1
-        generated_name = public_node_name(country, label, ip_type, counters[key])
         previous_name = str(previous.get("name") or "")
-        node["name"] = previous_name if re.fullmatch(r"[A-Za-z0-9_.-]{1,64}", previous_name) else generated_name
+        if re.fullmatch(r"[A-Za-z0-9_.-]{1,64}", previous_name) and previous_name not in used_names:
+            chosen_name = previous_name
+        else:
+            while True:
+                counters[key] = counters.get(key, 0) + 1
+                candidate_name = public_node_name(country, label, ip_type, counters[key])
+                if candidate_name not in used_names:
+                    chosen_name = candidate_name
+                    break
+        used_names.add(chosen_name)
+        node["name"] = chosen_name
+
         previous_uuid = str(previous.get("front_uuid") or "")
         try:
             uuid.UUID(previous_uuid)
         except (ValueError, AttributeError):
             previous_uuid = ""
-        node["front_uuid"] = previous_uuid or str(uuid.uuid4())
+        chosen_uuid = previous_uuid if previous_uuid and previous_uuid not in used_uuids else str(uuid.uuid4())
+        while chosen_uuid in used_uuids:
+            chosen_uuid = str(uuid.uuid4())
+        used_uuids.add(chosen_uuid)
+        node["front_uuid"] = chosen_uuid
+
         previous_password = str(previous.get("front_password") or "")
-        node["front_password"] = previous_password if 16 <= len(previous_password) <= 256 else secrets.token_urlsafe(18)
+        if (
+            16 <= len(previous_password) <= 256
+            and previous_password.isascii()
+            and not any(c.isspace() or ord(c) < 33 or ord(c) == 127 for c in previous_password)
+        ):
+            node["front_password"] = previous_password
+        else:
+            node["front_password"] = secrets.token_urlsafe(18)
+
         user_prefix = compact_token(PUBLIC_USER_PREFIX, "eg", 8)
         dev_prefix = compact_token(PUBLIC_DEV_PREFIX, "eg", 8)
         generated_user = f"{user_prefix}{idx}-{safe_name(node['front_uuid'][:8])}"
         previous_user = str(previous.get("front_user") or "")
-        node["front_user"] = previous_user if re.fullmatch(r"[A-Za-z0-9_.-]{1,64}", previous_user) else generated_user
+        if re.fullmatch(r"[A-Za-z0-9_.-]{1,64}", previous_user) and previous_user not in used_users:
+            chosen_user = previous_user
+        else:
+            chosen_user = generated_user
+            while chosen_user in used_users:
+                chosen_user = f"{user_prefix}{idx}-{secrets.token_hex(4)}"
+        used_users.add(chosen_user)
+        node["front_user"] = chosen_user
+
         generated_tag = public_tag(idx, node["front_uuid"])
         previous_tag = str(previous.get("tag") or "")
-        node["tag"] = previous_tag if re.fullmatch(r"[A-Za-z0-9_.-]{1,64}", previous_tag) else generated_tag
+        if re.fullmatch(r"[A-Za-z0-9_.-]{1,64}", previous_tag) and previous_tag not in used_tags:
+            chosen_tag = previous_tag
+        else:
+            chosen_tag = generated_tag
+            while chosen_tag in used_tags:
+                chosen_tag = public_tag(idx, secrets.token_hex(5))
+        used_tags.add(chosen_tag)
+        node["tag"] = chosen_tag
+
         node["listen_port"] = ports[idx]
         node["listen_host"] = "127.0.0.1"
         node["dev"] = f"{dev_prefix}{idx}"
-        node["table"] = 220 + idx
+        node["table"] = RUNTIME_TABLE_BASE + idx
         config_path = CONFIG_DIR / f"{generation}-{idx:02d}-{safe_name(node['tag'])}.ovpn"
         secure_write_text(config_path, str(node["config_text"]), mode=0o600)
         node["config_file"] = str(config_path)
@@ -1580,8 +2076,8 @@ def validate_refresh_args(args: argparse.Namespace) -> None:
         raise ValueError("--top may not exceed --max-scan")
     if not 1 <= parse_int(args.workers) <= MAX_TEST_WORKERS:
         raise ValueError(f"--workers must be in 1-{MAX_TEST_WORKERS}")
-    if not 1 <= parse_int(args.port_start) <= 65535 or not 1 <= parse_int(args.port_end) <= 65535:
-        raise ValueError("proxy ports must be in 1-65535")
+    if not 1024 <= parse_int(args.port_start) <= 65535 or not 1024 <= parse_int(args.port_end) <= 65535:
+        raise ValueError("proxy ports must be in 1024-65535")
     if parse_int(args.port_start) > parse_int(args.port_end):
         raise ValueError("--port-start may not exceed --port-end")
     if parse_int(args.port_end) - parse_int(args.port_start) + 1 < parse_int(args.top):
@@ -1593,178 +2089,460 @@ def validate_refresh_args(args: argparse.Namespace) -> None:
 def _refresh_locked(args: argparse.Namespace) -> int:
     global progress_enabled, silent_log
 
+    prev_progress = progress_enabled
+    prev_silent = silent_log
     progress_enabled = bool(args.progress)
     silent_log = bool(args.progress)
-
-    progress_bar(f"{PUBLIC_FEATURE_LABEL} prepare", 0, 100)
-    previous_state = read_json(STATE_FILE, {})
-    previous_nodes_raw = previous_state.get("nodes", []) if isinstance(previous_state, dict) else []
-    previous_nodes = [node for node in previous_nodes_raw if isinstance(node, dict)]
-    cleanup_legacy_logs()
-    ensure_auth()
-    progress_bar(f"{PUBLIC_FEATURE_LABEL} fetch", 5, 100)
-    candidates = fetch_candidates(args.max_scan)
-    if not candidates:
-        progress_done(f"{PUBLIC_FEATURE_LABEL} failed: no candidates")
-        return 1
-    candidates.sort(key=lambda n: (parse_int(n.get("ping_ms")) or 999999, -parse_int(n.get("speed_bps"))))
-    candidates = filter_uptime_candidates(candidates, args.min_uptime_days)
-    if not candidates:
-        progress_done(f"{PUBLIC_FEATURE_LABEL} failed: no nodes older than {args.min_uptime_days} days")
-        return 1
-    candidates = filter_known_vpngate_hosting_candidates(candidates)
-    if not candidates:
-        progress_done(f"{PUBLIC_FEATURE_LABEL} failed: no non-hosting nodes older than {args.min_uptime_days} days")
-        return 1
-    # The VPN server address is only a tunnel endpoint.  Verify the actual tunnel
-    # egress in test_node instead of rejecting a usable residential exit early.
-    test_list = candidates[: max(args.top * 3, args.max_scan)]
-    selected_raw, tested_count = verified_top_nodes(test_list, args.top, args.workers)
-    available_count = len(selected_raw)
-    if not selected_raw:
-        progress_done(f"{PUBLIC_FEATURE_LABEL} failed: no usable nodes")
-        return 1
-    progress_bar(f"{PUBLIC_FEATURE_LABEL} save", 90, 100)
-    preferred_ports = [parse_int(node.get("listen_port")) for node in previous_nodes[: len(selected_raw)]]
-    ports = choose_free_ports(len(selected_raw), args.port_start, args.port_end, preferred_ports)
-    selected = assign_names(selected_raw, ports, previous_nodes)
-
-    def save_selected(state: dict[str, Any]) -> dict[str, Any]:
-        cfg = state.get("config")
-        if not isinstance(cfg, dict):
-            cfg = {}
-        cfg.update(
-            {
-                "top_n": args.top,
-                "workers": args.workers,
-                "port_start": args.port_start,
-                "port_end": args.port_end,
-                "front_protocol": normalize_front_protocol(args.front_protocol),
-                "min_uptime_days": args.min_uptime_days,
-                "ip_type_filter": "residential",
-                "updated_at": int(time.time()),
-            }
+    try:
+        progress_bar(f"{PUBLIC_FEATURE_LABEL} prepare", 0, 100)
+        previous_state = read_json(STATE_FILE, {})
+        previous_nodes_raw = previous_state.get("nodes", []) if isinstance(previous_state, dict) else []
+        previous_nodes = [node for node in previous_nodes_raw if isinstance(node, dict)]
+        cleanup_legacy_logs()
+        cleanup_saved_configs(
+            {Path(str(n["config_file"])) for n in previous_nodes if n.get("config_file")},
+            include_tests=True,
         )
-        return {"config": cfg, "nodes": selected, "tested": tested_count, "available": available_count}
+        progress_bar(f"{PUBLIC_FEATURE_LABEL} fetch", 5, 100)
+        candidates = fetch_candidates(args.max_scan)
+        if not candidates:
+            progress_done(f"{PUBLIC_FEATURE_LABEL} failed: no candidates")
+            return 1
+        candidates.sort(key=lambda n: (_positive_latency(n.get("ping_ms")), -max(0, parse_int(n.get("speed_bps")))))
+        candidates = filter_uptime_candidates(candidates, args.min_uptime_days)
+        if not candidates:
+            progress_done(f"{PUBLIC_FEATURE_LABEL} failed: no nodes older than {args.min_uptime_days} days")
+            return 1
+        candidates = filter_known_vpngate_hosting_candidates(candidates)
+        if not candidates:
+            progress_done(f"{PUBLIC_FEATURE_LABEL} failed: no non-hosting nodes older than {args.min_uptime_days} days")
+            return 1
+        test_list = candidates[: max(args.top * 3, args.max_scan)]
+        selected_raw, tested_count = verified_top_nodes(test_list, args.top, args.workers)
+        available_count = len(selected_raw)
+        if not selected_raw:
+            progress_done(f"{PUBLIC_FEATURE_LABEL} failed: no usable nodes")
+            return 1
+        progress_bar(f"{PUBLIC_FEATURE_LABEL} save", 90, 100)
+        ensure_auth()
+        preferred_ports = [parse_int(node.get("listen_port")) for node in previous_nodes[: len(selected_raw)]]
+        ports = choose_free_ports(len(selected_raw), args.port_start, args.port_end, preferred_ports)
+        selected = assign_names(selected_raw, ports, previous_nodes)
 
-    update_state(save_selected)
-    cleanup_saved_configs({Path(str(node["config_file"])) for node in selected})
-    log(f"selected {len(selected)} egress nodes")
-    for node in selected:
-        log(
-            f"{node['name']} {node.get('ip')}:{node.get('remote_port')} "
-            f"lat={node.get('latency_ms')}ms speed={round(parse_int(node.get('speed_bps')) / 1000000, 2)}Mbps "
-            f"port={node.get('listen_port')}"
-        )
-    progress_bar(f"{PUBLIC_FEATURE_LABEL} done", 100, 100)
-    progress_done(f"{PUBLIC_FEATURE_LABEL} done: {len(selected)} nodes")
-    return 0
+        def save_selected(state: dict[str, Any]) -> dict[str, Any]:
+            cfg = state.get("config")
+            if not isinstance(cfg, dict):
+                cfg = {}
+            cfg.update(
+                {
+                    "top_n": args.top,
+                    "workers": args.workers,
+                    "port_start": args.port_start,
+                    "port_end": args.port_end,
+                    "front_protocol": normalize_front_protocol(args.front_protocol),
+                    "min_uptime_days": args.min_uptime_days,
+                    "ip_type_filter": "residential",
+                    "updated_at": int(time.time()),
+                }
+            )
+            return {"config": cfg, "nodes": selected, "tested": tested_count, "available": available_count}
+
+        try:
+            update_state(save_selected)
+        except Exception:
+            for node in selected:
+                try:
+                    Path(str(node["config_file"])).unlink()
+                except OSError:
+                    pass
+            raise
+        cleanup_saved_configs({Path(str(node["config_file"])) for node in selected}, include_tests=True)
+        log(f"selected {len(selected)} egress nodes")
+        for node in selected:
+            log(
+                f"{node['name']} {node.get('ip')}:{node.get('remote_port')} "
+                f"lat={node.get('latency_ms')}ms speed={round(parse_int(node.get('speed_bps')) / 1000000, 2)}Mbps "
+                f"port={node.get('listen_port')}"
+            )
+        progress_bar(f"{PUBLIC_FEATURE_LABEL} done", 100, 100)
+        progress_done(f"{PUBLIC_FEATURE_LABEL} done: {len(selected)} nodes")
+        return 0
+    finally:
+        progress_enabled = prev_progress
+        silent_log = prev_silent
 
 
 def refresh(args: argparse.Namespace) -> int:
+    ensure_private_dir(DATA_DIR)
+    ensure_private_dir(CONFIG_DIR)
     validate_refresh_args(args)
     with file_lock(REFRESH_LOCK_FILE, blocking=False):
         return _refresh_locked(args)
 
 
-def recv_exact(sock: socket.socket, size: int) -> bytes:
-    data = b""
+class _SocksError(Exception):
+    def __init__(self, reply_code: int, message: str = ""):
+        super().__init__(message)
+        self.reply_code = reply_code
+
+
+def recv_exact(sock: socket.socket, size: int, deadline: float | None = None) -> bytes:
+    data = bytearray()
     while len(data) < size:
+        if deadline is not None:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise TimeoutError("SOCKS5 handshake deadline exceeded")
+            sock.settimeout(min(remaining, SOCKS_HANDSHAKE_TIMEOUT))
         chunk = sock.recv(size - len(data))
         if not chunk:
             raise ConnectionError("unexpected disconnect")
-        data += chunk
-    return data
+        data.extend(chunk)
+    return bytes(data)
 
 
 def check_credentials(username: str, password: str) -> bool:
-    state = read_json(STATE_FILE, {})
-    cfg = state.get("config", {}) if isinstance(state, dict) else {}
-    return secrets.compare_digest(username, str(cfg.get("proxy_user", ""))) and secrets.compare_digest(password, str(cfg.get("proxy_pass", "")))
+    global _cred_cache
+    if not isinstance(username, str) or not isinstance(password, str) or not username or not password:
+        return False
+    expected_user = ""
+    expected_pass = ""
+    try:
+        st = STATE_FILE.lstat()
+        with _cred_cache_lock:
+            if _cred_cache is not None and _cred_cache[0] == st.st_mtime_ns and _cred_cache[1] == st.st_ino:
+                expected_user, expected_pass = _cred_cache[2], _cred_cache[3]
+            else:
+                state = read_json(STATE_FILE, {})
+                cfg = state.get("config", {}) if isinstance(state, dict) else {}
+                raw_user = cfg.get("proxy_user") if isinstance(cfg, dict) else None
+                raw_pass = cfg.get("proxy_pass") if isinstance(cfg, dict) else None
+                if isinstance(raw_user, str) and isinstance(raw_pass, str) and raw_user and raw_pass:
+                    expected_user, expected_pass = raw_user, raw_pass
+                    _cred_cache = (st.st_mtime_ns, st.st_ino, expected_user, expected_pass)
+                else:
+                    _cred_cache = None
+    except OSError:
+        with _cred_cache_lock:
+            _cred_cache = None
+        return False
+    if not expected_user or not expected_pass:
+        return False
+    return secrets.compare_digest(username, expected_user) and secrets.compare_digest(password, expected_pass)
 
 
-def socks_reply(code: int) -> bytes:
-    return b"\x05" + bytes([code]) + b"\x00\x01\x00\x00\x00\x00\x00\x00"
+def socks_reply(code: int, bind_host: str = "0.0.0.0", bind_port: int = 0) -> bytes:
+    try:
+        addr = ipaddress.ip_address(bind_host)
+    except ValueError:
+        addr = ipaddress.IPv4Address("0.0.0.0")
+    port_bytes = struct.pack("!H", max(0, min(65535, int(bind_port))))
+    if addr.version == 6:
+        return b"\x05" + bytes([code]) + b"\x00\x04" + addr.packed + port_bytes
+    return b"\x05" + bytes([code]) + b"\x00\x01" + addr.packed + port_bytes
+
+
+def _encode_dns_query(domain: str, txid: int) -> bytes:
+    labels = domain.rstrip(".").encode("ascii").split(b".")
+    qname = bytearray()
+    for label in labels:
+        if not label or len(label) > 63:
+            raise ValueError("invalid DNS label")
+        qname.append(len(label))
+        qname.extend(label)
+    qname.append(0)
+    header = struct.pack("!HHHHHH", txid, 0x0100, 1, 0, 0, 0)
+    return header + bytes(qname) + struct.pack("!HH", 1, 1)  # QTYPE=A, QCLASS=IN
+
+
+def _skip_dns_name(packet: bytes, offset: int) -> int:
+    jumped = 0
+    while offset < len(packet):
+        length = packet[offset]
+        if length == 0:
+            return offset + 1
+        if (length & 0xC0) == 0xC0:
+            if offset + 1 >= len(packet):
+                raise ValueError("truncated DNS pointer")
+            return offset + 2
+        offset += 1 + length
+        jumped += 1
+        if jumped > 128:
+            raise ValueError("DNS name loop")
+    raise ValueError("truncated DNS name")
+
+
+def _parse_dns_a_response(packet: bytes, txid: int) -> tuple[list[str], int]:
+    if len(packet) < 12:
+        raise ValueError("short DNS response")
+    resp_id, flags, qdcount, ancount, _, _ = struct.unpack("!HHHHHH", packet[:12])
+    if resp_id != txid or (flags & 0x8000) == 0:
+        raise ValueError("unexpected DNS response")
+    rcode = flags & 0x0F
+    if rcode != 0:
+        return [], 0
+    offset = 12
+    for _ in range(qdcount):
+        offset = _skip_dns_name(packet, offset) + 4
+        if offset > len(packet):
+            raise ValueError("truncated DNS question")
+    ips: list[str] = []
+    min_ttl = 300
+    for _ in range(ancount):
+        offset = _skip_dns_name(packet, offset)
+        if offset + 10 > len(packet):
+            break
+        rtype, rclass, ttl, rdlength = struct.unpack("!HHIH", packet[offset : offset + 10])
+        offset += 10
+        if offset + rdlength > len(packet):
+            break
+        if rtype == 1 and rclass == 1 and rdlength == 4:
+            ip_str = socket.inet_ntoa(packet[offset : offset + 4])
+            if ip_str not in ips:
+                ips.append(ip_str)
+            if ttl > 0:
+                min_ttl = min(min_ttl, ttl)
+        offset += rdlength
+    return ips, max(30, min(min_ttl, 300))
+
+
+def resolve_ipv4_via_dev(dev: str, host: str, timeout: float = 4.0) -> list[str]:
+    """Resolve domain A records directly through the OpenVPN TUN interface to avoid host DNS leaks."""
+    ascii_host = host.strip().rstrip(".").encode("idna").decode("ascii").lower()
+    if not ascii_host or len(ascii_host) > 253:
+        raise _SocksError(4, "invalid hostname")
+    cache_key = (dev, ascii_host)
+    now = time.monotonic()
+    with _dns_cache_lock:
+        cached = _dns_cache.get(cache_key)
+        if cached is not None:
+            if now < cached[0]:
+                _dns_cache.move_to_end(cache_key)
+                return list(cached[1])
+            _dns_cache.pop(cache_key, None)
+
+    last_exc: Exception | None = None
+    for dns_server in TUNNEL_DNS_SERVERS:
+        txid = secrets.randbits(16)
+        try:
+            query = _encode_dns_query(ascii_host, txid)
+        except ValueError as exc:
+            raise _SocksError(4, str(exc)) from exc
+        sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        try:
+            sock.settimeout(timeout)
+            if hasattr(socket, "SO_BINDTODEVICE"):
+                sock.setsockopt(socket.SOL_SOCKET, socket.SO_BINDTODEVICE, dev.encode("utf-8") + b"\0")
+            sock.sendto(query, (dns_server, 53))
+            packet, _ = sock.recvfrom(4096)
+            ips, ttl = _parse_dns_a_response(packet, txid)
+            if ips:
+                with _dns_cache_lock:
+                    _dns_cache[cache_key] = (time.monotonic() + ttl, list(ips))
+                    _dns_cache.move_to_end(cache_key)
+                    while len(_dns_cache) > TUNNEL_DNS_CACHE_MAX:
+                        _dns_cache.popitem(last=False)
+                return ips
+        except (OSError, ValueError) as exc:
+            last_exc = exc
+        finally:
+            sock.close()
+    raise _SocksError(4, f"tunnel DNS lookup failed: {last_exc or 'no A records'}")
+
+
+def _map_oserror_to_socks_reply(exc: OSError) -> int:
+    code = exc.errno
+    if code == errno.ECONNREFUSED:
+        return 5
+    if code in {errno.ENETUNREACH, errno.ENETDOWN}:
+        return 3
+    if code in {errno.EHOSTUNREACH, errno.ETIMEDOUT}:
+        return 4
+    return 1
 
 
 def create_bound_connection(dev: str, host: str, port: int) -> socket.socket:
+    if not 1 <= port <= 65535:
+        raise _SocksError(2, "invalid destination port")
+    addresses: list[str] = []
+    try:
+        literal = ipaddress.ip_address(host)
+    except ValueError:
+        resolved = resolve_ipv4_via_dev(dev, host)
+        for ip_str in resolved:
+            addr = ipaddress.ip_address(ip_str)
+            if not is_allowed_public_ip(addr):
+                raise _SocksError(2, "destination IP denied by ruleset")
+            addresses.append(addr.compressed)
+    else:
+        if not is_allowed_public_ip(literal):
+            raise _SocksError(2, "destination IP denied by ruleset")
+        if literal.version == 6:
+            if literal.ipv4_mapped is not None and is_allowed_public_ip(literal.ipv4_mapped):
+                addresses.append(literal.ipv4_mapped.compressed)
+            else:
+                raise _SocksError(8, "IPv6 tunnel egress is not enabled")
+        else:
+            addresses.append(literal.compressed)
+
+    if not addresses:
+        raise _SocksError(4, "no destination addresses")
+
     last_error: OSError | None = None
-    for af, socktype, proto, _, sa in socket.getaddrinfo(host, port, 0, socket.SOCK_STREAM):
-        sock = socket.socket(af, socktype, proto)
+    deadline = time.monotonic() + 20.0
+    for target_ip in addresses[:3]:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            break
+        sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
         try:
-            sock.settimeout(20)
-            sock.setsockopt(socket.SOL_SOCKET, socket.SO_BINDTODEVICE, dev.encode("utf-8") + b"\0")
-            sock.connect(sa)
+            sock.settimeout(min(10.0, remaining))
+            if hasattr(socket, "SO_BINDTODEVICE"):
+                sock.setsockopt(socket.SOL_SOCKET, socket.SO_BINDTODEVICE, dev.encode("utf-8") + b"\0")
+            sock.connect((target_ip, port))
             return sock
         except OSError as exc:
             last_error = exc
             sock.close()
-    raise last_error or OSError("getaddrinfo returned no addresses")
+    if last_error is not None:
+        raise _SocksError(_map_oserror_to_socks_reply(last_error), str(last_error)) from last_error
+    raise _SocksError(4, "connection timed out")
 
 
-def relay(left: socket.socket, right: socket.socket) -> None:
-    sockets = [left, right]
-    while not stop_event.is_set():
-        readable, _, errored = select.select(sockets, [], sockets, 120)
-        if errored or not readable:
-            return
-        for source in readable:
-            target = right if source is left else left
-            data = source.recv(65536)
-            if not data:
-                return
-            target.sendall(data)
+def relay(left: socket.socket, right: socket.socket, local_stop: threading.Event | None = None) -> None:
+    """Bidirectional TCP relay using selectors (epoll on Linux) with proper half-close handling."""
+    left.settimeout(30.0)
+    right.settimeout(30.0)
+    sel = selectors.DefaultSelector()
+    open_readers: set[socket.socket] = {left, right}
+    sel.register(left, selectors.EVENT_READ, right)
+    sel.register(right, selectors.EVENT_READ, left)
+    last_activity = time.monotonic()
+    idle_limit = 120.0
+    try:
+        while open_readers and not stop_event.is_set() and (local_stop is None or not local_stop.is_set()):
+            events = sel.select(timeout=1.0)
+            if not events:
+                if time.monotonic() - last_activity >= idle_limit:
+                    return
+                continue
+            last_activity = time.monotonic()
+            for key, _ in events:
+                source: socket.socket = key.fileobj  # type: ignore[assignment]
+                target: socket.socket = key.data
+                try:
+                    data = source.recv(65536)
+                except OSError:
+                    return
+                if not data:
+                    try:
+                        sel.unregister(source)
+                    except (KeyError, ValueError):
+                        pass
+                    open_readers.discard(source)
+                    try:
+                        target.shutdown(socket.SHUT_WR)
+                    except OSError:
+                        pass
+                    continue
+                try:
+                    target.sendall(data)
+                except OSError:
+                    return
+    finally:
+        sel.close()
 
 
-def handle_socks_client(client: socket.socket, dev: str) -> None:
+def handle_socks_client(client: socket.socket, dev: str, local_stop: threading.Event | None = None) -> None:
     upstream: socket.socket | None = None
     try:
-        client.settimeout(30)
-        if recv_exact(client, 1) != b"\x05":
+        deadline = time.monotonic() + SOCKS_HANDSHAKE_TIMEOUT
+        client.settimeout(SOCKS_HANDSHAKE_TIMEOUT)
+        # Phase 1: SOCKS5 greeting & RFC 1929 authentication (never emit request-phase replies here).
+        if recv_exact(client, 1, deadline) != b"\x05":
             return
-        methods_len = recv_exact(client, 1)[0]
-        methods = recv_exact(client, methods_len)
+        methods_len = recv_exact(client, 1, deadline)[0]
+        if methods_len == 0:
+            return
+        methods = recv_exact(client, methods_len, deadline)
         if 2 not in methods:
             client.sendall(b"\x05\xff")
             return
         client.sendall(b"\x05\x02")
-        if recv_exact(client, 1) != b"\x01":
+        if recv_exact(client, 1, deadline) != b"\x01":
             return
-        username = recv_exact(client, recv_exact(client, 1)[0]).decode("utf-8", errors="replace")
-        password = recv_exact(client, recv_exact(client, 1)[0]).decode("utf-8", errors="replace")
-        if not check_credentials(username, password):
+        ulen = recv_exact(client, 1, deadline)[0]
+        username = recv_exact(client, ulen, deadline).decode("utf-8", errors="replace") if ulen else ""
+        plen = recv_exact(client, 1, deadline)[0]
+        password = recv_exact(client, plen, deadline).decode("utf-8", errors="replace") if plen else ""
+        if ulen == 0 or plen == 0 or not check_credentials(username, password):
             client.sendall(b"\x01\x01")
             return
         client.sendall(b"\x01\x00")
-        ver, cmd, _, atyp = recv_exact(client, 4)
-        if ver != 5 or cmd != 1:
-            client.sendall(socks_reply(7))
-            return
-        if atyp == 1:
-            host = socket.inet_ntoa(recv_exact(client, 4))
-        elif atyp == 3:
-            host = recv_exact(client, recv_exact(client, 1)[0]).decode("idna")
-        elif atyp == 4:
-            host = socket.inet_ntop(socket.AF_INET6, recv_exact(client, 16))
-        else:
-            client.sendall(socks_reply(8))
-            return
-        port = int.from_bytes(recv_exact(client, 2), "big")
-        upstream = create_bound_connection(dev, host, port)
-        client.sendall(socks_reply(0))
-        relay(client, upstream)
-    except Exception:
+
+        # Phase 2: SOCKS5 request & upstream connect (emit exact RFC 1928 reply codes on error).
         try:
-            client.sendall(socks_reply(4))
+            ver, cmd, rsv, atyp = recv_exact(client, 4, deadline)
+            if ver != 5 or rsv != 0:
+                client.sendall(socks_reply(1))
+                return
+            if cmd != 1:
+                client.sendall(socks_reply(7))
+                return
+            if atyp == 1:
+                host = socket.inet_ntoa(recv_exact(client, 4, deadline))
+            elif atyp == 3:
+                dlen = recv_exact(client, 1, deadline)[0]
+                if dlen == 0:
+                    client.sendall(socks_reply(4))
+                    return
+                host = recv_exact(client, dlen, deadline).decode("utf-8", errors="strict")
+            elif atyp == 4:
+                host = socket.inet_ntop(socket.AF_INET6, recv_exact(client, 16, deadline))
+            else:
+                client.sendall(socks_reply(8))
+                return
+            port = int.from_bytes(recv_exact(client, 2, deadline), "big")
+            upstream = create_bound_connection(dev, host, port)
+        except _SocksError as exc:
+            try:
+                client.sendall(socks_reply(exc.reply_code))
+            except OSError:
+                pass
+            return
+        except UnicodeError:
+            try:
+                client.sendall(socks_reply(4))
+            except OSError:
+                pass
+            return
+        except (OSError, TimeoutError):
+            try:
+                client.sendall(socks_reply(4))
+            except OSError:
+                pass
+            return
+
+        # Phase 3: Established stream (NEVER send SOCKS5 bytes after reply 0).
+        try:
+            bind_host, bind_port = upstream.getsockname()[:2]
         except OSError:
-            pass
+            bind_host, bind_port = "0.0.0.0", 0
+        client.sendall(socks_reply(0, str(bind_host), int(bind_port)))
+        relay(client, upstream, local_stop=local_stop)
+    except (OSError, ConnectionError, TimeoutError):
+        pass
     finally:
         try:
             client.close()
         except OSError:
             pass
         if upstream is not None:
-            upstream.close()
+            try:
+                upstream.close()
+            except OSError:
+                pass
+        _socks_connection_slots.release()
 
 
 def start_socks_server(
@@ -1774,6 +2552,7 @@ def start_socks_server(
     name: str,
     ready: threading.Event | None = None,
     errors: queue.Queue[str] | None = None,
+    local_stop: threading.Event | None = None,
 ) -> None:
     server: socket.socket | None = None
     try:
@@ -1785,16 +2564,33 @@ def start_socks_server(
         log(f"{name} SOCKS5 listening on {host}:{port} via {dev} (TCP only)")
         if ready is not None:
             ready.set()
-        while not stop_event.is_set():
+        while not stop_event.is_set() and (local_stop is None or not local_stop.is_set()):
             try:
                 client, _ = server.accept()
             except socket.timeout:
                 continue
             except OSError:
-                if stop_event.is_set():
+                if stop_event.is_set() or (local_stop is not None and local_stop.is_set()):
                     break
                 raise
-            threading.Thread(target=handle_socks_client, args=(client, dev), daemon=True).start()
+            if not _socks_connection_slots.acquire(blocking=False):
+                try:
+                    client.close()
+                except OSError:
+                    pass
+                continue
+            try:
+                threading.Thread(
+                    target=handle_socks_client,
+                    args=(client, dev, local_stop),
+                    daemon=True,
+                ).start()
+            except RuntimeError:
+                _socks_connection_slots.release()
+                try:
+                    client.close()
+                except OSError:
+                    pass
     except Exception as exc:
         if errors is not None:
             try:
@@ -1813,16 +2609,11 @@ def start_socks_server(
 
 
 def cleanup_route(table: int) -> None:
-    subprocess.run(["ip", "rule", "del", "table", str(table)], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-    subprocess.run(["ip", "route", "flush", "table", str(table)], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    cleanup_test_route(table)
 
 
 def setup_route(dev: str, table: int) -> None:
-    cleanup_route(table)
-    subprocess.run(["ip", "route", "add", "default", "dev", dev, "table", str(table)], check=True)
-    subprocess.run(["ip", "rule", "add", "oif", dev, "table", str(table)], check=True)
-    for scope in ["all", "default", dev]:
-        subprocess.run(["sysctl", "-w", f"net.ipv4.conf.{scope}.rp_filter=2"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    setup_test_route(dev, table)
 
 
 def preserve_front_slot(candidate: dict[str, Any], slot: dict[str, Any], config_path: Path) -> dict[str, Any]:
@@ -1850,10 +2641,10 @@ def validate_runtime_node(node: Any) -> dict[str, Any]:
         raise ValueError("egress SOCKS listener must remain on 127.0.0.1")
     listen_port = parse_int(validated.get("listen_port"))
     table = parse_int(validated.get("table"))
-    if not 1 <= listen_port <= 65535:
-        raise ValueError("invalid egress SOCKS port")
-    if not 200 <= table <= 999:
-        raise ValueError("unsafe egress route table")
+    if not 1024 <= listen_port <= 65535:
+        raise ValueError("invalid egress SOCKS port (must be 1024-65535)")
+    if table in RESERVED_ROUTE_TABLES or not (200 <= table <= 252 or RUNTIME_TABLE_BASE <= table <= RUNTIME_TABLE_BASE + 999):
+        raise ValueError(f"unsafe egress route table: {table}")
 
     config_path = Path(str(validated.get("config_file") or ""))
     if config_path.is_symlink() or not config_path.is_file():
@@ -1897,7 +2688,7 @@ def replacement_nodes(dead_count: int, tunnels: list["Tunnel"]) -> list[dict[str
     candidates = [node for node in fetch_candidates(REPLACE_SCAN_MAX) if node_identity(node) not in existing]
     if not candidates:
         return []
-    candidates.sort(key=lambda n: (parse_int(n.get("ping_ms")) or 999999, -parse_int(n.get("speed_bps"))))
+    candidates.sort(key=lambda n: (_positive_latency(n.get("ping_ms")), -max(0, parse_int(n.get("speed_bps")))))
     candidates = filter_known_vpngate_hosting_candidates(filter_uptime_candidates(candidates, min_days))
     if not candidates:
         return []
@@ -1906,17 +2697,22 @@ def replacement_nodes(dead_count: int, tunnels: list["Tunnel"]) -> list[dict[str
 
 
 def replace_dead_tunnels(dead_tunnels: list["Tunnel"], all_tunnels: list["Tunnel"]) -> None:
-    if not dead_tunnels:
+    if not dead_tunnels or stop_event.is_set():
         return
     replacements = replacement_nodes(len(dead_tunnels), all_tunnels)
-    if not replacements:
+    if not replacements or stop_event.is_set():
         return
+    generation = f"r{int(time.time()):x}{secrets.token_hex(3)}"
+    old_paths_to_remove: list[Path] = []
     changed = False
-    for tunnel, replacement in zip(dead_tunnels, replacements):
+    for idx, (tunnel, replacement) in enumerate(zip(dead_tunnels, replacements)):
+        if stop_event.is_set():
+            break
         old_node = tunnel.node
         old_path = Path(str(old_node.get("config_file") or ""))
+        new_path: Path | None = None
         try:
-            if old_path.resolve().parent != CONFIG_DIR.resolve() or old_path.suffix != ".ovpn":
+            if old_path.is_symlink() or old_path.resolve().parent != CONFIG_DIR.resolve() or old_path.suffix != ".ovpn":
                 raise ValueError("unmanaged old OpenVPN configuration path")
             replacement_config = sanitize_ovpn_config(
                 str(replacement.get("config_text") or ""),
@@ -1924,38 +2720,37 @@ def replace_dead_tunnels(dead_tunnels: list["Tunnel"], all_tunnels: list["Tunnel
                 expected_port=parse_int(replacement.get("remote_port")),
                 expected_proto=str(replacement.get("proto") or ""),
             )
-            pending_path = secure_temp_text(
-                CONFIG_DIR,
-                prefix=".replacement-",
-                suffix=".ovpn",
-                text=replacement_config,
-            )
+            tag_safe = safe_name(str(old_node.get("tag") or f"slot{idx}"))
+            new_path = CONFIG_DIR / f"{generation}-{idx:02d}-{tag_safe}.ovpn"
+            secure_write_text(new_path, replacement_config, mode=0o600)
         except Exception as exc:
             log(f"{old_node.get('name')} replacement preparation failed: {exc}")
+            if new_path is not None:
+                try:
+                    new_path.unlink()
+                except OSError:
+                    pass
             continue
 
         tunnel.stop()
-        tunnel.node = preserve_front_slot(replacement, old_node, pending_path)
+        tunnel.node = preserve_front_slot(replacement, old_node, new_path)
         tunnel.failed_health_checks = 0
         tunnel.start_failures = 0
         tunnel.next_start_after = 0.0
         tunnel.last_health_check = 0.0
-        replacement_started = False
         try:
-            replacement_started = tunnel.start(force=True)
-            if not replacement_started:
+            if not tunnel.start(force=True):
                 raise RuntimeError("replacement tunnel failed its startup checks")
-            os.replace(pending_path, old_path)
-            try:
-                old_path.chmod(0o600)
-            except OSError:
-                pass
-            tunnel.node["config_file"] = str(old_path)
             changed = True
+            if old_path != new_path:
+                old_paths_to_remove.append(old_path)
         except Exception as exc:
             log(f"{old_node.get('name')} replacement rolled back: {exc}")
-            if replacement_started:
-                tunnel.stop()
+            tunnel.stop()
+            try:
+                new_path.unlink()
+            except OSError:
+                pass
             tunnel.node = old_node
             tunnel.failed_health_checks = 0
             tunnel.start_failures = 0
@@ -1965,13 +2760,14 @@ def replace_dead_tunnels(dead_tunnels: list["Tunnel"], all_tunnels: list["Tunnel
                 tunnel.start(force=True)
             except Exception as rollback_exc:
                 log(f"{old_node.get('name')} rollback restart failed: {rollback_exc}")
-        finally:
-            try:
-                pending_path.unlink()
-            except FileNotFoundError:
-                pass
     if changed:
         save_daemon_state(all_tunnels)
+        for old_path in old_paths_to_remove:
+            try:
+                if not old_path.is_symlink() and old_path.resolve().parent == CONFIG_DIR.resolve():
+                    old_path.unlink()
+            except OSError:
+                pass
 
 
 class Tunnel:
@@ -1980,6 +2776,7 @@ class Tunnel:
         self.proc: subprocess.Popen[str] | None = None
         self.proxy_started = False
         self.proxy_thread: threading.Thread | None = None
+        self.proxy_stop_event = threading.Event()
         self.last_health_check = 0.0
         self.failed_health_checks = 0
         self.start_failures = 0
@@ -1995,6 +2792,7 @@ class Tunnel:
         if self.proxy_running():
             self.proxy_started = True
             return True
+        self.proxy_stop_event = threading.Event()
         ready = threading.Event()
         errors: queue.Queue[str] = queue.Queue(maxsize=1)
         thread = threading.Thread(
@@ -2006,12 +2804,14 @@ class Tunnel:
                 str(self.node["name"]),
                 ready,
                 errors,
+                self.proxy_stop_event,
             ),
             daemon=True,
         )
         self.proxy_thread = thread
         thread.start()
         if not ready.wait(timeout=3):
+            self.proxy_stop_event.set()
             self.proxy_started = False
             log(f"{self.node.get('name')} SOCKS5 startup timed out")
             return False
@@ -2021,12 +2821,16 @@ class Tunnel:
             error = ""
         self.proxy_started = not error and thread.is_alive()
         if not self.proxy_started:
+            self.proxy_stop_event.set()
             log(f"{self.node.get('name')} SOCKS5 startup failed: {error or 'server exited'}")
         return self.proxy_started
 
     def mark_start_failed(self) -> None:
         self.start_failures += 1
-        self.next_start_after = time.time() + min(180, 20 * self.start_failures)
+        self.next_start_after = time.monotonic() + min(180.0, 20.0 * self.start_failures)
+
+    def in_backoff(self) -> bool:
+        return time.monotonic() < self.next_start_after
 
     def start(self, force: bool = False) -> bool:
         if self.is_running():
@@ -2035,7 +2839,7 @@ class Tunnel:
             self.stop()
             self.mark_start_failed()
             return False
-        if not force and time.time() < self.next_start_after:
+        if not force and self.in_backoff():
             return False
         name = self.node["name"]
         dev = self.node["dev"]
@@ -2049,28 +2853,33 @@ class Tunnel:
             encoding="utf-8",
             errors="replace",
         )
-        ok, _, tail = wait_openvpn_ready(self.proc, 25)
-        if not ok:
-            log(f"{name} OpenVPN failed: {tail}")
-            stop_process(self.proc)
-            self.proc = None
-            self.mark_start_failed()
-            return False
-        setup_route(dev, table)
-        ok, message = probe_tunnel_egress(dev, table + HEALTH_PROBE_TABLE_OFFSET, connect_timeout=4, max_time=8)
-        if not ok:
-            log(f"{name} egress failed after start: {message}")
+        try:
+            ok, _, tail = wait_openvpn_ready(self.proc, 25)
+            if not ok:
+                log(f"{name} OpenVPN failed: {tail}")
+                stop_process(self.proc)
+                self.proc = None
+                self.mark_start_failed()
+                return False
+            setup_route(dev, table)
+            ok, message = probe_tunnel_egress(dev, table, connect_timeout=4, max_time=8, manage_route=False)
+            if not ok:
+                log(f"{name} egress failed after start: {message}")
+                self.stop()
+                self.mark_start_failed()
+                return False
+            if not self.ensure_proxy():
+                self.stop()
+                self.mark_start_failed()
+                return False
+        except Exception:
             self.stop()
             self.mark_start_failed()
-            return False
-        if not self.ensure_proxy():
-            self.stop()
-            self.mark_start_failed()
-            return False
+            raise
         self.start_failures = 0
         self.next_start_after = 0.0
         self.failed_health_checks = 0
-        self.last_health_check = time.time()
+        self.last_health_check = time.monotonic()
         log(f"{name} ready")
         return True
 
@@ -2078,13 +2887,13 @@ class Tunnel:
         return self.is_running() and now - self.last_health_check >= HEALTH_CHECK_INTERVAL
 
     def check_health(self) -> bool:
-        self.last_health_check = time.time()
-        if not self.is_running():
+        self.last_health_check = time.monotonic()
+        if not self.is_running() or not self.proxy_running():
             self.failed_health_checks += 1
             return False
         dev = str(self.node.get("dev"))
-        table = parse_int(self.node.get("table")) + HEALTH_PROBE_TABLE_OFFSET
-        ok, message = probe_tunnel_egress(dev, table, connect_timeout=4, max_time=8)
+        table = parse_int(self.node.get("table"))
+        ok, message = probe_tunnel_egress(dev, table, connect_timeout=4, max_time=8, manage_route=False)
         if ok:
             self.failed_health_checks = 0
             return True
@@ -2100,117 +2909,180 @@ class Tunnel:
         return self.start(force=True)
 
     def stop(self) -> None:
-        cleanup_route(parse_int(self.node.get("table")))
+        self.proxy_stop_event.set()
+        if self.proxy_thread is not None and self.proxy_thread.is_alive():
+            self.proxy_thread.join(timeout=3.0)
+        self.proxy_thread = None
+        self.proxy_started = False
+        try:
+            cleanup_route(parse_int(self.node.get("table")))
+        except ValueError:
+            pass
         stop_process(self.proc)
         self.proc = None
 
 
 def _run_daemon_locked(_: argparse.Namespace) -> int:
-    global silent_log
-
-    silent_log = True
     stop_event.clear()
     state = read_json(STATE_FILE, {})
     nodes = state.get("nodes", []) if isinstance(state, dict) else []
     if not nodes:
         raise RuntimeError("no selected egress nodes; run refresh first")
-    tunnels = [Tunnel(validate_runtime_node(node)) for node in nodes]
+    validated_nodes = [validate_runtime_node(node) for node in nodes]
+    seen_devs: set[str] = set()
+    seen_tables: set[int] = set()
+    seen_ports: set[int] = set()
+    for vn in validated_nodes:
+        dev = str(vn["dev"])
+        table = parse_int(vn["table"])
+        port = parse_int(vn["listen_port"])
+        if dev in seen_devs or table in seen_tables or port in seen_ports:
+            raise ValueError(f"duplicate egress resource allocation: dev={dev} table={table} port={port}")
+        seen_devs.add(dev)
+        seen_tables.add(table)
+        seen_ports.add(port)
+    tunnels = [Tunnel(vn) for vn in validated_nodes]
 
     def handle_signal(signum: int, frame: Any) -> None:
         stop_event.set()
 
     signal.signal(signal.SIGTERM, handle_signal)
     signal.signal(signal.SIGINT, handle_signal)
-    last_replace_attempt = 0.0
-    while not stop_event.is_set():
-        failed: list[Tunnel] = []
-        start_targets = [tunnel for tunnel in tunnels if not tunnel.is_running() or not tunnel.proxy_running()]
-        if start_targets:
-            with concurrent.futures.ThreadPoolExecutor(max_workers=max(1, min(HEALTH_CHECK_WORKERS, len(start_targets)))) as executor:
-                future_map = {executor.submit(tunnel.start): tunnel for tunnel in start_targets}
-                for future in concurrent.futures.as_completed(future_map):
-                    tunnel = future_map[future]
-                    try:
-                        if not future.result():
-                            failed.append(tunnel)
-                    except Exception as exc:
-                        log(f"{tunnel.node.get('name')} start error: {exc}")
-                        tunnel.stop()
-                        failed.append(tunnel)
+    if hasattr(signal, "SIGHUP"):
+        signal.signal(signal.SIGHUP, handle_signal)
 
-        now = time.time()
-        due = [tunnel for tunnel in tunnels if tunnel.health_due(now)]
-        unhealthy: list[Tunnel] = []
-        if due:
-            with concurrent.futures.ThreadPoolExecutor(max_workers=max(1, min(HEALTH_CHECK_WORKERS, len(due)))) as executor:
-                future_map = {executor.submit(tunnel.check_health): tunnel for tunnel in due}
-                for future in concurrent.futures.as_completed(future_map):
-                    tunnel = future_map[future]
-                    try:
-                        if not future.result():
-                            unhealthy.append(tunnel)
-                    except Exception as exc:
-                        log(f"{tunnel.node.get('name')} health error: {exc}")
-                        unhealthy.append(tunnel)
+    last_replace_attempt = time.monotonic()
+    try:
+        while not stop_event.is_set():
+            failed: list[Tunnel] = []
+            start_targets = [
+                tunnel
+                for tunnel in tunnels
+                if (not tunnel.is_running() or not tunnel.proxy_running()) and not tunnel.in_backoff()
+            ]
+            if start_targets:
+                with concurrent.futures.ThreadPoolExecutor(max_workers=max(1, min(HEALTH_CHECK_WORKERS, len(start_targets)))) as executor:
+                    future_map = {executor.submit(tunnel.start): tunnel for tunnel in start_targets}
+                    for future in concurrent.futures.as_completed(future_map):
+                        tunnel = future_map[future]
+                        try:
+                            if not future.result() and tunnel.start_failures >= START_FAILURE_REPLACE_THRESHOLD:
+                                failed.append(tunnel)
+                        except Exception as exc:
+                            log(f"{tunnel.node.get('name')} start error: {exc}")
+                            tunnel.stop()
+                            tunnel.mark_start_failed()
+                            if tunnel.start_failures >= START_FAILURE_REPLACE_THRESHOLD:
+                                failed.append(tunnel)
 
-        for tunnel in unhealthy:
-            try:
-                if not tunnel.restart():
-                    failed.append(tunnel)
-            except Exception as exc:
-                log(f"{tunnel.node.get('name')} restart error: {exc}")
-                tunnel.stop()
-                failed.append(tunnel)
-
-        if failed and time.time() - last_replace_attempt >= 60:
-            last_replace_attempt = time.time()
-            unique_failed = list(dict.fromkeys(failed))
-            try:
-                replace_dead_tunnels(unique_failed, tunnels)
-            except Exception as exc:
-                log(f"egress replacement error: {exc}")
-
-        for _ in range(10):
             if stop_event.is_set():
                 break
-            time.sleep(1)
-    for tunnel in tunnels:
-        tunnel.stop()
+
+            now = time.monotonic()
+            due = [tunnel for tunnel in tunnels if tunnel.health_due(now)]
+            unhealthy: list[Tunnel] = []
+            if due:
+                with concurrent.futures.ThreadPoolExecutor(max_workers=max(1, min(HEALTH_CHECK_WORKERS, len(due)))) as executor:
+                    future_map = {executor.submit(tunnel.check_health): tunnel for tunnel in due}
+                    for future in concurrent.futures.as_completed(future_map):
+                        tunnel = future_map[future]
+                        try:
+                            if not future.result():
+                                unhealthy.append(tunnel)
+                        except Exception as exc:
+                            log(f"{tunnel.node.get('name')} health error: {exc}")
+                            unhealthy.append(tunnel)
+
+            if unhealthy and not stop_event.is_set():
+                with concurrent.futures.ThreadPoolExecutor(max_workers=max(1, min(HEALTH_CHECK_WORKERS, len(unhealthy)))) as executor:
+                    future_map = {executor.submit(tunnel.restart): tunnel for tunnel in unhealthy}
+                    for future in concurrent.futures.as_completed(future_map):
+                        tunnel = future_map[future]
+                        try:
+                            if not future.result():
+                                failed.append(tunnel)
+                        except Exception as exc:
+                            log(f"{tunnel.node.get('name')} restart error: {exc}")
+                            tunnel.stop()
+                            tunnel.mark_start_failed()
+                            failed.append(tunnel)
+
+            if failed and not stop_event.is_set() and time.monotonic() - last_replace_attempt >= 60.0:
+                last_replace_attempt = time.monotonic()
+                unique_failed = list(dict.fromkeys(failed))
+                try:
+                    replace_dead_tunnels(unique_failed, tunnels)
+                except Exception as exc:
+                    log(f"egress replacement error: {exc}")
+
+            stop_event.wait(timeout=10.0)
+    finally:
+        with concurrent.futures.ThreadPoolExecutor(max_workers=max(1, min(8, len(tunnels)))) as executor:
+            futures = [executor.submit(tunnel.stop) for tunnel in tunnels]
+            for future in futures:
+                try:
+                    future.result()
+                except Exception as exc:
+                    log(f"tunnel stop error: {exc}")
     return 0
 
 
 def run_daemon(args: argparse.Namespace) -> int:
+    ensure_private_dir(DATA_DIR)
+    ensure_private_dir(CONFIG_DIR)
     with file_lock(DAEMON_LOCK_FILE, blocking=False):
         return _run_daemon_locked(args)
 
 
 def yaml_quote(value: Any) -> str:
-    return json.dumps(str(value), ensure_ascii=False)
+    encoded = json.dumps(str(value), ensure_ascii=False)
+    return (
+        encoded.replace("\u0085", "\\u0085")
+        .replace("\u2028", "\\u2028")
+        .replace("\u2029", "\\u2029")
+    )
+
+
+def format_uri_host(server: str) -> str:
+    raw = str(server or "").strip()
+    if raw.startswith("[") and raw.endswith("]"):
+        raw = raw[1:-1]
+    if not raw or any(ch.isspace() or ch in "@/?#" or ord(ch) < 32 for ch in raw):
+        raise ValueError(f"invalid URI server host: {server!r}")
+    try:
+        addr = ipaddress.ip_address(raw)
+    except ValueError:
+        return raw
+    return f"[{addr.compressed}]" if addr.version == 6 else addr.compressed
 
 
 def tag_for_node(node: dict[str, Any]) -> str:
     tag = str(node.get("tag") or "")
-    if tag:
-        return tag
-    front_uuid = str(node.get("front_uuid") or secrets.token_hex(4))
-    return public_tag(0, front_uuid[:12])
+    if not tag:
+        raise ValueError("node missing persisted tag")
+    return tag
 
 
 def front_user_for_node(node: dict[str, Any]) -> str:
-    return str(node.get("front_user") or node.get("name"))
+    user = str(node.get("front_user") or node.get("name") or "")
+    if not user:
+        raise ValueError("node missing persisted front_user")
+    return user
 
 
 def front_password_for_node(node: dict[str, Any]) -> str:
-    password = str(node.get("front_password") or "")
-    if password:
-        return password
-    return str(node.get("front_uuid") or uuid.uuid4())
+    password = str(node.get("front_password") or node.get("front_uuid") or "")
+    if not password:
+        raise ValueError("node missing persisted front_password")
+    return password
 
 
 def ss2022_key_bytes(method: str) -> int:
-    if method == "2022-blake3-aes-128-gcm":
-        return 16
-    return 32
+    if method not in ALLOWED_SS2022_MULTIUSER_CIPHERS:
+        raise ValueError(
+            f"multi-user Shadowsocks-2022 only supports {', '.join(sorted(ALLOWED_SS2022_MULTIUSER_CIPHERS))}; got {method!r}"
+        )
+    return 16 if method == "2022-blake3-aes-128-gcm" else 32
 
 
 def ss2022_user_key_for_node(node: dict[str, Any], method: str) -> str:
@@ -2219,15 +3091,53 @@ def ss2022_user_key_for_node(node: dict[str, Any], method: str) -> str:
     return base64.b64encode(key).decode()
 
 
+def _effective_ss2022_server_password(args: argparse.Namespace) -> str:
+    return str(getattr(args, "ss2022_server_password", "") or os.environ.get("EGRESS_POOL_SS2022_SERVER_PASSWORD", "") or "")
+
+
+def _effective_hy2_obfs_password(args: argparse.Namespace) -> str:
+    return str(getattr(args, "hy2_obfs_password", "") or os.environ.get("EGRESS_POOL_HY2_OBFS_PASSWORD", "") or "")
+
+
 def ss2022_client_password_for_node(node: dict[str, Any], args: argparse.Namespace) -> str:
     user_key = ss2022_user_key_for_node(node, args.ss2022_cipher)
-    server_key = str(getattr(args, "ss2022_server_password", "") or "")
-    return f"{server_key}:{user_key}" if server_key else user_key
+    server_key = _effective_ss2022_server_password(args)
+    if not server_key:
+        raise ValueError("Shadowsocks-2022 multi-user client export requires --ss2022-server-password")
+    return f"{server_key}:{user_key}"
 
 
 def ss2022_uri_userinfo(method: str, password: str) -> str:
     raw = f"{method}:{password}".encode()
     return base64.urlsafe_b64encode(raw).decode().rstrip("=")
+
+
+def eligible_nodes(state: Any, protocol: str) -> list[dict[str, Any]]:
+    nodes_raw = state.get("nodes", []) if isinstance(state, dict) else []
+    if not isinstance(nodes_raw, list):
+        return []
+    result: list[dict[str, Any]] = []
+    seen_users: set[str] = set(RESERVED_PRIMARY_USERS)
+    seen_tags: set[str] = set()
+    for node in nodes_raw:
+        if not isinstance(node, dict):
+            continue
+        name = str(node.get("name") or "")
+        tag = str(node.get("tag") or "")
+        user = str(node.get("front_user") or name)
+        port = parse_int(node.get("listen_port"), 0)
+        if not name or not tag or not user or not 1024 <= port <= 65535:
+            continue
+        if user in seen_users or tag in seen_tags:
+            continue
+        if protocol in {"vless", "argo"} and not node.get("front_uuid"):
+            continue
+        if protocol in {"hy2", "anytls", "ss2022"} and not (node.get("front_password") or node.get("front_uuid")):
+            continue
+        seen_users.add(user)
+        seen_tags.add(tag)
+        result.append(node)
+    return result
 
 
 def front_inbound_tag(protocol: str) -> str:
@@ -2246,6 +3156,8 @@ def emit_front_protocol(_: argparse.Namespace) -> int:
 
 
 def set_front_protocol(args: argparse.Namespace) -> int:
+    ensure_private_dir(DATA_DIR)
+    ensure_private_dir(CONFIG_DIR)
     protocol = normalize_front_protocol(args.protocol)
 
     def mutate(state: dict[str, Any]) -> dict[str, Any]:
@@ -2263,8 +3175,8 @@ def set_front_protocol(args: argparse.Namespace) -> int:
 
 def emit_names(_: argparse.Namespace) -> int:
     state = read_json(STATE_FILE, {})
-    nodes = state.get("nodes", []) if isinstance(state, dict) else []
-    for node in nodes:
+    protocol = state_front_protocol(state)
+    for node in eligible_nodes(state, protocol):
         print(node.get("name", ""))
     return 0
 
@@ -2272,13 +3184,16 @@ def emit_names(_: argparse.Namespace) -> int:
 def emit_clash(args: argparse.Namespace) -> int:
     state = read_json(STATE_FILE, {})
     protocol = state_front_protocol(state)
-    nodes = state.get("nodes", []) if isinstance(state, dict) else []
-    for node in nodes:
+    port = parse_int(args.port)
+    if not 1 <= port <= 65535:
+        raise ValueError("invalid --port")
+    hy2_obfs_password = _effective_hy2_obfs_password(args)
+    for node in eligible_nodes(state, protocol):
         print(f"  - name: {yaml_quote(node.get('name'))}")
         if protocol == "vless":
             print("    type: vless")
             print(f"    server: {yaml_quote(args.server)}")
-            print(f"    port: {parse_int(args.port)}")
+            print(f"    port: {port}")
             print(f"    uuid: {yaml_quote(node.get('front_uuid'))}")
             print('    encryption: ""')
             print("    network: tcp")
@@ -2293,7 +3208,7 @@ def emit_clash(args: argparse.Namespace) -> int:
         elif protocol == "hy2":
             print("    type: hysteria2")
             print(f"    server: {yaml_quote(args.server)}")
-            print(f"    port: {parse_int(args.port)}")
+            print(f"    port: {port}")
             print(f"    password: {yaml_quote(front_password_for_node(node))}")
             print('    up: "100 Mbps"')
             print('    down: "1000 Mbps"')
@@ -2303,16 +3218,17 @@ def emit_clash(args: argparse.Namespace) -> int:
             print("    ip-version: ipv4-prefer")
             print("    alpn:")
             print("      - h3")
-            if args.hy2_obfs_enabled == "1" and args.hy2_obfs_password:
+            if args.hy2_obfs_enabled == "1" and hy2_obfs_password:
                 print("    obfs: salamander")
-                print(f"    obfs-password: {yaml_quote(args.hy2_obfs_password)}")
+                print(f"    obfs-password: {yaml_quote(hy2_obfs_password)}")
         elif protocol == "anytls":
             print("    type: anytls")
             print(f"    server: {yaml_quote(args.server)}")
-            print(f"    port: {parse_int(args.port)}")
+            print(f"    port: {port}")
             print(f"    password: {yaml_quote(front_password_for_node(node))}")
             print("    client-fingerprint: chrome")
             print("    udp: false")
+            print("    ip-version: ipv4-prefer")
             print(f"    sni: {yaml_quote(args.sni or args.server)}")
             print("    alpn:")
             print("      - h2")
@@ -2321,16 +3237,15 @@ def emit_clash(args: argparse.Namespace) -> int:
         elif protocol == "ss2022":
             print("    type: ss")
             print(f"    server: {yaml_quote(args.server)}")
-            print(f"    port: {parse_int(args.port)}")
+            print(f"    port: {port}")
             print(f"    cipher: {yaml_quote(args.ss2022_cipher)}")
             print(f"    password: {yaml_quote(ss2022_client_password_for_node(node, args))}")
             print("    udp: false")
-            print("    tfo: true")
             print("    ip-version: ipv4-prefer")
         elif protocol == "argo":
             print("    type: vless")
             print(f"    server: {yaml_quote(args.server)}")
-            print(f"    port: {parse_int(args.port)}")
+            print(f"    port: {port}")
             print(f"    uuid: {yaml_quote(node.get('front_uuid'))}")
             print('    encryption: ""')
             print("    network: ws")
@@ -2350,8 +3265,12 @@ def emit_clash(args: argparse.Namespace) -> int:
 def emit_uri(args: argparse.Namespace) -> int:
     state = read_json(STATE_FILE, {})
     protocol = state_front_protocol(state)
-    nodes = state.get("nodes", []) if isinstance(state, dict) else []
-    for node in nodes:
+    server_host = format_uri_host(args.server)
+    port = parse_int(args.port)
+    if not 1 <= port <= 65535:
+        raise ValueError("invalid --port")
+    hy2_obfs_password = _effective_hy2_obfs_password(args)
+    for node in eligible_nodes(state, protocol):
         label = urllib.parse.quote(str(node.get("name", PUBLIC_FEATURE_LABEL)), safe="")
         if protocol == "vless":
             params = {
@@ -2361,34 +3280,36 @@ def emit_uri(args: argparse.Namespace) -> int:
                 "fp": "chrome",
                 "pbk": args.public_key,
                 "sid": args.short_id,
+                "spx": "/",
                 "type": "tcp",
             }
-            query = urllib.parse.urlencode(params)
-            print(f"vless://{node.get('front_uuid')}@{args.server}:{parse_int(args.port)}?{query}#{label}")
+            query = urllib.parse.urlencode(params, quote_via=urllib.parse.quote)
+            uid = urllib.parse.quote(str(node.get("front_uuid")), safe="")
+            print(f"vless://{uid}@{server_host}:{port}?{query}#{label}")
         elif protocol == "hy2":
             params = {
                 "sni": args.sni or args.server,
                 "insecure": "0",
                 "alpn": "h3",
             }
-            if args.hy2_obfs_enabled == "1" and args.hy2_obfs_password:
+            if args.hy2_obfs_enabled == "1" and hy2_obfs_password:
                 params["obfs"] = "salamander"
-                params["obfs-password"] = args.hy2_obfs_password
-            query = urllib.parse.urlencode(params)
+                params["obfs-password"] = hy2_obfs_password
+            query = urllib.parse.urlencode(params, quote_via=urllib.parse.quote)
             password = urllib.parse.quote(front_password_for_node(node), safe="")
-            print(f"hysteria2://{password}@{args.server}:{parse_int(args.port)}?{query}#{label}")
+            print(f"hysteria2://{password}@{server_host}:{port}?{query}#{label}")
         elif protocol == "anytls":
             params = {
                 "sni": args.sni or args.server,
                 "insecure": "0",
             }
-            query = urllib.parse.urlencode(params)
+            query = urllib.parse.urlencode(params, quote_via=urllib.parse.quote)
             password = urllib.parse.quote(front_password_for_node(node), safe="")
-            print(f"anytls://{password}@{args.server}:{parse_int(args.port)}/?{query}#{label}")
+            print(f"anytls://{password}@{server_host}:{port}/?{query}#{label}")
         elif protocol == "ss2022":
             password = ss2022_client_password_for_node(node, args)
             userinfo = ss2022_uri_userinfo(args.ss2022_cipher, password)
-            print(f"ss://{userinfo}@{args.server}:{parse_int(args.port)}#{label}")
+            print(f"ss://{userinfo}@{server_host}:{port}#{label}")
         elif protocol == "argo":
             params = {
                 "encryption": "none",
@@ -2401,20 +3322,18 @@ def emit_uri(args: argparse.Namespace) -> int:
                 "host": args.host or args.sni or args.server,
                 "path": args.path or "/",
             }
-            query = urllib.parse.urlencode(params)
-            print(f"vless://{node.get('front_uuid')}@{args.server}:{parse_int(args.port)}?{query}#{label}")
+            query = urllib.parse.urlencode(params, quote_via=urllib.parse.quote)
+            uid = urllib.parse.quote(str(node.get("front_uuid")), safe="")
+            print(f"vless://{uid}@{server_host}:{port}?{query}#{label}")
     return 0
 
 
 def emit_singbox_users(args: argparse.Namespace) -> int:
     state = read_json(STATE_FILE, {})
     protocol = state_front_protocol(state)
-    nodes = state.get("nodes", []) if isinstance(state, dict) else []
     users = []
-    for node in nodes:
-        if not node.get("name"):
-            continue
-        if protocol in {"vless", "argo"} and node.get("front_uuid"):
+    for node in eligible_nodes(state, protocol):
+        if protocol in {"vless", "argo"}:
             users.append({"name": front_user_for_node(node), "uuid": str(node.get("front_uuid"))})
         elif protocol in {"hy2", "anytls"}:
             users.append({"name": front_user_for_node(node), "password": front_password_for_node(node)})
@@ -2432,11 +3351,14 @@ def emit_singbox_users(args: argparse.Namespace) -> int:
 def emit_singbox_outbounds(_: argparse.Namespace) -> int:
     state = read_json(STATE_FILE, {})
     cfg = state.get("config", {}) if isinstance(state, dict) else {}
-    nodes = state.get("nodes", []) if isinstance(state, dict) else []
+    protocol = state_front_protocol(state)
+    nodes = eligible_nodes(state, protocol)
+    proxy_user = str(cfg.get("proxy_user") or "") if isinstance(cfg, dict) else ""
+    proxy_pass = str(cfg.get("proxy_pass") or "") if isinstance(cfg, dict) else ""
+    if nodes and (not proxy_user or not proxy_pass):
+        raise RuntimeError("egress state missing proxy_user/proxy_pass")
     outbounds = []
     for node in nodes:
-        if not node.get("name") or not node.get("listen_port"):
-            continue
         outbounds.append(
             {
                 "type": "socks",
@@ -2445,8 +3367,8 @@ def emit_singbox_outbounds(_: argparse.Namespace) -> int:
                 "server_port": parse_int(node.get("listen_port")),
                 "version": "5",
                 "network": "tcp",
-                "username": str(cfg.get("proxy_user", "")),
-                "password": str(cfg.get("proxy_pass", "")),
+                "username": proxy_user,
+                "password": proxy_pass,
             }
         )
     print(json.dumps(outbounds, ensure_ascii=False))
@@ -2456,11 +3378,8 @@ def emit_singbox_outbounds(_: argparse.Namespace) -> int:
 def emit_singbox_rules(_: argparse.Namespace) -> int:
     state = read_json(STATE_FILE, {})
     protocol = state_front_protocol(state)
-    nodes = state.get("nodes", []) if isinstance(state, dict) else []
     rules = []
-    for node in nodes:
-        if not node.get("name"):
-            continue
+    for node in eligible_nodes(state, protocol):
         rules.append(
             {
                 "inbound": [front_inbound_tag(protocol)],
@@ -2476,13 +3395,15 @@ def emit_singbox_rules(_: argparse.Namespace) -> int:
 def status(_: argparse.Namespace) -> int:
     state = read_json(STATE_FILE, {})
     protocol = state_front_protocol(state)
-    nodes = state.get("nodes", []) if isinstance(state, dict) else []
+    nodes_raw = state.get("nodes", []) if isinstance(state, dict) else []
+    nodes = [n for n in nodes_raw if isinstance(n, dict)] if isinstance(nodes_raw, list) else []
     print(f"{PUBLIC_FEATURE_LABEL} front protocol: {protocol}")
     print(f"{PUBLIC_FEATURE_LABEL} nodes: {len(nodes)}")
     for node in nodes:
         speed = round(parse_int(node.get("speed_bps")) / 1000000, 2)
+        name = str(node.get("name") or "")
         print(
-            f"{node.get('name'):<18} port={node.get('listen_port')} "
+            f"{name:<18} port={node.get('listen_port')} "
             f"{node.get('country_short')} {node.get('ip_type_label')} "
             f"lat={node.get('latency_ms')}ms speed={speed}Mbps "
             f"uptime={format_uptime(node.get('uptime_seconds'))} "
@@ -2523,7 +3444,7 @@ def main() -> int:
     p_clash.add_argument("--short-id", default="")
     p_clash.add_argument("--hy2-obfs-enabled", default="0")
     p_clash.add_argument("--hy2-obfs-password", default="")
-    p_clash.add_argument("--ss2022-cipher", default="2022-blake3-aes-256-gcm")
+    p_clash.add_argument("--ss2022-cipher", default="2022-blake3-aes-128-gcm")
     p_clash.add_argument("--ss2022-server-password", default="")
     p_clash.set_defaults(func=emit_clash)
     p_uri = sub.add_parser("emit-uri")
@@ -2536,24 +3457,21 @@ def main() -> int:
     p_uri.add_argument("--short-id", default="")
     p_uri.add_argument("--hy2-obfs-enabled", default="0")
     p_uri.add_argument("--hy2-obfs-password", default="")
-    p_uri.add_argument("--ss2022-cipher", default="2022-blake3-aes-256-gcm")
+    p_uri.add_argument("--ss2022-cipher", default="2022-blake3-aes-128-gcm")
     p_uri.add_argument("--ss2022-server-password", default="")
     p_uri.set_defaults(func=emit_uri)
     p_users = sub.add_parser("emit-singbox-users")
-    p_users.add_argument("--ss2022-cipher", default="2022-blake3-aes-256-gcm")
+    p_users.add_argument("--ss2022-cipher", default="2022-blake3-aes-128-gcm")
     p_users.set_defaults(func=emit_singbox_users)
     sub.add_parser("emit-singbox-outbounds").set_defaults(func=emit_singbox_outbounds)
     sub.add_parser("emit-singbox-rules").set_defaults(func=emit_singbox_rules)
     sub.add_parser("status").set_defaults(func=status)
     args = parser.parse_args()
-    if args.cmd == "refresh":
-        try:
-            validate_refresh_args(args)
-        except ValueError as exc:
-            parser.error(str(exc))
-    ensure_private_dir(DATA_DIR)
-    ensure_private_dir(CONFIG_DIR)
-    return int(args.func(args) or 0)
+    try:
+        return int(args.func(args) or 0)
+    except (ValueError, RuntimeError) as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 1
 
 
 if __name__ == "__main__":

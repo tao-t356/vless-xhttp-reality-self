@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Build the Linux amd64 bootstrap archive from an explicit source allowlist."""
+"""Build reproducible Linux (amd64, arm64, armv7) release archives from an explicit allowlist."""
 
 import argparse
 import gzip
@@ -13,9 +13,12 @@ import tempfile
 ROOT = Path(__file__).resolve().parents[1]
 APP = "vless-xhttp-reality-self"
 POOL = f"{APP}-egress-pool"
+ARCHES = ("amd64", "arm64", "armv7")
 ARCHIVE = f"{APP}_linux_amd64.tar.gz"
 STANDALONE = f"{POOL}-linux-amd64"
-ASSET_NAMES = (ARCHIVE, STANDALONE)
+ARCHIVES = tuple(f"{APP}_linux_{arch}.tar.gz" for arch in ARCHES)
+STANDALONES = tuple(f"{POOL}-linux-{arch}" for arch in ARCHES)
+ASSET_NAMES = ARCHIVES + STANDALONES
 PACKAGED_PREAMBLE = b"""\
 # Installed command: keep the legacy maintenance entry linked to this version.
 VXR_BINARY_PATH="$(readlink -f -- "${BASH_SOURCE[0]}")" || exit 1
@@ -43,6 +46,18 @@ def add_member(archive: tarfile.TarFile, name: str, data: bytes | None) -> None:
         archive.addfile(info, io.BytesIO(data))
 
 
+def build_tar_gz_bytes(main_payload: bytes, pool: bytes, version: bytes, license_text: bytes) -> bytes:
+    buf = io.BytesIO()
+    with gzip.GzipFile(filename="", mode="wb", fileobj=buf, mtime=0) as stream:
+        with tarfile.open(fileobj=stream, mode="w", format=tarfile.USTAR_FORMAT) as archive:
+            add_member(archive, "bin/", None)
+            add_member(archive, f"bin/{APP}", main_payload)
+            add_member(archive, f"bin/{POOL}", pool)
+            add_member(archive, "VERSION", version)
+            add_member(archive, "LICENSE", license_text)
+    return buf.getvalue()
+
+
 def package(root: Path, output: Path) -> str:
     version = load_text(root, "VERSION")
     main = load_text(root, "scripts/install.sh")
@@ -56,28 +71,35 @@ def package(root: Path, output: Path) -> str:
     if re.findall(rb'^APP_VERSION="([^"]+)"$', main, flags=re.MULTILINE) != [version_id]:
         raise ValueError("VERSION and scripts/install.sh APP_VERSION do not match")
     shebang, _, body = main.partition(b"\n")
-    if shebang != b"#!/bin/bash" or not pool.startswith(b"#!/usr/bin/env python3\n"):
+    if shebang not in (b"#!/bin/bash", b"#!/usr/bin/env bash") or not pool.startswith(b"#!/usr/bin/env python3\n"):
         raise ValueError("unexpected entrypoint interpreter")
+
+    pool_sha256 = hashlib.sha256(pool).hexdigest().encode("ascii")
+    pinned_pool_hashes = re.findall(rb'^VPNGATE_SCRIPT_PINNED_SHA256="([0-9a-f]{64})"$', main, flags=re.MULTILINE)
+    if pinned_pool_hashes and pinned_pool_hashes != [pool_sha256]:
+        raise ValueError("scripts/install.sh VPNGATE_SCRIPT_PINNED_SHA256 does not match scripts/vpngate_top20.py")
+
+    archive_bytes = build_tar_gz_bytes(shebang + b"\n" + PACKAGED_PREAMBLE + body, pool, version, license_text)
 
     output.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(prefix=".release-", dir=output) as temporary:
         stage = Path(temporary)
-        with (stage / ARCHIVE).open("wb") as compressed:
-            with gzip.GzipFile(filename="", mode="wb", fileobj=compressed, mtime=0) as stream:
-                with tarfile.open(fileobj=stream, mode="w", format=tarfile.USTAR_FORMAT) as archive:
-                    add_member(archive, "bin/", None)
-                    add_member(archive, f"bin/{APP}", shebang + b"\n" + PACKAGED_PREAMBLE + body)
-                    add_member(archive, f"bin/{POOL}", pool)
-                    add_member(archive, "VERSION", version)
-                    add_member(archive, "LICENSE", license_text)
-        (stage / STANDALONE).write_bytes(pool)
-        (stage / STANDALONE).chmod(0o755)
+        summary_lines = []
+        for name in ARCHIVES:
+            (stage / name).write_bytes(archive_bytes)
+        for name in STANDALONES:
+            (stage / name).write_bytes(pool)
+            (stage / name).chmod(0o755)
         for name in ASSET_NAMES:
             digest = hashlib.sha256((stage / name).read_bytes()).hexdigest()
-            (stage / f"{name}.sha256").write_bytes(f"{digest}  {name}\n".encode("ascii"))
+            line = f"{digest}  {name}\n"
+            (stage / f"{name}.sha256").write_bytes(line.encode("ascii"))
+            summary_lines.append(line)
+        (stage / "SHA256SUMS").write_bytes("".join(summary_lines).encode("ascii"))
         for name in ASSET_NAMES:
             for asset in (name, f"{name}.sha256"):
                 (stage / asset).replace(output / asset)
+        (stage / "SHA256SUMS").replace(output / "SHA256SUMS")
 
     return version_id.decode("ascii")
 
@@ -90,7 +112,7 @@ def main() -> None:
         version = package(ROOT, args.out_dir)
     except (OSError, ValueError) as exc:
         parser.exit(1, f"package_release: {exc}\n")
-    print(f"Built {version}: {args.out_dir.resolve()}")
+    print(f"Built {version} ({', '.join(ARCHES)}): {args.out_dir.resolve()}")
 
 
 if __name__ == "__main__":

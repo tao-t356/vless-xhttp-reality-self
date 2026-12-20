@@ -1,4 +1,4 @@
-name: Recovery checks
+name: CI
 
 on:
   push:
@@ -10,18 +10,25 @@ permissions:
 jobs:
   test:
     runs-on: ubuntu-24.04
-    timeout-minutes: 5
+    timeout-minutes: 10
     steps:
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
-      - name: Check Bash syntax
+
+      - name: Check Bash syntax and ShellCheck
         run: |
           bash -n install.sh
           bash -n scripts/install.sh
           bash -n tests/bootstrap_smoke.sh
-      - name: Test and build
+          shellcheck -S warning install.sh tests/bootstrap_smoke.sh
+
+      - name: Run Python unit and security tests
         run: |
           python3 -m unittest discover -s tests -v
+
+      - name: Build multi-arch release assets and run bootstrap smoke test
+        run: |
           python3 tools/package_release.py
           bash tests/bootstrap_smoke.sh
+          (cd dist && sha256sum -c SHA256SUMS)

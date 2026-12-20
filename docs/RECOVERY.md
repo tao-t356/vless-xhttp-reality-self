@@ -49,29 +49,6 @@ To regenerate the historical source archive from the local Git object store:
 python3 tools/recover_history.py /path/to/new-history.zip --ref main
 ```
 
-## Alpine NAT
+## Release workflow (`v0.24.0+`)
 
-`install-alpine-nat.sh` is referenced by the recovered Bash program but was not
-in any of the 69 archives or the recovered source history. Menu 17 is still not
-a complete one-click Alpine install without that original sidecar. If a verified
-copy is found, the program looks for it beside `scripts/install.sh` in source
-mode or at `/usr/local/lib/vless-xhttp-reality-self/install-alpine-nat.sh` on the
-host; the bootstrap archive intentionally has no extra sidecar member.
-
-For manual Alpine maintenance there is a new configuration generator. With an
-existing installation of sing-box, use your own public endpoint, NAT port
-mapping, and TLS handshake name in place of the examples below:
-
-```bash
-python3 tools/alpine_nat_config.py \
-  --listen-port 15443 --public-host relay.example.com --public-port 8443 \
-  --sni reality.example.com --out-dir "$HOME/vxr-alpine-nat"
-```
-
-It generates fresh Reality keys and writes `sing-box.json` and `client-uri.txt`
-to a new private directory only after validating the profile with `sing-box
-check`. Keep both files private. The output is a standalone config, not a merge
-into an existing service. NAT forwarding, OpenRC, and firewall changes remain
-manual and need a real Alpine test before deployment. The generator was checked
-with upstream sing-box `1.14.3` against an offline sample; no Alpine service was
-started.
+Starting with `v0.24.0`, full source lives on `main` and release artifacts (`amd64`, `arm64`, `armv7` archives, standalone egress pool scripts, `.sha256` sidecars, and `SHA256SUMS`) are published automatically to GitHub Releases via `.github/workflows/release.yml` when pushing a `vX.Y.Z` tag. Legacy PPTP and Alpine NAT (`tools/alpine_nat_config.py`) have been removed.

@@ -1,5 +1,14 @@
 # Changelog
 
+## 0.24.0 - 2026-12-21
+
+- 域名/免域名节点安装默认自动拉取 `SagerNet/sing-box` 最新稳定版（使用 GitHub Releases API 官方 SHA-256 校验，离线/限流时安全回退至已校验 `1.14.10`）；新增菜单 18 与 `--upgrade-sing-box` 原地升级（替换前先执行 `sing-box check`，启动异常自动回滚）
+- 源码完整入仓并迁移至 GitHub Releases + GitHub Actions 自动发版；引导脚本与打包器解锁 `amd64` / `arm64` / `armv7` 多架构支持，新增 `--no-menu`、`VERSION=vX.Y.Z` 固定安装与旧版本清理
+- 恢复并加固原生 Cloudflare Fixed / Named Argo Tunnel（基于 systemd `LoadCredential` 传递 Token，不落盘 `install.env`），菜单 17 支持随时切换 Quick / Named 模式及 IPv4/IPv6 优选地址
+- 移除不安全的 PPTP 与旧版菜单 17（Alpine NAT），菜单 12 专注加固 **L2TP/IPsec**（UDP 1701 强制 IPsec policy、`TCPMSS` 钳制、移除 `3des`、`refuse-pap/chap/mschap`、随机初始凭据）
+- 安全与兼容性全面加固：升级 `acme.sh` 至 `3.1.8`、`cloudflared` 至 `2026.12.2`；全量状态文件改用白名单 `safe_load_kv_file` 解析（移除 `source`）；订阅服务改用工作线程内非阻塞 TLS 1.2+、`--path-file` 及 Stash/Clash 兼容分档；`sing-box` 补齐 `dns` / `default_domain_resolver` / `ip_is_private` 拒绝规则、HY2 `masquerade` / `?mport=` / 冒号 `server_ports`、非 AES CPU SS-2022 单用户兼容与全线 IPv6 `[...]` 支持
+- Python 出口池守护进程修复 Linux 保留路由表 `253/254/255` 冲突、OpenVPN 内联块净化器绕过、去除 `--capath`、加固 `PUSH_REPLY` 过滤、SOCKS5 fail-closed 认证、隧道内绑定 DNS 解析与 `selectors` 并发转发
+
 ## 0.19.11 - 2026-06-14
 
 - 节点信息里的智能订阅输出精简为 Auto / Clash / mihomo / Shadowrocket / v2rayN / Raw URI 六项

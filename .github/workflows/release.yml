@@ -1,0 +1,55 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Verify version matches tag
+        run: |
+          version="$(tr -d '\r\n' < VERSION)"
+          if [[ "${GITHUB_REF_TYPE:-}" == "tag" ]]; then
+            expected="v${version}"
+            if [[ "${GITHUB_REF_NAME}" != "${expected}" ]]; then
+              echo "Tag ${GITHUB_REF_NAME} does not match VERSION (${expected})" >&2
+              exit 1
+            fi
+          fi
+          echo "RELEASE_TAG=v${version}" >> "$GITHUB_ENV"
+
+      - name: Run checks and package multi-arch assets
+        run: |
+          bash -n install.sh
+          bash -n scripts/install.sh
+          bash -n tests/bootstrap_smoke.sh
+          shellcheck -S warning install.sh tests/bootstrap_smoke.sh
+          python3 -m unittest discover -s tests -v
+          python3 tools/package_release.py
+          bash tests/bootstrap_smoke.sh
+          (cd dist && sha256sum -c SHA256SUMS)
+
+      - name: Publish GitHub Release
+        if: github.ref_type == 'tag'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          gh release create "${RELEASE_TAG}" \
+            --title "${RELEASE_TAG}" \
+            --generate-notes \
+            dist/vless-xhttp-reality-self_linux_*.tar.gz \
+            dist/vless-xhttp-reality-self_linux_*.tar.gz.sha256 \
+            dist/vless-xhttp-reality-self-egress-pool-linux-* \
+            dist/SHA256SUMS

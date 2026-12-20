@@ -3,13 +3,14 @@ set -Eeuo pipefail
 
 APP_NAME="vless-xhttp-reality-self"
 PUBLIC_REPO="${PUBLIC_REPO:-tao-t356/vless-xhttp-reality-self}"
-RELEASE_REPO="${RELEASE_REPO:-tao-t356/vless-xhttp-reality-self}"
+RELEASE_REPO="${RELEASE_REPO:-$PUBLIC_REPO}"
 RELEASE_VERSION="${RELEASE_VERSION:-${VERSION:-latest}}"
 ASSET_BASE_WAS_SET="${ASSET_BASE+x}"
-ASSET_BASE="${ASSET_BASE:-https://raw.githubusercontent.com/${PUBLIC_REPO}/main/dist}"
+ASSET_BASE="${ASSET_BASE:-}"
 INSTALL_DIR="${INSTALL_DIR:-/usr/local/bin}"
 INSTALL_ROOT="${INSTALL_ROOT:-/usr/local/lib/${APP_NAME}}"
 LOCK_FILE="${LOCK_FILE:-/run/lock/${APP_NAME}-bootstrap.lock}"
+KEEP_OLD_VERSIONS="${KEEP_OLD_VERSIONS:-3}"
 AUTH_HEADER_FILE=""
 BOOTSTRAP_TMP=""
 PENDING_INSTALL_DIR=""
@@ -70,22 +71,18 @@ detect_arch() {
   machine="$(uname -m)"
   case "$machine" in
     x86_64|amd64) printf 'amd64' ;;
-    aarch64|arm64|armv7l|armv7)
-      red "公开二进制资产当前仅支持 linux/amd64；检测到架构: ${machine}"
-      exit 1
-      ;;
+    aarch64|arm64) printf 'arm64' ;;
+    armv7l|armv7) printf 'armv7' ;;
     *) red "暂不支持当前 CPU 架构: ${machine}"; exit 1 ;;
   esac
 }
 
 asset_url() {
   local asset="$1"
-  if [[ "$RELEASE_VERSION" == "latest" ]]; then
-    if [[ -n "$ASSET_BASE_WAS_SET" || "$RELEASE_REPO" == "$PUBLIC_REPO" ]]; then
-      printf '%s/%s' "${ASSET_BASE%/}" "$asset"
-    else
-      printf 'https://github.com/%s/releases/latest/download/%s' "$RELEASE_REPO" "$asset"
-    fi
+  if [[ -n "$ASSET_BASE_WAS_SET" && -n "$ASSET_BASE" ]]; then
+    printf '%s/%s' "${ASSET_BASE%/}" "$asset"
+  elif [[ "$RELEASE_VERSION" == "latest" ]]; then
+    printf 'https://github.com/%s/releases/latest/download/%s' "$RELEASE_REPO" "$asset"
   else
     printf 'https://github.com/%s/releases/download/%s/%s' "$RELEASE_REPO" "$RELEASE_VERSION" "$asset"
   fi
@@ -104,12 +101,7 @@ validate_release_inputs() {
     red "VERSION / RELEASE_VERSION 格式错误: ${RELEASE_VERSION}"
     exit 1
   fi
-  if [[ "$RELEASE_VERSION" != "latest" && "$RELEASE_REPO" == "$PUBLIC_REPO" ]]; then
-    red "默认公开仓库只从 main/dist 发布资产，不创建 GitHub Release。"
-    red "固定版本安装必须显式指定另一个实际发布 Release 资产的 RELEASE_REPO。"
-    exit 1
-  fi
-  if [[ ! "$ASSET_BASE" =~ ^https:// ]]; then
+  if [[ -n "$ASSET_BASE_WAS_SET" && -n "$ASSET_BASE" && ! "$ASSET_BASE" =~ ^https:// ]]; then
     red "ASSET_BASE 必须使用 HTTPS: ${ASSET_BASE}"
     exit 1
   fi
@@ -117,6 +109,17 @@ validate_release_inputs() {
     red "INSTALL_DIR 与 INSTALL_ROOT 必须是绝对路径。"
     exit 1
   }
+  [[ "$KEEP_OLD_VERSIONS" =~ ^[0-9]+$ ]] || KEEP_OLD_VERSIONS=3
+}
+
+require_bootstrap_tools() {
+  local tool
+  for tool in curl tar sha256sum awk flock cmp install readlink find tr mktemp; do
+    command -v "$tool" >/dev/null 2>&1 || {
+      red "缺少必要命令: ${tool}"
+      exit 1
+    }
+  done
 }
 
 curl_download() {
@@ -136,8 +139,8 @@ curl_download() {
     fi
   fi
   curl -fsSL --proto '=https' --proto-redir '=https' --tlsv1.2 \
-    --connect-timeout 15 --retry 3 --retry-delay 2 --max-filesize 268435456 \
-    "${headers[@]}" "$effective_url" -o "$output" || return $?
+    --connect-timeout 15 --max-time 120 --retry 3 --retry-delay 2 --max-filesize 268435456 \
+    "${headers[@]}" -o "$output" -- "$effective_url" || return $?
 }
 
 validate_archive_members() {
@@ -151,11 +154,11 @@ validate_archive_members() {
   )
   local -A seen=()
 
-  names_file="$(mktemp)"
-  verbose_file="$(mktemp)"
+  names_file="${BOOTSTRAP_TMP}/archive.names"
+  verbose_file="${BOOTSTRAP_TMP}/archive.verbose"
   if ! tar -tzf "$archive" > "$names_file" \
     || ! LC_ALL=C tar -tvzf "$archive" > "$verbose_file"; then
-    rm -f "$names_file" "$verbose_file"
+    rm -f -- "$names_file" "$verbose_file"
     red "发布包不是有效的 gzip tar 归档"
     return 1
   fi
@@ -166,12 +169,12 @@ validate_archive_members() {
         ;;
       *)
         red "发布包包含未授权路径: ${member}"
-        rm -f "$names_file" "$verbose_file"
+        rm -f -- "$names_file" "$verbose_file"
         return 1
         ;;
     esac
     if [[ -n "${seen[$member]+present}" ]]; then
-      rm -f "$names_file" "$verbose_file"
+      rm -f -- "$names_file" "$verbose_file"
       red "发布包包含重复路径: ${member}"
       return 1
     fi
@@ -180,7 +183,7 @@ validate_archive_members() {
 
   for required in "${required_members[@]}"; do
     if [[ -z "${seen[$required]+present}" ]]; then
-      rm -f "$names_file" "$verbose_file"
+      rm -f -- "$names_file" "$verbose_file"
       red "发布包缺少必要路径: ${required}"
       return 1
     fi
@@ -190,33 +193,33 @@ validate_archive_members() {
     case "$member" in
       bin/)
         [[ "$mode" == d* ]] || {
-          rm -f "$names_file" "$verbose_file"
+          rm -f -- "$names_file" "$verbose_file"
           red "发布包中的 bin/ 不是目录"
           return 1
         }
         ;;
       VERSION|LICENSE|"bin/${APP_NAME}"|"bin/${APP_NAME}-egress-pool")
         [[ "$mode" == -* && "$size" =~ ^[0-9]+$ ]] || {
-          rm -f "$names_file" "$verbose_file"
+          rm -f -- "$names_file" "$verbose_file"
           red "发布包包含非常规文件: ${member}"
           return 1
         }
         total_size=$((total_size + size))
         (( total_size <= 536870912 )) || {
-          rm -f "$names_file" "$verbose_file"
+          rm -f -- "$names_file" "$verbose_file"
           red "发布包解压后文件总量超过 512 MiB 限制"
           return 1
         }
         ;;
       *)
-        rm -f "$names_file" "$verbose_file"
+        rm -f -- "$names_file" "$verbose_file"
         red "无法验证发布包成员类型: ${member:-unknown}"
         return 1
         ;;
     esac
   done < "$verbose_file"
 
-  rm -f "$names_file" "$verbose_file"
+  rm -f -- "$names_file" "$verbose_file"
 }
 
 version_dir_matches() {
@@ -414,9 +417,49 @@ rollback_version_change() {
   (( failed == 0 ))
 }
 
+prune_old_versions() {
+  local active_dir="$1" keep="$KEEP_OLD_VERSIONS" entry base kept=0
+  local -a candidates=()
+  (( keep > 0 )) || return 0
+  while IFS= read -r entry; do
+    [[ -n "$entry" ]] || continue
+    [[ "$entry" == "$active_dir" ]] && continue
+    base="$(basename -- "$entry")"
+    [[ "$base" =~ ^[0-9]+\.[0-9]+\.[0-9]+([._-][A-Za-z0-9.-]+)?$ ]] || continue
+    candidates+=("$entry")
+  done < <(find "$INSTALL_ROOT" -mindepth 1 -maxdepth 1 -type d ! -name '.*' -print 2>/dev/null | LC_ALL=C sort -V -r || true)
+  for entry in "${candidates[@]}"; do
+    kept=$((kept + 1))
+    if (( kept > keep )); then
+      rm -rf -- "$entry" || true
+    fi
+  done
+}
+
 main() {
+  local no_menu=0
+  local -a passthrough_args=()
+  while (($#)); do
+    case "$1" in
+      --no-menu)
+        no_menu=1
+        shift
+        ;;
+      --)
+        shift
+        passthrough_args+=("$@")
+        break
+        ;;
+      *)
+        passthrough_args+=("$@")
+        break
+        ;;
+    esac
+  done
+
   require_root
   validate_release_inputs
+  require_bootstrap_tools
 
   local arch asset tmp archive checksum_url checksum_file expected actual requested_version
   local version final_dir new_dir tool_name github_token version_action version_backup
@@ -443,13 +486,11 @@ main() {
   archive="${tmp}/${asset}"
   checksum_file="${archive}.sha256"
 
-  command -v flock >/dev/null 2>&1 || { red "缺少 flock（util-linux）"; exit 1; }
-  command -v cmp >/dev/null 2>&1 || { red "缺少 cmp（diffutils）"; exit 1; }
   mkdir -p "$(dirname "$LOCK_FILE")"
   exec 198>"$LOCK_FILE"
   flock -n 198 || { red "另一个安装/更新任务正在运行。"; exit 1; }
 
-  yellow "正在下载 ${APP_NAME} 二进制包: ${RELEASE_VERSION} linux/${arch}"
+  yellow "正在下载 ${APP_NAME} 发布包: ${RELEASE_VERSION} linux/${arch}"
   curl_download "$(asset_url "$asset")" "$archive"
 
   checksum_url="$(asset_url "${asset}.sha256")"
@@ -457,7 +498,7 @@ main() {
   read -r expected _ < "$checksum_file"
   expected="${expected,,}"
   [[ "$expected" =~ ^[0-9a-f]{64}$ ]] || { red "校验文件格式无效"; exit 1; }
-  actual="$(sha256sum "$archive" | awk '{print tolower($1)}')"
+  actual="$(sha256sum -- "$archive" | awk '{print tolower($1)}')"
   [[ "$actual" == "$expected" ]] || { red "发布包 SHA256 校验失败"; exit 1; }
 
   validate_archive_members "$archive"
@@ -583,6 +624,7 @@ main() {
       esac
     fi
   done
+  prune_old_versions "$final_dir"
   VERSION_CHANGE_KIND=""
   VERSION_FINAL_DIR=""
   VERSION_BACKUP_DIR=""
@@ -591,7 +633,20 @@ main() {
   BOOTSTRAP_TMP=""
   trap - EXIT INT TERM HUP
   unset GITHUB_TOKEN GH_TOKEN TOKEN
-  green "安装完成：${INSTALL_DIR}/${APP_NAME}"
+  exec 198>&-
+  green "安装完成：${INSTALL_DIR}/${APP_NAME} (v${version}, linux/${arch})"
+
+  if (( no_menu == 1 )); then
+    return 0
+  fi
+  if (( ${#passthrough_args[@]} > 0 )); then
+    env -u GITHUB_TOKEN -u GH_TOKEN -u TOKEN RELEASE_REPO="$RELEASE_REPO" VXR_RELEASE_VERSION="$RELEASE_VERSION" "${INSTALL_DIR}/${APP_NAME}" "${passthrough_args[@]}"
+    return $?
+  fi
+  if [[ ! -t 0 ]]; then
+    yellow "检测到非交互终端，已跳过自动打开菜单。可运行：${INSTALL_DIR}/${APP_NAME} menu"
+    return 0
+  fi
   echo
   env -u GITHUB_TOKEN -u GH_TOKEN -u TOKEN RELEASE_REPO="$RELEASE_REPO" VXR_RELEASE_VERSION="$RELEASE_VERSION" "${INSTALL_DIR}/${APP_NAME}" menu
 }

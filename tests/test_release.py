@@ -10,7 +10,7 @@ import unittest
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "tools"))
-from package_release import APP, ARCHIVE, ASSET_NAMES, POOL, STANDALONE, package
+from package_release import APP, ARCHES, ARCHIVE, ARCHIVES, ASSET_NAMES, POOL, STANDALONE, STANDALONES, package
 
 BASH = os.environ.get("BASH_UNDER_TEST") or (shutil.which("bash") if os.name != "nt" else None)
 
@@ -23,28 +23,35 @@ class ReleaseTests(unittest.TestCase):
         self.dist = self.tmp / "dist"
         self.version = package(ROOT, self.dist)
 
-    def test_determinism_and_checksums(self):
+    def test_determinism_multiarch_and_checksums(self):
         second = self.tmp / "second"
         package(ROOT, second)
+        self.assertEqual(ARCHES, ("amd64", "arm64", "armv7"))
+        expected_summary = []
         for name in ASSET_NAMES:
             for asset in (name, f"{name}.sha256"):
                 self.assertEqual((self.dist / asset).read_bytes(), (second / asset).read_bytes())
             checksum = hashlib.sha256((self.dist / name).read_bytes()).hexdigest()
-            self.assertEqual((self.dist / f"{name}.sha256").read_bytes(), f"{checksum}  {name}\n".encode())
+            line = f"{checksum}  {name}\n"
+            self.assertEqual((self.dist / f"{name}.sha256").read_bytes(), line.encode())
+            expected_summary.append(line)
+        self.assertEqual((self.dist / "SHA256SUMS").read_bytes(), "".join(expected_summary).encode())
+        self.assertEqual((self.dist / "SHA256SUMS").read_bytes(), (second / "SHA256SUMS").read_bytes())
 
-    def test_archive_contract(self):
-        with tarfile.open(self.dist / ARCHIVE, "r:gz") as archive:
-            self.assertEqual(archive.getnames(), ["bin", f"bin/{APP}", f"bin/{POOL}", "VERSION", "LICENSE"])
-            self.assertTrue(archive.getmember("bin").isdir())
-            for name in (f"bin/{APP}", f"bin/{POOL}", "VERSION", "LICENSE"):
-                member = archive.getmember(name)
-                self.assertTrue(member.isfile())
-                self.assertEqual(member.mode, 0o755 if name.startswith("bin/") else 0o644)
-            self.assertEqual(archive.extractfile("VERSION").read(), (ROOT / "VERSION").read_bytes())
-            self.assertEqual(archive.extractfile("LICENSE").read(), (ROOT / "LICENSE").read_bytes())
-            pool = archive.extractfile(f"bin/{POOL}").read()
-            self.assertEqual(pool, (self.dist / STANDALONE).read_bytes())
-            self.assertEqual(pool, (ROOT / "scripts/vpngate_top20.py").read_bytes())
+    def test_archive_contract_all_arches(self):
+        for archive_name, standalone_name in zip(ARCHIVES, STANDALONES):
+            with tarfile.open(self.dist / archive_name, "r:gz") as archive:
+                self.assertEqual(archive.getnames(), ["bin", f"bin/{APP}", f"bin/{POOL}", "VERSION", "LICENSE"])
+                self.assertTrue(archive.getmember("bin").isdir())
+                for name in (f"bin/{APP}", f"bin/{POOL}", "VERSION", "LICENSE"):
+                    member = archive.getmember(name)
+                    self.assertTrue(member.isfile())
+                    self.assertEqual(member.mode, 0o755 if name.startswith("bin/") else 0o644)
+                self.assertEqual(archive.extractfile("VERSION").read(), (ROOT / "VERSION").read_bytes())
+                self.assertEqual(archive.extractfile("LICENSE").read(), (ROOT / "LICENSE").read_bytes())
+                pool = archive.extractfile(f"bin/{POOL}").read()
+                self.assertEqual(pool, (self.dist / standalone_name).read_bytes())
+                self.assertEqual(pool, (ROOT / "scripts/vpngate_top20.py").read_bytes())
 
     def test_version_invariants(self):
         for parent in ("", "scripts"):
